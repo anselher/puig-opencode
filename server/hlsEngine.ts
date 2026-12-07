@@ -1,0 +1,1884 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import net from 'node:net';
+import { spawn, execFile } from 'node:child_process';
+import type {
+  AdAvailTemplate,
+  CompiledSchedule,
+  ExternalAdConnectorConfig,
+  ExternalAdSpotResponse,
+  LoopConfig,
+  MediaAsset,
+  MetadataConfig,
+  PlayoutQueueItem,
+  SlateInfo,
+} from '../src/types/playout.ts';
+import { getChannelClockParts } from '../src/utils/channelClock.ts';
+
+const WORKSPACE_ROOT = path.resolve(process.cwd());
+const LAB_DIR = path.resolve(WORKSPACE_ROOT, 'lab');
+const VOD_LAB_DIR = path.resolve(WORKSPACE_ROOT, 'vod-lab');
+const HLS_CACHE_DIR = path.resolve(LAB_DIR, 'hls-cache');
+const HLS_SPECS_DIR = path.resolve(HLS_CACHE_DIR, 'specs');
+const MEDIA_UPLOADS_DIR = path.resolve(WORKSPACE_ROOT, 'media-uploads');
+export const MEDIA_MASTERS_DIR = path.resolve(WORKSPACE_ROOT, 'media-masters');
+// Videoteca HLS que ya vive en este servidor. Se lee en sitio: nunca se copia.
+const SERVER_VIDEO_LIBRARY_DIR =
+  process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
+
+const MAX_CACHED_SEGMENTS = 240;
+const MAX_CONCURRENT_FFMPEG = 2;
+
+export interface SegmentEncodeSpec {
+  segFile: string;
+  title: string;
+  badge: string;
+  accentHex: string;
+  channelName: string;
+  targetResolution: string;
+  targetFps: number;
+  rateMode: 'CFR' | 'VFR';
+  durationSec: number;
+  ptsOffset: number;
+  srcStartSec: number;
+  localFilePath: string | null;
+  externalMediaUrl: string | null;
+  assetSlug?: string | null;
+  hlsPresegmentedBy?: 'auto' | 'imported' | null;
+  inSecLabel: number;
+  outSecLabel: number;
+}
+
+interface ExternalAdCacheEntry {
+  fetchedAt: number;
+  expiresAt: number;
+  spots: ExternalAdSpotResponse[];
+  usedFallback: boolean;
+}
+
+const segmentSpecMemory = new Map<string, SegmentEncodeSpec>();
+const inFlightEncodes = new Map<string, Promise<Buffer>>();
+const audioProbeCache = new Map<string, boolean>();
+const externalAdCache = new Map<string, ExternalAdCacheEntry>();
+const inFlightAdPrefetches = new Set<string>();
+const remoteManifestCache = new Map<
+  string,
+  { fetchedAtMs: number; parsed: ParsedRemoteHlsManifest }
+>();
+
+let activeFfmpegCount = 0;
+const ffmpegWaiters: Array<() => void> = [];
+
+function ensureCacheDirs(): void {
+  if (!fs.existsSync(HLS_CACHE_DIR)) fs.mkdirSync(HLS_CACHE_DIR, { recursive: true });
+  if (!fs.existsSync(HLS_SPECS_DIR)) fs.mkdirSync(HLS_SPECS_DIR, { recursive: true });
+}
+
+function acquireFfmpegSlot(): Promise<void> {
+  if (activeFfmpegCount < MAX_CONCURRENT_FFMPEG) {
+    activeFfmpegCount++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    ffmpegWaiters.push(() => {
+      activeFfmpegCount++;
+      resolve();
+    });
+  });
+}
+
+function releaseFfmpegSlot(): void {
+  activeFfmpegCount = Math.max(0, activeFfmpegCount - 1);
+  const next = ffmpegWaiters.shift();
+  if (next) next();
+}
+
+export function clearHlsCache(): void {
+  try {
+    if (fs.existsSync(HLS_CACHE_DIR)) {
+      for (const name of fs.readdirSync(HLS_CACHE_DIR)) {
+        if (name.endsWith('.ts')) {
+          fs.unlinkSync(path.join(HLS_CACHE_DIR, name));
+        }
+      }
+    }
+    if (fs.existsSync(HLS_SPECS_DIR)) {
+      for (const name of fs.readdirSync(HLS_SPECS_DIR)) {
+        if (name.endsWith('.json')) {
+          fs.unlinkSync(path.join(HLS_SPECS_DIR, name));
+        }
+      }
+    }
+    segmentSpecMemory.clear();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function enforceCacheCap(): void {
+  try {
+    if (!fs.existsSync(HLS_CACHE_DIR)) return;
+    const files = fs
+      .readdirSync(HLS_CACHE_DIR)
+      .filter((f) => f.endsWith('.ts'))
+      .map((f) => {
+        const full = path.join(HLS_CACHE_DIR, f);
+        const st = fs.statSync(full);
+        return { name: f, full, mtimeMs: st.mtimeMs };
+      })
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    const excess = files.length - MAX_CACHED_SEGMENTS;
+    for (let i = 0; i < excess; i++) {
+      const target = files[i];
+      if (!target) continue;
+      try {
+        fs.unlinkSync(target.full);
+        const specPath = path.join(HLS_SPECS_DIR, `${target.name}.json`);
+        if (fs.existsSync(specPath)) fs.unlinkSync(specPath);
+        segmentSpecMemory.delete(target.name);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Validate external HTTP/HTTPS URLs to prevent SSRF against localhost or private network ranges.
+ * Origins explicitly listed as trusted media origins (the local videoteca server) are allowed,
+ * because PUIG is designed to pull HLS from a server on the same LAN.
+ */
+const DEFAULT_VIDEO_LIBRARY_ORIGIN = 'http://192.168.1.150:9000';
+
+const VOD_LIBRARY_ORIGIN = (() => {
+  try {
+    return new URL(process.env.PUIG_VOD_BASE_URL || DEFAULT_VIDEO_LIBRARY_ORIGIN).origin.toLowerCase();
+  } catch {
+    return DEFAULT_VIDEO_LIBRARY_ORIGIN;
+  }
+})();
+
+/** True when the URL points at the server videoteca (read in place, no copy). */
+function isVodLibraryUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    return new URL(rawUrl.trim()).origin.toLowerCase() === VOD_LIBRARY_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+const TRUSTED_MEDIA_ORIGINS = new Set(
+  [
+    process.env.PUIG_VOD_BASE_URL || DEFAULT_VIDEO_LIBRARY_ORIGIN,
+    process.env.PUIG_TRUSTED_MEDIA_ORIGINS || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((value) => {
+      try {
+        return new URL(value.trim()).origin.toLowerCase();
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean)
+);
+
+export function validateSafeExternalHttpUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'URL inválida.' };
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, reason: 'Solo se permiten URLs http:// o https://.' };
+  }
+
+  if (TRUSTED_MEDIA_ORIGINS.has(parsed.origin.toLowerCase())) {
+    return { ok: true, url: parsed };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return { ok: false, reason: 'Host local o interno bloqueado por seguridad SSRF.' };
+  }
+
+  const ipVersion = net.isIP(host);
+  if (ipVersion === 4) {
+    const parts = host.split('.').map(Number);
+    const [a, b] = parts;
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return { ok: false, reason: 'Dirección IP privada o metadata link-local bloqueada.' };
+    }
+  } else if (ipVersion === 6) {
+    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80') || host === '::1') {
+      return { ok: false, reason: 'Dirección IPv6 privada/loopback bloqueada.' };
+    }
+  }
+
+  return { ok: true, url: parsed };
+}
+
+export function isRemoteHttpUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
+export function isM3u8Url(url?: string | null): boolean {
+  if (!url) return false;
+  return url.split(/[?#]/)[0].trim().toLowerCase().endsWith('.m3u8');
+}
+
+export interface ParsedRemoteHlsSegment {
+  url: string;
+  durationSec: number;
+  startSec: number;
+  endSec: number;
+}
+
+export interface ParsedRemoteHlsManifest {
+  manifestUrl: string;
+  segments: ParsedRemoteHlsSegment[];
+  totalDurationSec: number;
+  segmentDurationSec: number;
+}
+
+const MAX_REMOTE_TEXT_BYTES = 2 * 1024 * 1024;
+const REMOTE_MANIFEST_TTL_MS = 5 * 60 * 1000;
+
+export async function fetchSafeExternalText(
+  rawUrl: string,
+  timeoutMs = 8000
+): Promise<{ text: string; finalUrl: string; contentType: string }> {
+  const initialCheck = validateSafeExternalHttpUrl(rawUrl);
+  if (!initialCheck.ok) {
+    throw new Error(initialCheck.reason);
+  }
+  const res = await fetch(initialCheck.url.toString(), {
+    method: 'GET',
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, application/json, text/html, text/plain, */*' },
+  });
+  const finalCheck = validateSafeExternalHttpUrl(res.url || initialCheck.url.toString());
+  if (!finalCheck.ok) {
+    throw new Error(finalCheck.reason);
+  }
+  if (!res.ok) {
+    throw new Error(`Servidor externo respondió HTTP ${res.status}.`);
+  }
+  const contentLength = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > MAX_REMOTE_TEXT_BYTES) {
+    throw new Error('La respuesta remota excede el tamaño máximo permitido (2 MB).');
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf-8') > MAX_REMOTE_TEXT_BYTES) {
+    throw new Error('La respuesta remota excede el tamaño máximo permitido (2 MB).');
+  }
+  return {
+    text,
+    finalUrl: finalCheck.url.toString(),
+    contentType: (res.headers.get('content-type') || '').toLowerCase(),
+  };
+}
+
+function parseMediaPlaylistText(
+  playlistText: string,
+  baseUrl: string
+): Omit<ParsedRemoteHlsManifest, 'manifestUrl'> | null {
+  const lines = playlistText.split(/\r?\n/);
+  const segments: ParsedRemoteHlsSegment[] = [];
+  let pendingDur = 4;
+  let targetDur = 0;
+  let cursor = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const val = Number(line.slice('#EXT-X-TARGETDURATION:'.length));
+      if (Number.isFinite(val) && val > 0) targetDur = Math.round(val);
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const val = Number(line.slice('#EXTINF:'.length).split(',')[0]);
+      if (Number.isFinite(val) && val > 0) pendingDur = val;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    // A master playlist can list its variant playlists (index.m3u8) on a bare
+    // line. Those are NOT media segments: never turn them into fake segments.
+    if (/\.m3u8(?:[?#]|$)/i.test(line)) continue;
+
+    let resolvedUrl: string;
+    try {
+      resolvedUrl = new URL(line, baseUrl).toString();
+    } catch {
+      continue;
+    }
+    const segCheck = validateSafeExternalHttpUrl(resolvedUrl);
+    if (!segCheck.ok) continue;
+
+    const dur = Math.max(0.25, pendingDur);
+    segments.push({
+      url: segCheck.url.toString(),
+      durationSec: dur,
+      startSec: cursor,
+      endSec: cursor + dur,
+    });
+    cursor += dur;
+    pendingDur = targetDur || 4;
+  }
+
+  if (segments.length === 0) return null;
+  return {
+    segments,
+    totalDurationSec: Math.max(1, Math.round(cursor)),
+    segmentDurationSec: Math.max(2, Math.round(targetDur || segments[0]?.durationSec || 4)),
+  };
+}
+
+function pickMasterVariantUrl(masterText: string, baseUrl: string): string | null {
+  const lines = masterText.split(/\r?\n/);
+  let pendingBandwidth = 0;
+  let bestUrl: string | null = null;
+  let bestBandwidth = -1;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      const bwMatch = /BANDWIDTH=(\d+)/i.exec(line);
+      pendingBandwidth = bwMatch ? Number(bwMatch[1]) : 0;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    try {
+      const candidate = new URL(line, baseUrl).toString();
+      const check = validateSafeExternalHttpUrl(candidate);
+      if (!check.ok) continue;
+      if (!bestUrl || pendingBandwidth > bestBandwidth) {
+        bestUrl = check.url.toString();
+        bestBandwidth = pendingBandwidth;
+      }
+    } catch {
+      // ignore invalid variant uri
+    }
+    pendingBandwidth = 0;
+  }
+  return bestUrl;
+}
+
+export async function parseRemoteHlsManifest(
+  manifestUrl: string,
+  forceRefresh = false
+): Promise<ParsedRemoteHlsManifest | null> {
+  const urlCheck = validateSafeExternalHttpUrl(manifestUrl);
+  if (!urlCheck.ok) return null;
+  const canonicalUrl = urlCheck.url.toString();
+
+  const cached = remoteManifestCache.get(canonicalUrl);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAtMs < REMOTE_MANIFEST_TTL_MS) {
+    return cached.parsed;
+  }
+
+  try {
+    const { text, finalUrl } = await fetchSafeExternalText(canonicalUrl, 8000);
+    const isMasterPlaylist = /#EXT-X-STREAM-INF:/i.test(text);
+    let parsedMedia = isMasterPlaylist ? null : parseMediaPlaylistText(text, finalUrl);
+    if (isMasterPlaylist) {
+      const variantUrl = pickMasterVariantUrl(text, finalUrl);
+      if (variantUrl) {
+        const sub = await fetchSafeExternalText(variantUrl, 8000);
+        parsedMedia = parseMediaPlaylistText(sub.text, sub.finalUrl);
+      }
+    }
+    if (!parsedMedia) return null;
+
+    const result: ParsedRemoteHlsManifest = {
+      manifestUrl: finalUrl,
+      ...parsedMedia,
+    };
+    if (remoteManifestCache.size > 100) {
+      const firstKey = remoteManifestCache.keys().next().value;
+      if (firstKey) remoteManifestCache.delete(firstKey);
+    }
+    remoteManifestCache.set(canonicalUrl, { fetchedAtMs: Date.now(), parsed: result });
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+export async function probeRemoteHlsManifest(manifestUrl: string): Promise<{
+  durationSec: number;
+  segmentDurationSec: number;
+  segmentsCount: number;
+  resolvedUrl: string;
+}> {
+  const urlCheck = validateSafeExternalHttpUrl(manifestUrl);
+  if (!urlCheck.ok) {
+    throw new Error(urlCheck.reason);
+  }
+  const { text, finalUrl } = await fetchSafeExternalText(urlCheck.url.toString(), 8000);
+  if (!text.includes('#EXTM3U')) {
+    throw new Error('La URL remota no devolvió un manifiesto HLS (#EXTM3U) válido.');
+  }
+
+  const isMaster = /#EXT-X-STREAM-INF:/i.test(text);
+  let parsed = isMaster ? null : parseMediaPlaylistText(text, finalUrl);
+  if (isMaster) {
+    const variantUrl = pickMasterVariantUrl(text, finalUrl);
+    if (!variantUrl) {
+      throw new Error('El master .m3u8 remoto no contiene variantes reproducibles.');
+    }
+    const sub = await fetchSafeExternalText(variantUrl, 8000);
+    parsed = parseMediaPlaylistText(sub.text, sub.finalUrl);
+  }
+
+  if (!parsed || parsed.segments.length === 0) {
+    throw new Error('El manifiesto .m3u8 remoto no contiene segmentos de video válidos.');
+  }
+
+  const full: ParsedRemoteHlsManifest = {
+    manifestUrl: finalUrl,
+    ...parsed,
+  };
+  remoteManifestCache.set(urlCheck.url.toString(), { fetchedAtMs: Date.now(), parsed: full });
+  return {
+    durationSec: parsed.totalDurationSec,
+    segmentDurationSec: parsed.segmentDurationSec,
+    segmentsCount: parsed.segments.length,
+    resolvedUrl: finalUrl,
+  };
+}
+
+export function resolveLocalMediaFile(asset: MediaAsset | undefined): string | null {
+  if (!asset) return null;
+  const candidateNames: string[] = [];
+  if (asset.masterBackupPath) candidateNames.push(path.basename(asset.masterBackupPath));
+  const candidateUrl = asset.mediaUrl || asset.filePath;
+  if (candidateUrl && candidateUrl.startsWith('/api/media/')) {
+    candidateNames.push(path.basename(candidateUrl));
+  }
+  if (asset.fileName) {
+    candidateNames.push(path.basename(asset.fileName));
+  }
+
+  for (const baseName of candidateNames) {
+    if (!baseName) continue;
+    const inUploads = path.resolve(MEDIA_UPLOADS_DIR, baseName);
+    if (inUploads.startsWith(MEDIA_UPLOADS_DIR + path.sep) && fs.existsSync(inUploads)) {
+      return inUploads;
+    }
+    const inMasters = path.resolve(MEDIA_MASTERS_DIR, baseName);
+    if (inMasters.startsWith(MEDIA_MASTERS_DIR + path.sep) && fs.existsSync(inMasters)) {
+      return inMasters;
+    }
+  }
+  return null;
+}
+
+function parseResolution(resStr: string): { width: number; height: number } {
+  const m = /^(\d{3,4})x(\d{3,4})$/.exec(resStr.trim());
+  if (!m) return { width: 1280, height: 720 };
+  const width = Math.max(320, Math.min(3840, Number(m[1]) || 1280));
+  const height = Math.max(240, Math.min(2160, Number(m[2]) || 720));
+  return { width: width - (width % 2), height: height - (height % 2) };
+}
+
+function escapeDrawtext(text: string): string {
+  return String(text ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, '')
+    .replace(/%/g, '\\%')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
+    .slice(0, 72);
+}
+
+export function getVodHlsDir(slug: string): string {
+  const safeSlug = String(slug || '').replace(/[^a-z0-9-]/gi, '').toLowerCase();
+  if (!safeSlug) throw new Error('Slug inválido para carpeta HLS.');
+  const vodFolder = path.resolve(VOD_LAB_DIR, safeSlug);
+  if (!vodFolder.startsWith(VOD_LAB_DIR + path.sep)) {
+    throw new Error('Ruta HLS fuera del directorio VOD.');
+  }
+  const hlsDir = path.resolve(vodFolder, 'hls');
+  if (!hlsDir.startsWith(vodFolder + path.sep)) {
+    throw new Error('Subcarpeta HLS inválida.');
+  }
+  return hlsDir;
+}
+
+export interface ParsedVodHlsSegment {
+  fileName: string;
+  fullPath: string;
+  durationSec: number;
+  startSec: number;
+  endSec: number;
+}
+
+export interface ParsedVodHlsManifest {
+  hlsDir: string;
+  indexPath: string;
+  segments: ParsedVodHlsSegment[];
+  totalDurationSec: number;
+  segmentDurationSec: number;
+}
+
+function readHlsSegmentsFromDir(
+  hlsDir: string
+): { segments: ParsedVodHlsSegment[]; targetDur: number; totalSec: number } | null {
+  const indexPath = path.resolve(hlsDir, 'index.m3u8');
+  if (!fs.existsSync(indexPath)) return null;
+  const raw = fs.readFileSync(indexPath, 'utf-8');
+  const lines = raw.split(/\r?\n/);
+  const segments: ParsedVodHlsSegment[] = [];
+  let pendingDur = 4;
+  let targetDur = 0;
+  let cursor = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const parsedTarget = Number(line.slice('#EXT-X-TARGETDURATION:'.length));
+      if (Number.isFinite(parsedTarget) && parsedTarget > 0) targetDur = Math.round(parsedTarget);
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const val = Number(line.slice('#EXTINF:'.length).split(',')[0]);
+      if (Number.isFinite(val) && val > 0) pendingDur = val;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    const cleanSegName = path.basename(line.split('?')[0]);
+    if (!/^[a-zA-Z0-9._-]+\.ts$/i.test(cleanSegName)) continue;
+    const fullPath = path.resolve(hlsDir, cleanSegName);
+    if (!fullPath.startsWith(hlsDir + path.sep) || !fs.existsSync(fullPath)) continue;
+
+    const dur = Math.max(0.25, pendingDur);
+    segments.push({
+      fileName: cleanSegName,
+      fullPath,
+      durationSec: dur,
+      startSec: cursor,
+      endSec: cursor + dur,
+    });
+    cursor += dur;
+    pendingDur = targetDur || 4;
+  }
+
+  if (segments.length === 0) return null;
+  return { segments, targetDur, totalSec: cursor };
+}
+
+const vodManifestCache = new Map<string, { stamp: string; parsed: ParsedVodHlsManifest }>();
+
+function fileStamp(target: string): string | null {
+  try {
+    const st = fs.statSync(target);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads a VOD HLS manifest in place. First looks in the lab's own vod-lab/hls output,
+ * then in the server videoteca folder (imported clips link to it; nothing is copied).
+ *
+ * El resultado se cachea por ruta + mtime: `readHlsSegmentsFromDir` valida con
+ * existsSync CADA segmento (801 en un programa de 1 h) y esto se llamaba una vez
+ * por bucket y por petición de manifiesto (>20 000 stat/s), lo que por sí solo
+ * consumía un núcleo del servidor.
+ */
+export function parseVodHlsManifest(slug: string): ParsedVodHlsManifest | null {
+  try {
+    const candidates: string[] = [];
+    try {
+      candidates.push(getVodHlsDir(slug));
+    } catch {
+      // ignore invalid slug for the lab folder; the videoteca path is validated below
+    }
+
+    const rawSlug = String(slug || '').trim();
+    const safeLibrarySlug =
+      /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,120}$/.test(rawSlug) && !rawSlug.includes('..')
+        ? rawSlug
+        : null;
+    if (safeLibrarySlug) {
+      const libraryFolder = path.resolve(SERVER_VIDEO_LIBRARY_DIR, safeLibrarySlug);
+      if (libraryFolder.startsWith(SERVER_VIDEO_LIBRARY_DIR + path.sep)) {
+        candidates.push(libraryFolder);
+      }
+    }
+
+    for (const hlsDir of candidates) {
+      const indexPath = path.resolve(hlsDir, 'index.m3u8');
+      const stamp = fileStamp(indexPath);
+      if (!stamp) continue;
+      const cachedEntry = vodManifestCache.get(indexPath);
+      if (cachedEntry && cachedEntry.stamp === stamp) return cachedEntry.parsed;
+      const parsed = readHlsSegmentsFromDir(hlsDir);
+      if (!parsed) continue;
+      const result: ParsedVodHlsManifest = {
+        hlsDir,
+        indexPath,
+        segments: parsed.segments,
+        totalDurationSec: Math.max(1, Math.round(parsed.totalSec)),
+        segmentDurationSec: Math.max(
+          2,
+          Math.round(parsed.targetDur || parsed.segments[0]?.durationSec || 4)
+        ),
+      };
+      if (vodManifestCache.size > 60) {
+        const oldest = vodManifestCache.keys().next().value;
+        if (oldest) vodManifestCache.delete(oldest);
+      }
+      vodManifestCache.set(indexPath, { stamp, parsed: result });
+      return result;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function probeMediaTechnicalMeta(filePath: string): Promise<{
+  durationSec?: number;
+  resolution?: string;
+  fps?: number;
+}> {
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,r_frame_rate:format=duration',
+        '-of', 'json',
+        filePath,
+      ],
+      { timeout: 6000 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve({});
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            streams?: Array<{ width?: number; height?: number; r_frame_rate?: string }>;
+            format?: { duration?: string };
+          };
+          const stream = parsed.streams?.[0];
+          const durRaw = Number(parsed.format?.duration);
+          const durationSec = Number.isFinite(durRaw) && durRaw > 0 ? Math.max(1, Math.round(durRaw)) : undefined;
+          const resolution =
+            stream?.width && stream?.height ? `${stream.width}x${stream.height}` : undefined;
+          let fps: number | undefined;
+          if (stream?.r_frame_rate) {
+            const [num, den] = stream.r_frame_rate.split('/').map(Number);
+            if (num > 0 && den > 0) {
+              fps = Math.round((num / den) * 100) / 100;
+            }
+          }
+          resolve({ durationSec, resolution, fps });
+        } catch {
+          resolve({});
+        }
+      }
+    );
+  });
+}
+
+function hasAudioStream(filePath: string): Promise<boolean> {
+  if (audioProbeCache.has(filePath)) {
+    return Promise.resolve(audioProbeCache.get(filePath)!);
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', filePath],
+      { timeout: 4000 },
+      (err, stdout) => {
+        const hasAudio = !err && stdout.trim().includes('audio');
+        audioProbeCache.set(filePath, hasAudio);
+        resolve(hasAudio);
+      }
+    );
+  });
+}
+
+function runFfmpegToFile(args: string[], outPath: string, timeoutMs = 20000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error('FFmpeg timeout generando segmento HLS.'));
+    }, timeoutMs);
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf-8');
+    });
+
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg salió con código ${code}: ${stderr.slice(-400)}`));
+      }
+    });
+  });
+}
+
+async function encodeSegmentBuffer(spec: SegmentEncodeSpec): Promise<Buffer> {
+  ensureCacheDirs();
+  const cachedTsPath = path.join(HLS_CACHE_DIR, spec.segFile);
+  if (fs.existsSync(cachedTsPath) && fs.statSync(cachedTsPath).size > 0) {
+    return fs.readFileSync(cachedTsPath);
+  }
+
+  await acquireFfmpegSlot();
+  try {
+    if (fs.existsSync(cachedTsPath) && fs.statSync(cachedTsPath).size > 0) {
+      return fs.readFileSync(cachedTsPath);
+    }
+
+    const tmpOut = path.join(HLS_CACHE_DIR, `.tmp-${process.pid}-${Date.now()}-${spec.segFile}`);
+    const { width, height } = parseResolution(spec.targetResolution);
+    const fps = spec.targetFps > 0 ? spec.targetFps : 30;
+    const gop = Math.max(2, Math.round(fps * Math.max(0.1, spec.durationSec)));
+    const vsync = spec.rateMode === 'CFR' ? 'cfr' : 'vfr';
+    const scaleChain = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,fps=${fps},setsar=1`;
+
+    const encodeCommonArgs = [
+      '-c:v', 'libx264',
+      '-profile:v', 'main',
+      '-level', '4.0',
+      '-pix_fmt', 'yuv420p',
+      '-preset', 'ultrafast',
+      '-tune', 'zerolatency',
+      '-vsync', vsync,
+      '-g', String(gop),
+      '-keyint_min', String(gop),
+      '-sc_threshold', '0',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-ar', '48000',
+      '-ac', '2',
+      '-muxdelay', '0',
+      '-muxpreload', '0',
+      '-output_ts_offset', spec.ptsOffset.toFixed(3),
+      '-f', 'mpegts',
+      tmpOut,
+    ];
+
+    const mediaSource = spec.localFilePath || spec.externalMediaUrl;
+    let encodedFromMedia = false;
+
+    // Fast low-CPU stream-copy path for aligned VOD HLS segments; frame-exact slice transcode at sub-second cut boundaries
+    if (spec.assetSlug && !spec.externalMediaUrl) {
+      const vodHls = parseVodHlsManifest(spec.assetSlug);
+      if (vodHls && vodHls.segments.length > 0) {
+        const winStart = Math.max(0, spec.srcStartSec);
+        const winEnd = winStart + Math.max(0.04, spec.durationSec);
+        const covering = vodHls.segments.filter(
+          (seg) => seg.endSec > winStart + 0.02 && seg.startSec < winEnd - 0.02
+        );
+        if (covering.length > 0) {
+          const offsetInFirst = Math.max(0, winStart - covering[0].startSec);
+          // Stream copy only when the requested cut lands on the source segment grid
+          // (0-120 ms tolerance). On this hardware a real-time 720p transcode is not
+          // possible, so aligned segments are remuxed with zero decode cost.
+          // Si el corte cae en la frontera y la ventana se pasa unos milisegundos
+          // al segmento siguiente, el concat de 2 .ts se copia igual: el transcode
+          // de 720p costaba ~4,5 s de CPU por segmento (100% de 2 núcleos) y era
+          // lo que congelaba el vivo. La copia tarda ~0,3 s. El desfase que queda
+          // (decenas de ms de solape) ya existía en la ruta de transcode.
+          const canStreamCopy = covering.length <= 2 && offsetInFirst < 0.12;
+          const inputArg =
+            covering.length === 1
+              ? covering[0].fullPath
+              : `concat:${covering.slice(0, 2).map((s) => s.fullPath).join('|')}`;
+
+          if (canStreamCopy) {
+            try {
+              // Segments are read in place from the videoteca; -copyts + -start_at_zero
+              // rebases each source segment to its own playlist origin so consecutive
+              // buckets keep a continuous absolute PTS after -output_ts_offset.
+              const copyArgs = [
+                '-y',
+                '-hide_banner',
+                '-loglevel', 'error',
+                '-copyts',
+                '-start_at_zero',
+                '-i', inputArg,
+                '-t', spec.durationSec.toFixed(3),
+                '-c', 'copy',
+                '-muxdelay', '0',
+                '-muxpreload', '0',
+                '-output_ts_offset', spec.ptsOffset.toFixed(3),
+                '-f', 'mpegts',
+                tmpOut,
+              ];
+              await runFfmpegToFile(copyArgs, tmpOut, 10000);
+              encodedFromMedia = true;
+            } catch {
+              if (fs.existsSync(tmpOut)) {
+                try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+              }
+              encodedFromMedia = false;
+            }
+          } else {
+            // Frame-accurate transcode using only the 1-3 covering boundary .ts files (very low CPU)
+            try {
+              const segHasAudio = await hasAudioStream(covering[0].fullPath);
+              const exactArgs = [
+                '-y',
+                '-hide_banner',
+                '-loglevel', 'error',
+                '-i', inputArg,
+                ...(offsetInFirst > 0.01 ? ['-ss', offsetInFirst.toFixed(3)] : []),
+                '-t', spec.durationSec.toFixed(3),
+              ];
+              if (!segHasAudio) {
+                exactArgs.push('-f', 'lavfi', '-t', spec.durationSec.toFixed(3), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+                exactArgs.push('-vf', scaleChain, '-map', '0:v:0', '-map', '1:a:0');
+              } else {
+                exactArgs.push('-vf', scaleChain, '-map', '0:v:0', '-map', '0:a:0?');
+                exactArgs.push('-af', 'apad', '-shortest');
+              }
+              exactArgs.push(...encodeCommonArgs);
+              await runFfmpegToFile(exactArgs, tmpOut, 15000);
+              encodedFromMedia = true;
+            } catch {
+              if (fs.existsSync(tmpOut)) {
+                try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+              }
+              encodedFromMedia = false;
+            }
+          }
+        }
+      }
+    }
+
+    if (!encodedFromMedia && spec.externalMediaUrl && isM3u8Url(spec.externalMediaUrl)) {
+      const safeExternalCheck = validateSafeExternalHttpUrl(spec.externalMediaUrl);
+      if (safeExternalCheck.ok) {
+        const remoteHls = await parseRemoteHlsManifest(safeExternalCheck.url.toString());
+        if (remoteHls && remoteHls.segments.length > 0) {
+          const winStart = Math.max(0, spec.srcStartSec);
+          const winEnd = winStart + Math.max(0.04, spec.durationSec);
+          const covering = remoteHls.segments.filter(
+            (seg) => seg.endSec > winStart + 0.02 && seg.startSec < winEnd - 0.02
+          );
+          if (covering.length === 1) {
+            const singleSeg = covering[0];
+            const offsetInFirst = Math.max(0, winStart - singleSeg.startSec);
+            try {
+              const segArgs = [
+                '-y',
+                '-hide_banner',
+                '-loglevel', 'error',
+                ...(offsetInFirst > 0.01 ? ['-ss', offsetInFirst.toFixed(3)] : []),
+                '-t', spec.durationSec.toFixed(3),
+                '-i', singleSeg.url,
+                '-vf', scaleChain,
+                '-map', '0:v:0',
+                '-map', '0:a:0?',
+                '-af', 'apad',
+                '-shortest',
+                ...encodeCommonArgs,
+              ];
+              await runFfmpegToFile(segArgs, tmpOut, 18000);
+              encodedFromMedia = true;
+            } catch {
+              if (fs.existsSync(tmpOut)) {
+                try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+              }
+              encodedFromMedia = false;
+            }
+          }
+        }
+      }
+    }
+
+    if (!encodedFromMedia && mediaSource) {
+      const externalValid = spec.externalMediaUrl ? validateSafeExternalHttpUrl(spec.externalMediaUrl).ok : true;
+      if (externalValid) {
+        try {
+          const mp4HasAudio = spec.localFilePath ? await hasAudioStream(spec.localFilePath) : true;
+          const args = [
+            '-y',
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-ss', spec.srcStartSec.toFixed(3),
+            '-t', spec.durationSec.toFixed(3),
+            '-i', mediaSource,
+          ];
+          if (!mp4HasAudio) {
+            args.push('-f', 'lavfi', '-t', spec.durationSec.toFixed(3), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+            args.push('-vf', scaleChain, '-map', '0:v:0', '-map', '1:a:0');
+          } else {
+            args.push('-vf', scaleChain, '-map', '0:v:0', '-map', '0:a:0?');
+            args.push('-af', 'apad');
+            args.push('-shortest');
+          }
+          args.push(...encodeCommonArgs);
+          await runFfmpegToFile(args, tmpOut);
+          encodedFromMedia = true;
+        } catch {
+          if (fs.existsSync(tmpOut)) {
+            try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+          }
+          encodedFromMedia = false;
+        }
+      }
+    }
+
+    if (!encodedFromMedia) {
+      // Synthesize a broadcast continuity card matching the exact technical profile
+      const accentColor = /^#[0-9a-fA-F]{6}$/.test(spec.accentHex) ? spec.accentHex : '#F59E0B';
+      const titleTxt = escapeDrawtext(spec.title);
+      const badgeTxt = escapeDrawtext(`${spec.channelName} | ${spec.badge}`);
+      const tcTxt = escapeDrawtext(
+        `SEG ${spec.durationSec.toFixed(1)}s  |  ${width}x${height} ${fps}fps ${spec.rateMode}  |  IN ${spec.inSecLabel}s`
+      );
+
+      const drawVf = [
+        `drawbox=x=0:y=0:w=iw:h=8:color=${accentColor}:t=fill`,
+        `drawbox=x=48:y=56:w=360:h=36:color=${accentColor}@0.9:t=fill`,
+        `drawtext=text='${badgeTxt}':x=60:y=66:fontsize=20:fontcolor=black`,
+        `drawtext=text='${titleTxt}':x=(w-text_w)/2:y=(h-text_h)/2-14:fontsize=34:fontcolor=white`,
+        `drawtext=text='${tcTxt}':x=(w-text_w)/2:y=(h-text_h)/2+38:fontsize=18:fontcolor=#94A3B8`,
+        'setsar=1',
+      ].join(',');
+
+      const slateArgsWithText = [
+        '-y',
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-f', 'lavfi',
+        '-i', `color=c=#0F172A:s=${width}x${height}:r=${fps}:d=${spec.durationSec.toFixed(3)}`,
+        '-f', 'lavfi',
+        '-i', `anullsrc=channel_layout=stereo:sample_rate=48000`,
+        '-t', spec.durationSec.toFixed(3),
+        '-vf', drawVf,
+        '-map', '0:v:0',
+        '-map', '1:a:0',
+        ...encodeCommonArgs,
+      ];
+
+      try {
+        await runFfmpegToFile(slateArgsWithText, tmpOut);
+      } catch {
+        if (fs.existsSync(tmpOut)) {
+          try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+        }
+        // Guaranteed fallback without drawtext in case fontconfig isn't present
+        const safeArgs = [
+          '-y',
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-f', 'lavfi',
+          '-i', `color=c=#111827:s=${width}x${height}:r=${fps}:d=${spec.durationSec.toFixed(3)}`,
+          '-f', 'lavfi',
+          '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+          '-t', spec.durationSec.toFixed(3),
+          '-vf', `drawbox=x=0:y=0:w=iw:h=10:color=${accentColor}:t=fill,setsar=1`,
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+          ...encodeCommonArgs,
+        ];
+        await runFfmpegToFile(safeArgs, tmpOut);
+      }
+    }
+
+    fs.renameSync(tmpOut, cachedTsPath);
+    enforceCacheCap();
+    return fs.readFileSync(cachedTsPath);
+  } finally {
+    releaseFfmpegSlot();
+  }
+}
+
+function buildSegmentKey(spec: Omit<SegmentEncodeSpec, 'segFile'>): string {
+  const hash = crypto
+    .createHash('sha1')
+    .update(
+      JSON.stringify([
+        spec.targetResolution,
+        spec.targetFps,
+        spec.rateMode,
+        spec.durationSec,
+        Number(spec.ptsOffset.toFixed(3)),
+        spec.srcStartSec,
+        spec.assetSlug || '',
+        spec.hlsPresegmentedBy || '',
+        spec.localFilePath || '',
+        spec.externalMediaUrl || '',
+        spec.localFilePath ? '' : spec.title,
+        spec.localFilePath ? '' : spec.badge,
+      ])
+    )
+    .digest('hex')
+    .slice(0, 20);
+  return `seg_${hash}.ts`;
+}
+
+// === Background 1-by-1 VOD Pre-segmentation Worker (Home Server Friendly) ===
+export interface PresegStatusPatch {
+  hlsStatus: 'queued' | 'processing' | 'ready' | 'error';
+  hlsProgressPct: number;
+  hlsPlaylistUrl?: string;
+  hlsSegmentsCount?: number;
+  hlsPresegmentedBy?: 'auto' | 'imported';
+  hlsError?: string;
+  masterBackupPath?: string;
+}
+
+interface PresegJob {
+  asset: MediaAsset;
+  targetResolution: string;
+  targetFps: number;
+  rateMode: 'CFR' | 'VFR';
+  segmentDurationSec: number;
+  onUpdate: (assetId: string, patch: PresegStatusPatch) => void;
+}
+
+const presegQueue: PresegJob[] = [];
+const queuedAssetIds = new Set<string>();
+let presegWorkerRunning = false;
+
+async function runSinglePresegJob(job: PresegJob): Promise<void> {
+  const { asset, targetResolution, targetFps, rateMode, segmentDurationSec, onUpdate } = job;
+  const sourceFile = resolveLocalMediaFile(asset);
+  const existingHls = parseVodHlsManifest(asset.slug);
+
+  const effectiveSource = sourceFile || existingHls?.indexPath;
+  if (!effectiveSource) {
+    onUpdate(asset.id, {
+      hlsStatus: 'error',
+      hlsProgressPct: 0,
+      hlsError: 'Archivo multimedia físico no disponible para pre-segmentar.',
+    });
+    return;
+  }
+
+  onUpdate(asset.id, {
+    hlsStatus: 'processing',
+    hlsProgressPct: 2,
+    hlsError: undefined,
+  });
+
+  const hlsDir = getVodHlsDir(asset.slug);
+  const vodFolder = path.dirname(hlsDir);
+  if (!fs.existsSync(vodFolder)) fs.mkdirSync(vodFolder, { recursive: true });
+  const tmpDir = path.resolve(vodFolder, `.tmp-hls-${Date.now()}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+
+  const { width, height } = parseResolution(targetResolution);
+  const fps = targetFps > 0 ? targetFps : 30;
+  const gop = Math.max(10, Math.round(fps)); // 1s IDR keyframes for accurate Ocultador stream-copy slicing
+  const vsync = rateMode === 'CFR' ? 'cfr' : 'vfr';
+  const segDur = Math.max(2, Math.min(10, Math.round(segmentDurationSec || 4)));
+  const scaleChain = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,fps=${fps},setsar=1`;
+
+  const hasAudio = sourceFile ? await hasAudioStream(sourceFile) : true;
+  const tmpPlaylist = path.join(tmpDir, 'index.m3u8');
+  const tmpSegPattern = path.join(tmpDir, 'seg_%05d.ts');
+
+  const args: string[] = [
+    '-y',
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-progress', 'pipe:1',
+    '-i', effectiveSource,
+  ];
+
+  if (!hasAudio) {
+    args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+    args.push('-vf', scaleChain, '-map', '0:v:0', '-map', '1:a:0', '-shortest');
+  } else {
+    args.push('-vf', scaleChain, '-map', '0:v:0', '-map', '0:a:0?');
+  }
+
+  args.push(
+    '-c:v', 'libx264',
+    '-profile:v', 'main',
+    '-level', '4.0',
+    '-pix_fmt', 'yuv420p',
+    '-preset', 'veryfast',
+    '-crf', '23',
+    '-vsync', vsync,
+    '-g', String(gop),
+    '-keyint_min', String(gop),
+    '-sc_threshold', '0',
+    '-force_key_frames', 'expr:gte(t,n_forced*1)',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-ar', '48000',
+    '-ac', '2',
+    '-f', 'hls',
+    '-hls_time', String(segDur),
+    '-hls_playlist_type', 'vod',
+    '-hls_flags', 'independent_segments',
+    '-hls_segment_filename', tmpSegPattern,
+    tmpPlaylist
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    let lastPct = 2;
+    const totalMs = Math.max(1000, (asset.durationSec || 30) * 1000);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      const txt = chunk.toString('utf-8');
+      const m = /out_time_us=(\d+)/.exec(txt);
+      if (m) {
+        const outMs = Number(m[1]) / 1000;
+        const pct = Math.max(2, Math.min(98, Math.round((outMs / totalMs) * 100)));
+        if (pct >= lastPct + 8) {
+          lastPct = pct;
+          onUpdate(asset.id, {
+            hlsStatus: 'processing',
+            hlsProgressPct: pct,
+          });
+        }
+      }
+    });
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf-8');
+    });
+
+    const timeout = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      reject(new Error('Tiempo agotado pre-segmentando video.'));
+    }, 20 * 60 * 1000);
+
+    proc.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+
+    proc.on('close', (code) => {
+      clearTimeout(timeout);
+      if (code === 0 && fs.existsSync(tmpPlaylist)) {
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg pre-segmentación salió con código ${code}: ${stderr.slice(-300)}`));
+      }
+    });
+  });
+
+  if (fs.existsSync(hlsDir)) {
+    fs.rmSync(hlsDir, { recursive: true, force: true });
+  }
+  fs.renameSync(tmpDir, hlsDir);
+  clearHlsCache();
+
+  // Archive complete master file from media-uploads/ to media-masters/ backup folder
+  let masterBackupPath = asset.masterBackupPath;
+  if (sourceFile && sourceFile.startsWith(MEDIA_UPLOADS_DIR + path.sep) && fs.existsSync(sourceFile)) {
+    try {
+      if (!fs.existsSync(MEDIA_MASTERS_DIR)) {
+        fs.mkdirSync(MEDIA_MASTERS_DIR, { recursive: true });
+      }
+      const backupFileName = path.basename(sourceFile);
+      const destMaster = path.resolve(MEDIA_MASTERS_DIR, backupFileName);
+      if (destMaster.startsWith(MEDIA_MASTERS_DIR + path.sep)) {
+        fs.renameSync(sourceFile, destMaster);
+        masterBackupPath = `/media-masters/${backupFileName}`;
+      }
+    } catch {
+      // Non-fatal if filesystem move fails
+    }
+  }
+
+  const parsed = parseVodHlsManifest(asset.slug);
+  onUpdate(asset.id, {
+    hlsStatus: 'ready',
+    hlsProgressPct: 100,
+    hlsPlaylistUrl: `/api/vod-hls/${asset.slug}/index.m3u8`,
+    hlsSegmentsCount: parsed?.segments.length ?? 0,
+    hlsPresegmentedBy: 'auto',
+    hlsError: undefined,
+    masterBackupPath,
+  });
+}
+
+async function pumpPresegQueue(): Promise<void> {
+  if (presegWorkerRunning) return;
+  presegWorkerRunning = true;
+  try {
+    while (presegQueue.length > 0) {
+      const nextJob = presegQueue.shift();
+      if (!nextJob) continue;
+      queuedAssetIds.delete(nextJob.asset.id);
+      try {
+        await runSinglePresegJob(nextJob);
+      } catch (err) {
+        const tmpPrefix = '.tmp-hls-';
+        try {
+          const vodFolder = path.dirname(getVodHlsDir(nextJob.asset.slug));
+          if (fs.existsSync(vodFolder)) {
+            for (const entry of fs.readdirSync(vodFolder)) {
+              if (entry.startsWith(tmpPrefix)) {
+                fs.rmSync(path.join(vodFolder, entry), { recursive: true, force: true });
+              }
+            }
+          }
+        } catch {
+          // ignore cleanup
+        }
+        nextJob.onUpdate(nextJob.asset.id, {
+          hlsStatus: 'error',
+          hlsProgressPct: 0,
+          hlsError: err instanceof Error ? err.message : 'Error generando segmentos HLS.',
+        });
+      }
+    }
+  } finally {
+    presegWorkerRunning = false;
+  }
+}
+
+export function enqueueVodPresegmentation(job: PresegJob): boolean {
+  const hasSource = Boolean(resolveLocalMediaFile(job.asset) || parseVodHlsManifest(job.asset.slug));
+  if (!hasSource) return false;
+  if (queuedAssetIds.has(job.asset.id)) return false;
+
+  queuedAssetIds.add(job.asset.id);
+  job.onUpdate(job.asset.id, {
+    hlsStatus: 'queued',
+    hlsProgressPct: 0,
+    hlsError: undefined,
+  });
+  presegQueue.push(job);
+  void pumpPresegQueue();
+  return true;
+}
+
+function registerSegmentSpec(rawSpec: Omit<SegmentEncodeSpec, 'segFile'>): string {
+  const segFile = buildSegmentKey(rawSpec);
+  const fullSpec: SegmentEncodeSpec = { ...rawSpec, segFile };
+  segmentSpecMemory.set(segFile, fullSpec);
+  try {
+    ensureCacheDirs();
+    const specFile = path.join(HLS_SPECS_DIR, `${segFile}.json`);
+    if (!fs.existsSync(specFile)) {
+      fs.writeFileSync(specFile, JSON.stringify(fullSpec), 'utf-8');
+    }
+  } catch {
+    // non-fatal
+  }
+  return segFile;
+}
+
+export function getOrEncodeHlsSegment(segFile: string): Promise<Buffer> | null {
+  const cleanName = path.basename(segFile);
+  if (!/^seg_[a-f0-9]{16,32}\.ts$/.test(cleanName)) {
+    return null;
+  }
+
+  const cachedTsPath = path.join(HLS_CACHE_DIR, cleanName);
+  if (fs.existsSync(cachedTsPath) && fs.statSync(cachedTsPath).size > 0) {
+    return Promise.resolve(fs.readFileSync(cachedTsPath));
+  }
+
+  let spec = segmentSpecMemory.get(cleanName);
+  if (!spec) {
+    const specFile = path.join(HLS_SPECS_DIR, `${cleanName}.json`);
+    if (fs.existsSync(specFile)) {
+      try {
+        spec = JSON.parse(fs.readFileSync(specFile, 'utf-8')) as SegmentEncodeSpec;
+        segmentSpecMemory.set(cleanName, spec);
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!spec) return null;
+
+  const existing = inFlightEncodes.get(cleanName);
+  if (existing) return existing;
+
+  const work = encodeSegmentBuffer(spec).finally(() => {
+    inFlightEncodes.delete(cleanName);
+  });
+  inFlightEncodes.set(cleanName, work);
+  return work;
+}
+
+function prewarmSegments(segFiles: string[]): void {
+  // Los últimos son los que el reproductor pedirá a continuación (el vivo
+  // avanza hacia el final de la ventana). Precalentar los primeros solo
+  // calentaba segmentos ya emitidos y el vivo seguía llegando en frío.
+  for (const segFile of segFiles.slice(-3)) {
+    const cachedTsPath = path.join(HLS_CACHE_DIR, segFile);
+    if (fs.existsSync(cachedTsPath)) continue;
+    if (inFlightEncodes.has(segFile)) continue;
+    const p = getOrEncodeHlsSegment(segFile);
+    if (p) p.catch(() => {});
+  }
+}
+
+function triggerNonBlockingAdPrefetch(params: {
+  cacheKey: string;
+  availId: string;
+  availName: string;
+  scteEventId: string;
+  durationSec: number;
+  rating: string;
+  category: string;
+  channelSlug: string;
+  connector: ExternalAdConnectorConfig;
+}): void {
+  if (!params.connector.enabled || params.connector.mode !== 'external_api' || !params.connector.endpointUrl.trim()) {
+    return;
+  }
+  const existing = externalAdCache.get(params.cacheKey);
+  if (existing && existing.expiresAt > Date.now()) return;
+  if (inFlightAdPrefetches.has(params.cacheKey)) return;
+
+  const urlCheck = validateSafeExternalHttpUrl(params.connector.endpointUrl);
+  if (!urlCheck.ok) return;
+
+  inFlightAdPrefetches.add(params.cacheKey);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (params.connector.apiKeyHeader?.trim()) {
+    headers['Authorization'] = params.connector.apiKeyHeader.trim();
+  }
+
+  const timeoutMs = Math.max(250, Math.min(5000, params.connector.timeoutMs || 1500));
+
+  fetch(urlCheck.url.toString(), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      channelSlug: params.channelSlug,
+      availId: params.availId,
+      availName: params.availName,
+      scteEventId: params.scteEventId,
+      durationSec: params.durationSec,
+      rating: params.rating,
+      category: params.category,
+      scheduledAt: new Date().toISOString(),
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+    .then(async (resp) => {
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = (await resp.json()) as { spots?: ExternalAdSpotResponse[] };
+      const validSpots: ExternalAdSpotResponse[] = [];
+      let total = 0;
+      for (const s of Array.isArray(json.spots) ? json.spots : []) {
+        const dur = Math.max(1, Math.round(Number(s.durationSec) || 0));
+        if (dur <= 0 || total + dur > params.durationSec) continue;
+        const safeUrl = s.mediaUrl ? validateSafeExternalHttpUrl(s.mediaUrl) : { ok: false as const };
+        if (!safeUrl.ok) continue;
+        validSpots.push({
+          spotId: String(s.spotId || `spot-${validSpots.length + 1}`),
+          title: String(s.title || 'Spot Comercial Externo'),
+          mediaUrl: safeUrl.url.toString(),
+          durationSec: dur,
+          creativeUpid: s.creativeUpid ? String(s.creativeUpid) : undefined,
+        });
+        total += dur;
+      }
+      externalAdCache.set(params.cacheKey, {
+        fetchedAt: Date.now(),
+        expiresAt: Date.now() + 90_000,
+        spots: validSpots,
+        usedFallback: validSpots.length === 0,
+      });
+    })
+    .catch(() => {
+      externalAdCache.set(params.cacheKey, {
+        fetchedAt: Date.now(),
+        expiresAt: Date.now() + 30_000,
+        spots: [],
+        usedFallback: true,
+      });
+    })
+    .finally(() => {
+      inFlightAdPrefetches.delete(params.cacheKey);
+    });
+}
+
+export function buildLiveHlsManifest(params: {
+  schedule: CompiledSchedule;
+  loop: LoopConfig;
+  metadataConfig: MetadataConfig;
+  slateInfo: SlateInfo;
+  sources: MediaAsset[];
+  avails?: AdAvailTemplate[];
+  adConnector?: ExternalAdConnectorConfig;
+  onItemAired?: (item: PlayoutQueueItem) => void;
+  onLoopItemAired?: (info: {
+    itemId: string;
+    assetId: string;
+    title: string;
+    durationSec: number;
+    unavailable: boolean;
+  }) => void;
+}): string {
+  const {
+    schedule,
+    loop,
+    metadataConfig,
+    slateInfo,
+    sources,
+    avails,
+    adConnector,
+    onItemAired,
+    onLoopItemAired,
+  } = params;
+  const assetMap = new Map(sources.map((a) => [a.id, a]));
+  const segDur = Math.max(2, Math.min(10, metadataConfig.hlsSegmentDurationSec || 4));
+  const windowSegCount = Math.max(4, Math.min(18, metadataConfig.hlsWindowSegments || 10));
+  const targetRes = metadataConfig.targetResolution || '1280x720';
+  const targetFps = metadataConfig.targetFps || 30;
+  const rateMode: 'CFR' | 'VFR' = metadataConfig.targetFrameRateMode || 'CFR';
+
+  const nowDate = new Date();
+  const clock = getChannelClockParts(metadataConfig.channelTimezone, nowDate);
+  const absEpochSec = Math.floor(nowDate.getTime() / 1000);
+  const currentBucket = Math.floor(absEpochSec / segDur);
+  // La ventana DEBE terminar en el bucket actual (live edge = ahora). Con
+  // `currentBucket - 1` el manifiesto publicaba hasta 44 s de contenido FUTURO
+  // que todavía no existía en disco: el reproductor pedía segmentos que no se
+  // habían generado, ffmpeg los fabricaba uno a uno bajo demanda y en este
+  // servidor de 2 núcleos no se llegaba al ritmo de 1 segmento / 4 s → corte
+  // congelado esperando el .ts. Ahora todo lo publicado ya ocurrió y se puede
+  // precalentar por delante del reproductor.
+  const mediaSequence = Math.max(1000, currentBucket - windowSegCount);
+
+  const safeChannelAttr = metadataConfig.channelName.replace(/"/g, '');
+  const safeBaseAttr = (metadataConfig.internalBaseName || 'PUIG').replace(/"/g, '');
+
+  const lines: string[] = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    `#EXT-X-TARGETDURATION:${segDur}`,
+    `#EXT-X-MEDIA-SEQUENCE:${mediaSequence}`,
+    `#EXT-X-PROGRAM-DATE-TIME:${new Date((mediaSequence * segDur) * 1000).toISOString()}`,
+    `#EXT-X-CHANNEL:NAME="${safeChannelAttr}",BASE="${safeBaseAttr}",MODE="${loop.active ? 'CONTINGENCY_LOOP' : 'LINEAR'}",TZ="${clock.timeZone}"`,
+    `#EXT-X-PROFILE:RESOLUTION="${targetRes}",FPS=${targetFps},RATE_MODE="${rateMode}",SEGMENT=${segDur}S`,
+  ];
+
+  const createdSegFiles: string[] = [];
+
+  if (loop.active) {
+    const fallbackLoopItem = {
+      id: 'loop-fallback',
+      assetId: slateInfo.activeSlateId,
+      title: slateInfo.title,
+      durationSec: 60,
+      order: 1,
+    };
+    // Every loop item must start and end on the HLS segment grid. If not, each
+    // block is phase-shifted against the presegmented VOD (so it cannot be
+    // stream-copied and needs a real-time 720p transcode) and the last partial
+    // block leaves a PTS gap that stalls the player. Round each item down to
+    // whole segments; the tail that does not complete a block is not aired.
+    const loopItems = (loop.items.length > 0 ? loop.items : [fallbackLoopItem])
+      .map((item) => ({
+        ...item,
+        durationSec: Math.floor(Math.max(1, Math.round(item.durationSec)) / segDur) * segDur,
+      }))
+      .filter((item) => item.durationSec >= segDur);
+    if (loopItems.length === 0) {
+      loopItems.push({ ...fallbackLoopItem, durationSec: segDur });
+    }
+    const totalLoopDur = loopItems.reduce((sum, li) => sum + li.durationSec, 0);
+    lines.push(`#EXT-X-SLATE-REASON:${loop.reason || 'Contingencia Activa'}`);
+
+    let prevLoopItemId: string | null = null;
+    for (let s = 0; s < windowSegCount; s++) {
+      const bucket = mediaSequence + s;
+      const offsetInLoop = (bucket * segDur) % totalLoopDur;
+      let acc = 0;
+      let picked = loopItems[0];
+      let itemOffset = 0;
+      for (const li of loopItems) {
+        const d = Math.max(1, li.durationSec);
+        if (offsetInLoop < acc + d) {
+          picked = li;
+          itemOffset = offsetInLoop - acc;
+          break;
+        }
+        acc += d;
+      }
+
+      if (prevLoopItemId !== null && prevLoopItemId !== picked.id) {
+        lines.push('#EXT-X-DISCONTINUITY');
+      }
+      prevLoopItemId = picked.id;
+
+      const asset = assetMap.get(picked.assetId);
+      const assetUnavailable = Boolean(asset && (asset.status ?? 'active') !== 'active');
+      const assetRemoteUrl = assetUnavailable
+        ? null
+        : isRemoteHttpUrl(asset?.externalMediaUrl)
+          ? asset!.externalMediaUrl!
+          : isRemoteHttpUrl(asset?.mediaUrl)
+            ? asset!.mediaUrl!
+            : null;
+      const vodHls = asset && !assetUnavailable ? parseVodHlsManifest(asset.slug) : null;
+      const useLocalVod = Boolean(vodHls && assetRemoteUrl && isVodLibraryUrl(assetRemoteUrl));
+      const specExternalUrl = useLocalVod ? null : assetRemoteUrl;
+      const localFile = assetUnavailable || specExternalUrl
+        ? null
+        : (useLocalVod ? null : (resolveLocalMediaFile(asset) || vodHls?.indexPath || null));
+      const loopTitle = assetUnavailable ? `NO DISPONIBLE · ${picked.title}` : picked.title;
+      onLoopItemAired?.({
+        itemId: picked.id,
+        assetId: picked.assetId,
+        title: loopTitle,
+        durationSec: picked.durationSec,
+        unavailable: assetUnavailable,
+      });
+      const segDuration = Math.max(1, Math.min(segDur, Math.max(1, picked.durationSec - itemOffset)));
+      const segFile = registerSegmentSpec({
+        title: loopTitle,
+        badge: assetUnavailable ? 'CLIP NO DISPONIBLE' : 'CONTINGENCY LOOP',
+        accentHex: slateInfo.accentHex || '#EF4444',
+        channelName: metadataConfig.channelName,
+        targetResolution: targetRes,
+        targetFps,
+        rateMode,
+        durationSec: segDuration,
+        ptsOffset: bucket * segDur,
+        srcStartSec: itemOffset,
+        localFilePath: specExternalUrl ? null : localFile,
+        externalMediaUrl: specExternalUrl,
+        assetSlug: specExternalUrl ? null : (asset?.slug ?? null),
+        hlsPresegmentedBy: specExternalUrl ? null : (asset?.hlsPresegmentedBy ?? (vodHls ? 'auto' : null)),
+        inSecLabel: itemOffset,
+        outSecLabel: itemOffset + segDuration,
+      });
+      createdSegFiles.push(segFile);
+      lines.push(`#EXTINF:${segDuration.toFixed(3)},[LOOP] ${loopTitle}`);
+      lines.push(`/api/hls/segments/${segFile}`);
+    }
+
+    prewarmSegments(createdSegFiles);
+    return lines.join('\n');
+  }
+
+  // LINEAR SCHEDULE MODE
+  if (schedule.queue.length === 0) {
+    for (let s = 0; s < 4; s++) {
+      const bucket = mediaSequence + s;
+      const segFile = registerSegmentSpec({
+        title: slateInfo.title,
+        badge: 'SLATE CONTINUIDAD',
+        accentHex: slateInfo.accentHex || '#F59E0B',
+        channelName: metadataConfig.channelName,
+        targetResolution: targetRes,
+        targetFps,
+        rateMode,
+        durationSec: segDur,
+        ptsOffset: bucket * segDur,
+        srcStartSec: s * segDur,
+        localFilePath: resolveLocalMediaFile(assetMap.get(slateInfo.activeSlateId)),
+        externalMediaUrl: null,
+        inSecLabel: 0,
+        outSecLabel: segDur,
+      });
+      createdSegFiles.push(segFile);
+      lines.push(`#EXTINF:${segDur.toFixed(3)},${slateInfo.title}`);
+      lines.push(`/api/hls/segments/${segFile}`);
+    }
+    prewarmSegments(createdSegFiles);
+    return lines.join('\n');
+  }
+
+  // Trigger non-blocking prefetch if an external ad server is configured and an avail item is playing/upcoming
+  if (adConnector?.enabled && adConnector.mode === 'external_api' && adConnector.endpointUrl.trim()) {
+    const upcomingScte = schedule.queue.find(
+      (q) => q.endSecOfDay > clock.secOfDay && q.startSecOfDay <= clock.secOfDay + 90 && q.scte35?.eventId
+    );
+    if (upcomingScte && upcomingScte.scte35?.eventId) {
+      const matchedAvail = avails?.find((a) => String(a.scte35.spliceEventId) === upcomingScte.scte35?.eventId);
+      triggerNonBlockingAdPrefetch({
+        cacheKey: `${upcomingScte.gridSlotId}:${upcomingScte.scte35.eventId}`,
+        availId: matchedAvail?.id ?? `avail-${upcomingScte.scte35.eventId}`,
+        availName: matchedAvail?.name ?? upcomingScte.title,
+        scteEventId: upcomingScte.scte35.eventId,
+        durationSec: upcomingScte.scte35.availSec ?? upcomingScte.durationSec,
+        rating: upcomingScte.rating,
+        category: upcomingScte.programTitle,
+        channelSlug: metadataConfig.channelSlug,
+        connector: adConnector,
+      });
+    }
+  }
+
+  const totalDaySec = 86400;
+  let prevQueueId: string | null = null;
+  let openCueEventId: string | null = null;
+
+  for (let s = 0; s < windowSegCount; s++) {
+    const bucket = mediaSequence + s;
+    // El contenido de cada segmento se ancla al mismo reloj absoluto que su PTS y su
+    // EXT-X-PROGRAM-DATE-TIME, pero expresado en hora local del canal. Así la ventana es
+    // determinista por bucket, no se desfasa por zona horaria y los segmentos remotos
+    // alineados (4s/4s) se reutilizan desde caché.
+    const bucketStartAbs = bucket * segDur;
+    const winStartSecOfDay =
+      (((clock.secOfDay + (bucketStartAbs - absEpochSec)) % totalDaySec) + totalDaySec) % totalDaySec;
+    let cursorOffsetInWin = 0;
+    let guard = 0;
+
+    // Round each program boundary down to the HLS segment grid so every emitted
+    // window starts at a source-segment boundary. This is what allows the encoder
+    // to stream-copy videoteca HLS instead of transcoding 720p on this CPU.
+    const snapToSegGrid = (sec: number): number => Math.floor(sec / segDur + 1e-6) * segDur;
+    const snappedStarts = schedule.queue.map((q) => snapToSegGrid(q.startSecOfDay));
+
+    while (segDur - cursorOffsetInWin >= 0.04 && guard < 8) {
+      guard++;
+      const targetSecOfDay =
+        ((winStartSecOfDay + cursorOffsetInWin) % totalDaySec + totalDaySec) % totalDaySec;
+
+      let item: PlayoutQueueItem | null = null;
+      let itemGridStart = 0;
+      let itemGridEnd = 0;
+      for (let qi = 0; qi < schedule.queue.length; qi++) {
+        const q = schedule.queue[qi];
+        const gridStart = snappedStarts[qi];
+        const gridEnd =
+          qi + 1 < schedule.queue.length ? snappedStarts[qi + 1] : q.endSecOfDay;
+        if (targetSecOfDay >= gridStart - 0.001 && targetSecOfDay < gridEnd - 0.001) {
+          item = q;
+          itemGridStart = gridStart;
+          itemGridEnd = gridEnd;
+          break;
+        }
+      }
+
+      if (item) {
+        onItemAired?.(item);
+      }
+
+      const remainingInWindow = Math.max(0.04, Math.round((segDur - cursorOffsetInWin) * 1000) / 1000);
+      if (!item) {
+        if (prevQueueId !== null && prevQueueId !== '__slate_gap__') {
+          if (openCueEventId) {
+            lines.push('#EXT-X-CUE-IN');
+            openCueEventId = null;
+          }
+          lines.push('#EXT-X-DISCONTINUITY');
+        }
+        prevQueueId = '__slate_gap__';
+        const slateAsset = assetMap.get(slateInfo.activeSlateId);
+        const segFile = registerSegmentSpec({
+          title: slateInfo.title,
+          badge: 'SLATE CONTINUIDAD',
+          accentHex: slateInfo.accentHex || '#F59E0B',
+          channelName: metadataConfig.channelName,
+          targetResolution: targetRes,
+          targetFps,
+          rateMode,
+          durationSec: remainingInWindow,
+          ptsOffset: Math.round((bucket * segDur + cursorOffsetInWin) * 1000) / 1000,
+          srcStartSec: 0,
+          localFilePath: resolveLocalMediaFile(slateAsset),
+          externalMediaUrl: null,
+          inSecLabel: 0,
+          outSecLabel: remainingInWindow,
+        });
+        createdSegFiles.push(segFile);
+        lines.push(`#EXTINF:${remainingInWindow.toFixed(3)},${slateInfo.title}`);
+        lines.push(`/api/hls/segments/${segFile}`);
+        break;
+      }
+
+      const itemOffset = Math.max(0, Math.round((targetSecOfDay - itemGridStart) * 1000) / 1000);
+      const remainingInItem = Math.max(0.04, Math.round((itemGridEnd - targetSecOfDay) * 1000) / 1000);
+      const segDuration = Math.round(Math.min(remainingInWindow, remainingInItem) * 1000) / 1000;
+
+      // Check if there is a prefetched external ad spot overriding this item
+      let activeTitle = item.title;
+      let externalUrl: string | null = item.externalMediaUrl || null;
+      if (item.scte35?.eventId && !externalUrl) {
+        const cachedAd = externalAdCache.get(`${item.gridSlotId}:${item.scte35.eventId}`);
+        if (cachedAd && cachedAd.spots.length > 0 && item.itemType === 'ad_creative') {
+          const spot = cachedAd.spots[0];
+          activeTitle = `${spot.title} [External Ad]`;
+          externalUrl = spot.mediaUrl;
+        }
+      }
+
+      const isNewItem = prevQueueId !== null && prevQueueId !== item.id;
+      if (isNewItem) {
+        if (openCueEventId && (!item.scte35 || item.scte35.signal === 'CUE-IN')) {
+          lines.push('#EXT-X-CUE-IN');
+          openCueEventId = null;
+        }
+        lines.push('#EXT-X-DISCONTINUITY');
+      }
+
+      if ((prevQueueId === null || isNewItem) && item.scte35?.signal === 'CUE-OUT') {
+        const evId = item.scte35.eventId || '4101';
+        const availSec = item.scte35.availSec ?? item.durationSec;
+        lines.push(
+          `#EXT-X-DATERANGE:ID="scte-${evId}",START-DATE="${new Date((bucket * segDur + cursorOffsetInWin) * 1000).toISOString()}",PLANNED-DURATION=${availSec}.0,SCTE35-OUT=0xFC3025000000000000FFFF000000000000,UPID="${item.scte35.upid ?? ''}"`
+        );
+        lines.push(`#EXT-X-CUE-OUT:${availSec}`);
+        openCueEventId = evId;
+      }
+      prevQueueId = item.id;
+
+      const asset = assetMap.get(item.assetId);
+      const assetUnavailable = Boolean(
+        item.assetArchived || (asset && (asset.status ?? 'active') !== 'active')
+      );
+      const assetRemoteUrl =
+        !assetUnavailable && isRemoteHttpUrl(asset?.externalMediaUrl)
+          ? asset!.externalMediaUrl!
+          : !assetUnavailable && isRemoteHttpUrl(asset?.mediaUrl)
+            ? asset!.mediaUrl!
+            : null;
+      if (assetUnavailable) {
+        externalUrl = null;
+        activeTitle = `NO DISPONIBLE · ${item.title}`;
+      } else if (!externalUrl && assetRemoteUrl) {
+        externalUrl = assetRemoteUrl;
+      }
+      // Imported videoteca assets keep their HLS link in the catalog, but the files
+      // live on this same server. Read them in place so the segment can be stream-copied
+      // (zero decode cost) instead of re-encoded in real time on a 2-core Celeron.
+      const vodHls = asset && !assetUnavailable ? parseVodHlsManifest(asset.slug) : null;
+      const useLocalVod = Boolean(vodHls && externalUrl && isVodLibraryUrl(externalUrl));
+      const specExternalUrl = useLocalVod ? null : externalUrl;
+      const localFile =
+        assetUnavailable || specExternalUrl
+          ? null
+          : (useLocalVod ? null : (resolveLocalMediaFile(asset) || vodHls?.indexPath || null));
+      const badge = assetUnavailable
+        ? 'CLIP NO DISPONIBLE'
+        : item.itemType === 'ad_creative'
+          ? 'AD BREAK SCTE-35'
+          : item.itemType === 'bumper'
+            ? 'BUMPER ID'
+            : item.itemType === 'promo'
+              ? 'PROMO CANAL'
+              : item.itemType === 'slate_filler'
+                ? 'SLATE CONTINUIDAD'
+                : item.itemType === 'virtual_segment'
+                  ? 'SEGMENTO VIRTUAL'
+                  : 'PROGRAMA LINEAL';
+
+      const srcStartRaw = Math.round((item.inSec + itemOffset) * 1000) / 1000;
+      // Alinear el punto de lectura a la rejilla REAL del HLS de la videoteca.
+      // El ítem suele empezar a mitad de un segmento de origen (p.ej. in=192.991
+      // → 991 ms dentro del .ts): con ese desfase no se puede copiar el flujo y
+      // hay que re-codificar 720p en cada segmento, que en este servidor cuesta
+      // más que el tiempo real y congela el canal. Desplazar el corte al inicio
+      // de segmento más cercano mueve el contenido <2,5 s (constante dentro del
+      // ítem, imperceptible) y permite remuxear con -c copy.
+      let srcStart = srcStartRaw;
+      if (vodHls && !specExternalUrl && vodHls.segments.length > 0) {
+        // Solo si el HLS de origen usa la misma rejilla que el bucket (4 s).
+        // Si el origen segmenta a 6 s (spots), alinear por bucket haría saltar
+        // el contenido entre segmentos; en ese caso seguimos con transcode.
+        const sameGrid = Math.abs((vodHls.segmentDurationSec || 0) - segDur) <= 0.1;
+        if (sameGrid) {
+          let bestStart = -1;
+          let bestDist = 2.5;
+          for (const sg of vodHls.segments) {
+            const d = Math.abs(sg.startSec - srcStartRaw);
+            if (d < bestDist) {
+              bestDist = d;
+              bestStart = sg.startSec;
+            }
+          }
+          // Nunca adelantar el corte más allá del final del ítem.
+          if (bestStart >= 0 && bestStart < item.outSec - 0.04) {
+            srcStart = Math.round(bestStart * 1000) / 1000;
+          }
+        }
+      }
+      const srcOut = Math.round(Math.min(item.outSec, srcStart + segDuration) * 1000) / 1000;
+
+      const segFile = registerSegmentSpec({
+        title: activeTitle,
+        badge,
+        accentHex: item.itemType === 'ad_creative' ? '#F59E0B' : '#3B82F6',
+        channelName: metadataConfig.channelName,
+        targetResolution: targetRes,
+        targetFps,
+        rateMode,
+        durationSec: segDuration,
+        ptsOffset: Math.round((bucket * segDur + cursorOffsetInWin) * 1000) / 1000,
+        srcStartSec: srcStart,
+        localFilePath: specExternalUrl ? null : localFile,
+        externalMediaUrl: specExternalUrl,
+        assetSlug: specExternalUrl ? null : (asset?.slug ?? null),
+        hlsPresegmentedBy: specExternalUrl ? null : (asset?.hlsPresegmentedBy ?? (vodHls ? 'auto' : null)),
+        inSecLabel: srcStart,
+        outSecLabel: srcOut,
+      });
+
+      createdSegFiles.push(segFile);
+      lines.push(
+        `#EXTINF:${segDuration.toFixed(3)},[${item.startClock}] ${activeTitle} (in=${srcStart}s out=${srcOut}s)`
+      );
+      lines.push(`/api/hls/segments/${segFile}`);
+
+      if (item.scte35?.signal === 'CUE-IN' && itemOffset + segDuration >= item.durationSec - 0.03) {
+        lines.push('#EXT-X-CUE-IN');
+        openCueEventId = null;
+      }
+
+      cursorOffsetInWin = Math.round((cursorOffsetInWin + segDuration) * 1000) / 1000;
+      if (segDur - cursorOffsetInWin >= 0.04 && itemGridEnd <= winStartSecOfDay) {
+        break;
+      }
+    }
+  }
+
+  prewarmSegments(createdSegFiles);
+  return lines.join('\n');
+}

@@ -1,0 +1,84 @@
+{
+  "id": "asset-doc-patagonia",
+  "slug": "patagonia-costa-sur-master",
+  "title": "Patagonia Costa Sur — Master 4K",
+  "kind": "long_vod",
+  "category": "Documentales",
+  "tags": [
+    "naturaleza",
+    "estreno",
+    "master-largo"
+  ],
+  "rating": "ATP",
+  "durationSec": 2700,
+  "fileName": "patagonia-costa-sur-master.mp4",
+  "filePath": "/vod-lab/patagonia-costa-sur-master/master.mp4",
+  "technical": {
+    "videoCodec": "H.264 High@L4.2",
+    "audioCodec": "AAC-LC 48kHz",
+    "resolution": "1280x720",
+    "fps": 30,
+    "frameRateMode": "CFR",
+    "segmentDurationSec": 4
+  },
+  "hls": {
+    "status": "none",
+    "progressPct": 0,
+    "playlistUrl": null,
+    "segmentsCount": 0,
+    "presegmentedBy": null,
+    "masterBackupPath": null
+  },
+  "overrides": null,
+  "nonDestructiveCues": {
+    "assetId": "asset-doc-patagonia",
+    "segments": [
+      {
+        "id": "seg-pat-1",
+        "label": "Acto I — Fiordos y Glaciares",
+        "inSec": 0,
+        "outSec": 840,
+        "kind": "episode_part",
+        "notes": "Apertura sin corte duro"
+      },
+      {
+        "id": "seg-pat-2",
+        "label": "Acto II — Ruta de Pescadores",
+        "inSec": 840,
+        "outSec": 1740,
+        "kind": "episode_part",
+        "notes": "Bloque central"
+      },
+      {
+        "id": "seg-pat-3",
+        "label": "Acto III — Epílogo Austral",
+        "inSec": 1740,
+        "outSec": 2700,
+        "kind": "epilogue"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "node-pat-1",
+        "atSec": 840,
+        "type": "ad_break",
+        "podId": "pod-prime-90",
+        "durationSec": 90,
+        "scte35EventId": "4101",
+        "note": "Corte comercial acto I -> II"
+      },
+      {
+        "id": "node-pat-2",
+        "atSec": 1740,
+        "type": "ad_break",
+        "podId": "pod-express-60",
+        "durationSec": 60,
+        "scte35EventId": "4102",
+        "note": "Corte comercial acto II -> III"
+      }
+    ],
+    "hiddenRanges": [],
+    "updatedAt": "2026-12-04T12:34:59.850Z"
+  },
+  "updatedAt": "2026-12-04T12:34:59.850Z"
+}

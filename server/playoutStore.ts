@@ -1,0 +1,5191 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type {
+  AdAvailTemplate,
+  AdCampaign,
+  AdCreative,
+  AdCursorsMap,
+  AdPod,
+  AdPodItem,
+  AsRunRecord,
+  AssetReferenceGroupItem,
+  AssetReferences,
+  BackupEntry,
+  CompiledSchedule,
+  ContentRating,
+  CueNode,
+  EpgConfig,
+  ExternalAdConnectorConfig,
+  ExternalAdDecisionResult,
+  ExternalAdSpotResponse,
+  FrameRateMode,
+  GridSlot,
+  GridValidationIssue,
+  HiddenRange,
+  LabWorkspaceState,
+  LastDeliveryState,
+  LiveNowState,
+  LoopConfig,
+  MediaAsset,
+  MetadataConfig,
+  PlayoutQueueItem,
+  ProgramContainer,
+  ProgramSlotItem,
+  RemoteScanItem,
+  ScteTriggerRule,
+  ServerClockInfo,
+  ServerLocalMediaItem,
+  SlateInfo,
+  TechnicalProfileIssue,
+  VirtualSegment,
+  VodCueEntry,
+  VodCueMap,
+  VodLibraryItem,
+  VodLibraryScanResult,
+  VodMetaOverridesMap,
+} from '../src/types/playout.ts';
+import {
+  detectSystemTimeZone,
+  getChannelClockParts,
+  isValidTimeZone,
+} from '../src/utils/channelClock.ts';
+import {
+  expandProgram,
+  type ExpansionContext,
+} from '../src/utils/programExpansion.ts';
+import {
+  type PresegStatusPatch,
+  MEDIA_MASTERS_DIR,
+  buildLiveHlsManifest,
+  clearHlsCache,
+  enqueueVodPresegmentation,
+  fetchSafeExternalText,
+  getVodHlsDir,
+  isM3u8Url,
+  isRemoteHttpUrl,
+  parseVodHlsManifest,
+  probeMediaTechnicalMeta,
+  probeRemoteHlsManifest,
+  resolveLocalMediaFile,
+  validateSafeExternalHttpUrl,
+} from './hlsEngine.ts';
+
+const WORKSPACE_ROOT = path.resolve(process.cwd());
+export const LAB_DIR = path.resolve(WORKSPACE_ROOT, 'lab');
+export const LAB_AD_DIR = path.resolve(LAB_DIR, 'ad');
+export const GRID_BACKUPS_DIR = path.resolve(LAB_DIR, 'grid-backups');
+export const AD_META_BACKUPS_DIR = path.resolve(LAB_AD_DIR, 'meta-backups');
+export const CHECKPOINTS_DIR = path.resolve(LAB_DIR, 'checkpoints');
+export const LAB_GRIDS_DIR = path.resolve(LAB_DIR, 'grids');
+export const VOD_LAB_DIR = path.resolve(WORKSPACE_ROOT, 'vod-lab');
+export const MEDIA_UPLOADS_DIR = path.resolve(WORKSPACE_ROOT, 'media-uploads');
+// Videoteca HLS externa que ya vive en este servidor (solo se enlaza, no se copia).
+export const SERVER_VOD_LIBRARY_DIR =
+  process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
+export const SERVER_VOD_BASE_URL = (
+  process.env.PUIG_VOD_BASE_URL || 'http://192.168.1.150:9000'
+).replace(/\/+$/, '');
+
+export const INTERNAL_PROJECT_BASE = 'PUIG';
+
+const AUTO_LOOP_REASON = 'Sin parrilla programada — loop automático';
+
+const SLUG_REGEX = /^[a-z0-9][a-z0-9-_]{1,80}$/i;
+const DATE_ISO_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+export function assertSafeDateStr(dateStr: string): string {
+  const cleaned = String(dateStr ?? '').trim();
+  if (!DATE_ISO_REGEX.test(cleaned)) {
+    throw new Error('Fecha de parrilla inválida. Usa formato YYYY-MM-DD.');
+  }
+  const [y, m, d] = cleaned.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    throw new Error(`Fecha de calendario inválida: ${cleaned}`);
+  }
+  return cleaned;
+}
+
+function loadDatedGrids(programs: ProgramContainer[]): Record<string, GridSlot[]> {
+  ensureDir(LAB_GRIDS_DIR);
+  const result: Record<string, GridSlot[]> = {};
+  const programMap = new Map(programs.map((p) => [p.id, p]));
+  for (const fileName of fs.readdirSync(LAB_GRIDS_DIR)) {
+    if (!fileName.endsWith('.json')) continue;
+    const dateKey = fileName.slice(0, -5);
+    if (!DATE_ISO_REGEX.test(dateKey)) continue;
+    const fullPath = resolveConfinedPath(LAB_GRIDS_DIR, fileName);
+    const parsed = readJson<GridSlot[] | { grid?: GridSlot[] }>(fullPath, []);
+    const rawSlots = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.grid) ? parsed.grid : [];
+    result[dateKey] = rawSlots
+      .filter((s) => s && typeof s.startMin === 'number' && typeof s.endMin === 'number' && s.endMin > s.startMin)
+      .map((s) => {
+        const prog = programMap.get(s.programId);
+        return {
+          ...s,
+          programTitle: prog?.title ?? s.programTitle,
+          category: prog?.category ?? s.category,
+          rating: prog?.rating ?? s.rating,
+        };
+      })
+      .sort((a, b) => a.startMin - b.startMin);
+  }
+  return result;
+}
+
+export function assertSafeSlug(slug: string): string {
+  const cleaned = slug.trim();
+  if (!SLUG_REGEX.test(cleaned)) {
+    throw new Error('Identificador slug inválido. Usa solo letras, números, guiones y guion bajo.');
+  }
+  return cleaned.toLowerCase();
+}
+
+function slugifyChannelName(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 60) || 'puig'
+  );
+}
+
+function escapeXml(value: string): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function resolveConfinedPath(baseDir: string, ...parts: string[]): string {
+  const resolved = path.resolve(baseDir, ...parts);
+  if (resolved !== baseDir && !resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Ruta fuera de los límites permitidos.');
+  }
+  return resolved;
+}
+
+function ensureDir(dirPath: string): void {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+function readJson<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(filePath: string, data: unknown): void {
+  ensureDir(path.dirname(filePath));
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+}
+
+export function roundSec(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.round(val * 1000) / 1000;
+}
+
+export function formatClock(totalSeconds: number): string {
+  const normalized = ((Math.floor(totalSeconds) % 86400) + 86400) % 86400;
+  const h = Math.floor(normalized / 3600);
+  const m = Math.floor((normalized % 3600) / 60);
+  const s = normalized % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatMinClock(totalMinutes: number): string {
+  if (totalMinutes === 1440) return '24:00';
+  const normalized = ((Math.floor(totalMinutes) % 1440) + 1440) % 1440;
+  const h = Math.floor(normalized / 60);
+  const m = normalized % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function parseClockToMin(clock: string): number {
+  const match = /^(\d{2}):(\d{2})$/.exec(clock.trim());
+  if (!match) throw new Error(`Formato de hora inválido: ${clock}`);
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h === 24 && m === 0) return 1440;
+  if (h < 0 || h > 23 || m < 0 || m > 59) {
+    throw new Error(`Hora fuera de rango: ${clock}`);
+  }
+  return h * 60 + m;
+}
+
+function syncVodSidecar(asset: MediaAsset, cues?: VodCueMap[string], overrides?: VodMetaOverridesMap[string]): void {
+  const safeSlug = assertSafeSlug(asset.slug);
+  const vodFolder = resolveConfinedPath(VOD_LAB_DIR, safeSlug);
+  ensureDir(vodFolder);
+  const metaPath = resolveConfinedPath(vodFolder, 'meta.json');
+  writeJson(metaPath, {
+    id: asset.id,
+    slug: asset.slug,
+    title: asset.title,
+    kind: asset.kind,
+    category: asset.category,
+    tags: asset.tags,
+    rating: asset.rating,
+    durationSec: asset.durationSec,
+    fileName: asset.fileName,
+    filePath: asset.filePath,
+    technical: {
+      videoCodec: asset.videoCodec,
+      audioCodec: asset.audioCodec,
+      resolution: asset.resolution,
+      fps: asset.fps,
+      frameRateMode: asset.frameRateMode ?? 'CFR',
+      segmentDurationSec: asset.segmentDurationSec ?? 4,
+    },
+    hls: {
+      status: asset.hlsStatus ?? 'none',
+      progressPct: asset.hlsProgressPct ?? 0,
+      playlistUrl: asset.hlsPlaylistUrl ?? null,
+      segmentsCount: asset.hlsSegmentsCount ?? 0,
+      presegmentedBy: asset.hlsPresegmentedBy ?? null,
+      masterBackupPath: asset.masterBackupPath ?? null,
+    },
+    overrides: overrides ?? null,
+    nonDestructiveCues: cues ?? { assetId: asset.id, segments: [], nodes: [], hiddenRanges: [], updatedAt: asset.updatedAt },
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+type ProgramRecalcContext = Omit<ExpansionContext, 'remainingSlotSec'>;
+
+/**
+ * Recompute derived program fields.
+ *
+ * When `ctx` is provided, the calculation uses the same `expandProgram` the
+ * builder shows, so active nodes and explicit breaks are part of the total and
+ * the auto-slate fills the real remaining space (not a raw item sum).
+ * Seed/import call sites keep the legacy raw-sum fallback.
+ */
+export function recalculateProgram(
+  program: ProgramContainer,
+  policy: 'trim' | 'warn',
+  ctx?: ProgramRecalcContext
+): ProgramContainer {
+  const targetSec = program.targetMinutes * 60;
+  const manualItems = program.items.filter((i) => !i.autoGenerated);
+  const finalItems: ProgramSlotItem[] = [...manualItems];
+
+  let contentDurationSec = 0;
+  let fillerDurationSec = 0;
+  let overflowSec = 0;
+  let resolutionMode: ProgramContainer['resolutionMode'] = 'exact';
+
+  if (ctx) {
+    const expanded = expandProgram(
+      { ...program, targetSec, items: manualItems },
+      ctx
+    );
+    contentDurationSec = Math.round(expanded.contentSec + expanded.nodesSec);
+    const fillerSec = Math.round(expanded.fillerSec * 1000) / 1000;
+    fillerDurationSec = Math.round(fillerSec);
+    overflowSec = Math.round(expanded.overflowSec);
+
+    if (fillerSec > 0.04) {
+      resolutionMode = 'auto_slate_padded';
+      const chosen = program.fillerAssetId
+        ? ctx.assets.find((asset) => asset.id === program.fillerAssetId)
+        : undefined;
+      const fillerAssetId =
+        chosen?.id ?? (ctx.metadataConfig.autoFillerAssetId || 'asset-slate-margarita');
+      const baseTitle = chosen ? `Relleno: ${chosen.title}` : 'Auto Slate / Relleno';
+      // A short continuity asset is looped until the free space is covered and
+      // the last piece is truncated, so no block ever asks for more content
+      // than the asset actually has.
+      const pieceSec =
+        chosen?.durationSec && chosen.durationSec > 0.04 ? chosen.durationSec : fillerSec;
+      let remaining = fillerSec;
+      for (let piece = 0; remaining > 0.04 && piece < 400; piece += 1) {
+        const dur = Math.round(Math.min(pieceSec, remaining) * 1000) / 1000;
+        finalItems.push({
+          id: piece === 0 ? `auto-slate-${program.id}` : `auto-slate-${program.id}-${piece}`,
+          itemType: 'slate',
+          assetId: fillerAssetId,
+          title: `${baseTitle} (${Math.round(dur)}s)`,
+          durationSec: dur,
+          autoGenerated: true,
+        });
+        remaining = Math.round((remaining - dur) * 1000) / 1000;
+      }
+      if (remaining > 0.04) {
+        finalItems.push({
+          id: `auto-slate-${program.id}-tail`,
+          itemType: 'slate',
+          assetId: fillerAssetId,
+          title: `${baseTitle} (${Math.round(remaining)}s)`,
+          durationSec: remaining,
+          autoGenerated: true,
+        });
+      }
+    } else if (expanded.overflowSec > 0.04) {
+      resolutionMode = policy === 'trim' ? 'trimmed' : 'overflow_warning';
+    }
+  } else {
+    // Legacy fallback for seed/import call sites without expansion context.
+    contentDurationSec = manualItems.reduce(
+      (acc, item) => acc + Math.max(0, Math.round(item.durationSec)),
+      0
+    );
+
+    if (contentDurationSec < targetSec) {
+      fillerDurationSec = targetSec - contentDurationSec;
+      resolutionMode = 'auto_slate_padded';
+      finalItems.push({
+        id: `auto-slate-${program.id}`,
+        itemType: 'slate',
+        assetId: program.fillerAssetId || 'asset-slate-margarita',
+        title: `Auto Slate / Relleno (${fillerDurationSec}s)`,
+        durationSec: fillerDurationSec,
+        autoGenerated: true,
+      });
+    } else if (contentDurationSec > targetSec) {
+      overflowSec = contentDurationSec - targetSec;
+      resolutionMode = policy === 'trim' ? 'trimmed' : 'overflow_warning';
+    }
+  }
+
+  return {
+    ...program,
+    targetSec,
+    items: finalItems,
+    contentDurationSec,
+    fillerDurationSec,
+    overflowSec,
+    resolutionMode,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function recalculateAdPod(pod: AdPod, assets: MediaAsset[]): AdPod {
+  const manualItems = pod.items.filter((i) => !i.autoFiller);
+  const actualContentSec = manualItems.reduce((acc, item) => acc + Math.max(0, Math.round(item.durationSec)), 0);
+  const finalItems: AdPodItem[] = [...manualItems];
+  let slatePaddingSec = 0;
+  let overflowSec = 0;
+
+  if (actualContentSec < pod.targetDurationSec) {
+    slatePaddingSec = pod.targetDurationSec - actualContentSec;
+    const fallback = assets.find((a) => a.id === pod.fallbackAssetId) ?? assets.find((a) => a.kind === 'slate');
+    finalItems.push({
+      id: `auto-pod-fill-${pod.id}`,
+      role: 'slate',
+      assetId: fallback?.id ?? 'asset-slate-margarita',
+      title: `Relleno exacto (${fallback?.title ?? 'Slate Estación'})`,
+      durationSec: slatePaddingSec,
+      autoFiller: true,
+    });
+  } else if (actualContentSec > pod.targetDurationSec) {
+    overflowSec = actualContentSec - pod.targetDurationSec;
+  }
+
+  return {
+    ...pod,
+    items: finalItems,
+    actualContentSec,
+    slatePaddingSec,
+    overflowSec,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export interface MissingExplicitPodRef {
+  programId: string;
+  programTitle: string;
+  itemId: string;
+  itemTitle: string;
+  podId?: string;
+}
+
+/**
+ * Explicit ad_pod blocks must point to an existing pod. Unlike cue nodes
+ * (which gracefully fall back to a slate), an explicit break cannot be emitted
+ * as a silent filler: the operator has to fix or remove it.
+ */
+export function findMissingExplicitPods(
+  programs: ProgramContainer[],
+  pods: AdPod[]
+): MissingExplicitPodRef[] {
+  const podIds = new Set(pods.map((pod) => pod.id));
+  const missing: MissingExplicitPodRef[] = [];
+  for (const program of programs) {
+    for (const item of program.items ?? []) {
+      if (item.itemType !== 'ad_pod') continue;
+      if (item.podId && podIds.has(item.podId)) continue;
+      missing.push({
+        programId: program.id,
+        programTitle: program.title,
+        itemId: item.id,
+        itemTitle: item.title,
+        podId: item.podId,
+      });
+    }
+  }
+  return missing;
+}
+
+function formatMissingExplicitPods(missing: MissingExplicitPodRef[]): string {
+  return missing
+    .map(
+      (entry) =>
+        `«${entry.itemTitle}» en «${entry.programTitle}» → pod ${entry.podId || '(sin pod)'}`
+    )
+    .join('; ');
+}
+
+export function validateGrid(
+  grid: GridSlot[],
+  programs: ProgramContainer[],
+  enforceFiveMin: boolean
+): GridValidationIssue[] {
+  const issues: GridValidationIssue[] = [];
+  const sorted = [...grid].sort((a, b) => a.startMin - b.startMin);
+  const programMap = new Map(programs.map((p) => [p.id, p]));
+
+  for (let i = 0; i < sorted.length; i++) {
+    const slot = sorted[i];
+    if (!programMap.has(slot.programId)) {
+      issues.push({
+        id: `iss-missing-${slot.id}`,
+        severity: 'error',
+        code: 'MISSING_PROGRAM',
+        slotId: slot.id,
+        atTime: slot.startTime,
+        message: `El bloque ${slot.startTime} apunta a un programa inexistente (${slot.programId}).`,
+      });
+    }
+
+    if (enforceFiveMin && (slot.startMin % 5 !== 0 || slot.endMin % 5 !== 0)) {
+      issues.push({
+        id: `iss-boundary-${slot.id}`,
+        severity: 'error',
+        code: 'BOUNDARY_NOT_5M',
+        slotId: slot.id,
+        atTime: slot.startTime,
+        message: `Bloque ${slot.startTime}–${slot.endTime} no alinea en frontera :00/:05.`,
+      });
+    }
+
+    if (i > 0) {
+      const prev = sorted[i - 1];
+      if (slot.startMin < prev.endMin) {
+        issues.push({
+          id: `iss-overlap-${slot.id}`,
+          severity: 'error',
+          code: 'OVERLAP',
+          slotId: slot.id,
+          atTime: slot.startTime,
+          message: `Solapamiento entre ${prev.startTime}–${prev.endTime} y ${slot.startTime}–${slot.endTime}.`,
+        });
+      } else if (slot.startMin > prev.endMin) {
+        issues.push({
+          id: `iss-gap-${slot.id}`,
+          severity: 'warning',
+          code: 'GAP',
+          slotId: slot.id,
+          atTime: prev.endTime,
+          message: `Hueco sin resolver de ${slot.startMin - prev.endMin} min entre ${prev.endTime} y ${slot.startTime}.`,
+        });
+      }
+    }
+  }
+
+  if (sorted.length > 0) {
+    if (sorted[0].startMin > 0) {
+      issues.push({
+        id: 'iss-head-gap',
+        severity: 'warning',
+        code: 'GAP',
+        atTime: '00:00',
+        message: `Inicio de jornada descubierto desde 00:00 hasta ${sorted[0].startTime}.`,
+      });
+    }
+    const last = sorted[sorted.length - 1];
+    if (last.endMin < 1440) {
+      issues.push({
+        id: 'iss-tail-gap',
+        severity: 'warning',
+        code: 'DAY_INCOMPLETE',
+        atTime: last.endTime,
+        message: `Restan ${1440 - last.endMin} min sin programar desde ${last.endTime} hasta 24:00.`,
+      });
+    }
+  } else {
+    issues.push({
+      id: 'iss-empty-grid',
+      severity: 'warning',
+      code: 'DAY_INCOMPLETE',
+      atTime: '00:00',
+      message: 'La parrilla diaria está vacía.',
+    });
+  }
+
+  return issues;
+}
+
+export function compileLinearSchedule(params: {
+  grid: GridSlot[];
+  programs: ProgramContainer[];
+  assets: MediaAsset[];
+  pods: AdPod[];
+  cues: VodCueMap;
+  metadataConfig: MetadataConfig;
+}): CompiledSchedule {
+  const { grid, programs, assets, pods, cues, metadataConfig } = params;
+  const assetMap = new Map(assets.map((a) => [a.id, a]));
+  const programMap = new Map(programs.map((p) => [p.id, p]));
+  const podMap = new Map(pods.map((p) => [p.id, p]));
+  const sortedGrid = [...grid].sort((a, b) => a.startMin - b.startMin);
+  const issues = validateGrid(sortedGrid, programs, metadataConfig.enforceFiveMinBoundaries);
+
+  const queue: PlayoutQueueItem[] = [];
+  let idx = 0;
+
+  for (const slot of sortedGrid) {
+    const program = programMap.get(slot.programId);
+    if (!program) continue;
+
+    const slotStartSec = slot.startMin * 60;
+    const slotEndSec = slot.endMin * 60;
+    let cursorSec = slotStartSec;
+
+    for (const item of program.items) {
+      if (cursorSec >= slotEndSec && metadataConfig.overflowPolicy === 'trim') {
+        break;
+      }
+
+      if (item.itemType === 'ad_pod' && item.podId) {
+        const pod = podMap.get(item.podId);
+        if (pod) {
+          let podCursor = 0;
+          for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
+            const podItem = pod.items[pIdx];
+            const asset = assetMap.get(podItem.assetId) ?? assetMap.get(pod.fallbackAssetId);
+            const remainingSlot = Math.max(0, slotEndSec - cursorSec);
+            const dur =
+              metadataConfig.overflowPolicy === 'trim'
+                ? Math.min(podItem.durationSec, remainingSlot)
+                : podItem.durationSec;
+            if (dur <= 0) continue;
+
+            const isFirst = pIdx === 0;
+            const isLast = pIdx === pod.items.length - 1;
+            const emitCueOut = pod.scte35.enabled && (item.scteEmitCueOut ?? true);
+            const emitCueIn = pod.scte35.enabled && (item.scteEmitCueIn ?? true);
+            const signal: 'CUE-OUT' | 'CUE-IN' | 'NONE' =
+              emitCueOut && isFirst
+                ? 'CUE-OUT'
+                : emitCueIn && isLast
+                  ? 'CUE-IN'
+                  : 'NONE';
+
+            queue.push({
+              index: idx++,
+              id: `q-${slot.id}-${item.id}-${pIdx}`,
+              gridSlotId: slot.id,
+              programId: program.id,
+              programTitle: program.title,
+              itemType: podItem.role === 'commercial' ? 'ad_creative' : podItem.role === 'slate' ? 'slate_filler' : podItem.role,
+              title: podItem.title,
+              assetId: asset?.id ?? podItem.assetId,
+              slug: asset?.slug ?? 'slate-estacion',
+              filePath: asset?.filePath ?? '/media-uploads/slate.mp4',
+              inSec: 0,
+              outSec: dur,
+              durationSec: dur,
+              startClock: formatClock(cursorSec),
+              endClock: formatClock(cursorSec + dur),
+              startSecOfDay: cursorSec,
+              endSecOfDay: cursorSec + dur,
+              rating: program.rating,
+              scte35:
+                signal !== 'NONE'
+                  ? {
+                      signal,
+                      eventId: item.scteEventId ?? String(pod.scte35.spliceEventId),
+                      upid: pod.scte35.upid,
+                      availSec: pod.targetDurationSec,
+                    }
+                  : undefined,
+              trimmed: dur < podItem.durationSec,
+            });
+            cursorSec += dur;
+            podCursor += dur;
+          }
+          continue;
+        }
+      }
+
+      const asset = item.assetId ? assetMap.get(item.assetId) : assetMap.get(metadataConfig.autoFillerAssetId);
+      const cueEntry = item.assetId ? cues[item.assetId] : undefined;
+      const virtualSeg = item.segmentId && cueEntry ? cueEntry.segments.find((s) => s.id === item.segmentId) : undefined;
+      const inSec = roundSec(item.inSec ?? virtualSeg?.inSec ?? 0);
+      const rawOutSec = roundSec(item.outSec ?? virtualSeg?.outSec ?? inSec + item.durationSec);
+
+      // Subtract non-destructive hidden/omitted sections from [inSec, rawOutSec] (sub-second frame precision)
+      const rawHidden = (cueEntry?.hiddenRanges ?? [])
+        .map((h) => ({
+          ...h,
+          startSec: roundSec(Math.max(0, h.startSec)),
+          endSec: roundSec(h.endSec),
+        }))
+        .filter((h) => h.endSec - h.startSec >= 0.04)
+        .sort((a, b) => a.startSec - b.startSec);
+
+      const mergedHidden: Array<{ startSec: number; endSec: number }> = [];
+      for (const h of rawHidden) {
+        const last = mergedHidden[mergedHidden.length - 1];
+        if (!last || h.startSec > last.endSec) {
+          mergedHidden.push({ startSec: h.startSec, endSec: h.endSec });
+        } else {
+          last.endSec = Math.max(last.endSec, h.endSec);
+        }
+      }
+
+      const visibleSpans: Array<{ start: number; end: number }> = [];
+      if (item.itemType === 'asset' || item.itemType === 'virtual_segment') {
+        let spanCursor = inSec;
+        for (const h of mergedHidden) {
+          if (h.endSec <= spanCursor || h.startSec >= rawOutSec) continue;
+          if (h.startSec > spanCursor + 0.04) {
+            visibleSpans.push({ start: roundSec(spanCursor), end: roundSec(Math.min(rawOutSec, h.startSec)) });
+          }
+          spanCursor = roundSec(Math.max(spanCursor, Math.min(rawOutSec, h.endSec)));
+        }
+        if (spanCursor + 0.04 < rawOutSec) {
+          visibleSpans.push({ start: roundSec(spanCursor), end: roundSec(rawOutSec) });
+        }
+      } else if (rawOutSec > inSec) {
+        visibleSpans.push({ start: inSec, end: rawOutSec });
+      }
+
+      const allNodes = cueEntry?.nodes
+        ? [...cueEntry.nodes]
+            .filter((node) => {
+              const hasOverride = item.nodeStates
+                ? Object.prototype.hasOwnProperty.call(item.nodeStates, node.id)
+                : false;
+              return hasOverride
+                ? item.nodeStates![node.id]
+                : node.enabledByDefault ?? true;
+            })
+            .sort((a, b) => a.atSec - b.atSec)
+        : [];
+
+      for (const span of visibleSpans) {
+        const spanNodes =
+          item.itemType === 'asset'
+            ? allNodes.filter((n) => n.atSec > span.start + 0.04 && n.atSec < span.end - 0.04)
+            : [];
+
+        if (spanNodes.length > 0) {
+          let segStart = span.start;
+          for (const node of spanNodes) {
+            const nodeAt = roundSec(node.atSec);
+            const partDur = roundSec(nodeAt - segStart);
+            if (partDur >= 0.04) {
+              const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
+              const actualDur = roundSec(
+                metadataConfig.overflowPolicy === 'trim' ? Math.min(partDur, remainingSlot) : partDur
+              );
+              if (actualDur >= 0.04) {
+                const segOut = roundSec(segStart + actualDur);
+                const nextCursor = roundSec(cursorSec + actualDur);
+                queue.push({
+                  index: idx++,
+                  id: `q-${slot.id}-${item.id}-part-${segStart}`,
+                  gridSlotId: slot.id,
+                  programId: program.id,
+                  programTitle: program.title,
+                  itemType: 'virtual_segment',
+                  title: `${item.title} (${segStart}s–${segOut}s)`,
+                  assetId: asset?.id ?? 'unknown',
+                  slug: asset?.slug ?? 'master',
+                  filePath: asset?.filePath ?? '',
+                  inSec: segStart,
+                  outSec: segOut,
+                  durationSec: actualDur,
+                  startClock: formatClock(cursorSec),
+                  endClock: formatClock(nextCursor),
+                  startSecOfDay: cursorSec,
+                  endSecOfDay: nextCursor,
+                  rating: asset?.rating ?? program.rating,
+                  trimmed: actualDur < partDur,
+                });
+                cursorSec = nextCursor;
+              }
+            }
+
+            if (node.type === 'ad_break' && node.podId && podMap.has(node.podId)) {
+              const pod = podMap.get(node.podId)!;
+              for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
+                const podItem = pod.items[pIdx];
+                const podAsset = assetMap.get(podItem.assetId);
+                const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
+                const actualDur = roundSec(
+                  metadataConfig.overflowPolicy === 'trim' ? Math.min(podItem.durationSec, remainingSlot) : podItem.durationSec
+                );
+                if (actualDur < 0.04) continue;
+                const nextCursor = roundSec(cursorSec + actualDur);
+                queue.push({
+                  index: idx++,
+                  id: `q-${slot.id}-${node.id}-${pIdx}`,
+                  gridSlotId: slot.id,
+                  programId: program.id,
+                  programTitle: program.title,
+                  itemType: podItem.role === 'commercial' ? 'ad_creative' : podItem.role === 'slate' ? 'slate_filler' : podItem.role,
+                  title: podItem.title,
+                  assetId: podAsset?.id ?? podItem.assetId,
+                  slug: podAsset?.slug ?? 'ad-spot',
+                  filePath: podAsset?.filePath ?? '',
+                  inSec: 0,
+                  outSec: actualDur,
+                  durationSec: actualDur,
+                  startClock: formatClock(cursorSec),
+                  endClock: formatClock(nextCursor),
+                  startSecOfDay: cursorSec,
+                  endSecOfDay: nextCursor,
+                  rating: program.rating,
+                  scte35:
+                    pod.scte35.enabled && (pIdx === 0 || pIdx === pod.items.length - 1)
+                      ? {
+                          signal: pIdx === 0 ? 'CUE-OUT' : 'CUE-IN',
+                          eventId: node.scte35EventId ?? String(pod.scte35.spliceEventId),
+                          upid: pod.scte35.upid,
+                          availSec: pod.targetDurationSec,
+                        }
+                      : undefined,
+                });
+                cursorSec = nextCursor;
+              }
+            } else {
+              const slateAsset = assetMap.get(metadataConfig.autoFillerAssetId);
+              const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
+              const actualDur = roundSec(
+                metadataConfig.overflowPolicy === 'trim' ? Math.min(node.durationSec, remainingSlot) : node.durationSec
+              );
+              if (actualDur >= 0.04) {
+                const nextCursor = roundSec(cursorSec + actualDur);
+                queue.push({
+                  index: idx++,
+                  id: `q-${slot.id}-${node.id}`,
+                  gridSlotId: slot.id,
+                  programId: program.id,
+                  programTitle: program.title,
+                  itemType: 'slate_filler',
+                  title: node.note ?? 'Nodo Slate / Relleno',
+                  assetId: slateAsset?.id ?? 'asset-slate-margarita',
+                  slug: slateAsset?.slug ?? 'slate-margarita',
+                  filePath: slateAsset?.filePath ?? '',
+                  inSec: 0,
+                  outSec: actualDur,
+                  durationSec: actualDur,
+                  startClock: formatClock(cursorSec),
+                  endClock: formatClock(nextCursor),
+                  startSecOfDay: cursorSec,
+                  endSecOfDay: nextCursor,
+                  rating: program.rating,
+                });
+                cursorSec = nextCursor;
+              }
+            }
+            segStart = nodeAt;
+          }
+
+          const tailDur = roundSec(span.end - segStart);
+          if (tailDur >= 0.04) {
+            const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
+            const actualDur = roundSec(
+              metadataConfig.overflowPolicy === 'trim' ? Math.min(tailDur, remainingSlot) : tailDur
+            );
+            if (actualDur >= 0.04) {
+              const segOut = roundSec(segStart + actualDur);
+              const nextCursor = roundSec(cursorSec + actualDur);
+              queue.push({
+                index: idx++,
+                id: `q-${slot.id}-${item.id}-tail-${segStart}`,
+                gridSlotId: slot.id,
+                programId: program.id,
+                programTitle: program.title,
+                itemType: 'virtual_segment',
+                title: `${item.title} (${segStart}s–${segOut}s)`,
+                assetId: asset?.id ?? 'unknown',
+                slug: asset?.slug ?? 'master',
+                filePath: asset?.filePath ?? '',
+                inSec: segStart,
+                outSec: segOut,
+                durationSec: actualDur,
+                startClock: formatClock(cursorSec),
+                endClock: formatClock(nextCursor),
+                startSecOfDay: cursorSec,
+                endSecOfDay: nextCursor,
+                rating: asset?.rating ?? program.rating,
+                trimmed: actualDur < tailDur,
+              });
+              cursorSec = nextCursor;
+            }
+          }
+        } else {
+          const spanDur = roundSec(span.end - span.start);
+          if (spanDur < 0.04) continue;
+          const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
+          const dur = roundSec(
+            metadataConfig.overflowPolicy === 'trim' ? Math.min(spanDur, remainingSlot) : spanDur
+          );
+          if (dur < 0.04) continue;
+
+          const segOut = roundSec(span.start + dur);
+          const nextCursor = roundSec(cursorSec + dur);
+          queue.push({
+            index: idx++,
+            id: `q-${slot.id}-${item.id}-${span.start}`,
+            gridSlotId: slot.id,
+            programId: program.id,
+            programTitle: program.title,
+            itemType:
+              item.itemType === 'slate'
+                ? 'slate_filler'
+                : item.itemType === 'bumper'
+                  ? 'bumper'
+                  : item.itemType === 'virtual_segment' || mergedHidden.length > 0
+                    ? 'virtual_segment'
+                    : 'program_clip',
+            title:
+              mergedHidden.length > 0 && (item.itemType === 'asset' || item.itemType === 'virtual_segment')
+                ? `${item.title} (${span.start}s–${segOut}s)`
+                : item.title,
+            assetId: asset?.id ?? item.assetId ?? metadataConfig.autoFillerAssetId,
+            slug: asset?.slug ?? 'slate-margarita',
+            filePath: asset?.filePath ?? '',
+            inSec: span.start,
+            outSec: segOut,
+            durationSec: dur,
+            startClock: formatClock(cursorSec),
+            endClock: formatClock(nextCursor),
+            startSecOfDay: cursorSec,
+            endSecOfDay: nextCursor,
+            rating: asset?.rating ?? program.rating,
+            trimmed: dur < spanDur,
+          });
+          cursorSec = nextCursor;
+        }
+      }
+    }
+  }
+
+  for (const queueItem of queue) {
+    const queueAsset = assetMap.get(queueItem.assetId);
+    if (queueAsset && (queueAsset.status ?? 'active') !== 'active') {
+      queueItem.assetArchived = true;
+    }
+  }
+
+  return {
+    compiledAt: new Date().toISOString(),
+    channelName: metadataConfig.channelName,
+    totalDurationSec: queue.reduce((sum, q) => sum + q.durationSec, 0),
+    itemCount: queue.length,
+    validGrid: issues.filter((i) => i.severity === 'error').length === 0,
+    issues,
+    queue,
+  };
+}
+
+export function buildHlsManifest(
+  schedule: CompiledSchedule,
+  loop: LoopConfig,
+  metadataConfig: MetadataConfig,
+  slateInfo: SlateInfo,
+  sources?: MediaAsset[],
+  avails?: AdAvailTemplate[],
+  adConnector?: ExternalAdConnectorConfig,
+  onItemAired?: (item: PlayoutQueueItem) => void,
+  onLoopItemAired?: (info: {
+    itemId: string;
+    assetId: string;
+    title: string;
+    durationSec: number;
+    unavailable: boolean;
+  }) => void
+): string {
+  const resolvedSources = (
+    sources ?? readJson<MediaAsset[]>(resolveConfinedPath(LAB_DIR, 'sources.json'), [])
+  ).map((s) => ({ ...s, status: s.status ?? 'active' }));
+  return buildLiveHlsManifest({
+    schedule,
+    loop,
+    metadataConfig,
+    slateInfo,
+    sources: resolvedSources,
+    avails,
+    adConnector,
+    onItemAired,
+    onLoopItemAired,
+  });
+}
+
+function seedInitialLab(): void {
+  ensureDir(LAB_DIR);
+  ensureDir(LAB_AD_DIR);
+  ensureDir(GRID_BACKUPS_DIR);
+  ensureDir(AD_META_BACKUPS_DIR);
+  ensureDir(CHECKPOINTS_DIR);
+  ensureDir(LAB_GRIDS_DIR);
+  ensureDir(VOD_LAB_DIR);
+  ensureDir(MEDIA_UPLOADS_DIR);
+
+  const sourcesPath = resolveConfinedPath(LAB_DIR, 'sources.json');
+  if (fs.existsSync(sourcesPath)) {
+    return;
+  }
+
+  const now = new Date().toISOString();
+
+  const initialSources: MediaAsset[] = [
+    {
+      id: 'asset-doc-patagonia',
+      slug: 'patagonia-costa-sur-master',
+      title: 'Patagonia Costa Sur — Master 4K',
+      kind: 'long_vod',
+      category: 'Documentales',
+      tags: ['naturaleza', 'estreno', 'master-largo'],
+      rating: 'ATP',
+      durationSec: 2700,
+      fileName: 'patagonia-costa-sur-master.mp4',
+      filePath: '/vod-lab/patagonia-costa-sur-master/master.mp4',
+      videoCodec: 'H.264 High@L4.2',
+      audioCodec: 'AAC-LC 48kHz',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-mag-cafe-musica',
+      slug: 'sesion-estudio-margarita-ep04',
+      title: 'Sesión Estudio Margarita Ep. 04',
+      kind: 'long_vod',
+      category: 'Música & Cultura',
+      tags: ['acustico', 'estudio', 'vivo'],
+      rating: '+13',
+      durationSec: 1620,
+      fileName: 'sesion-estudio-margarita-ep04.mp4',
+      filePath: '/vod-lab/sesion-estudio-margarita-ep04/master.mp4',
+      videoCodec: 'H.264 High@L4.1',
+      audioCodec: 'AAC-LC 48kHz',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-cine-nocturno',
+      slug: 'archivo-cine-nocturno-12',
+      title: 'Archivo Cine Nocturno #12',
+      kind: 'program',
+      category: 'Cine Independiente',
+      tags: ['ficcion', 'festival'],
+      rating: '+16',
+      durationSec: 1580,
+      fileName: 'archivo-cine-nocturno-12.mp4',
+      filePath: '/vod-lab/archivo-cine-nocturno-12/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 24,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-micro-diseno',
+      slug: 'micro-arquitectura-urbana',
+      title: 'Micro Arquitectura Urbana',
+      kind: 'program',
+      category: 'Cultura',
+      tags: ['capsula', '5min'],
+      rating: 'ATP',
+      durationSec: 270,
+      fileName: 'micro-arquitectura-urbana.mp4',
+      filePath: '/vod-lab/micro-arquitectura-urbana/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-bumper-id',
+      slug: 'margarita-id-estacion-10s',
+      title: 'Margarita Channel — Identificador 10s',
+      kind: 'bumper',
+      category: 'Continuidad',
+      tags: ['id', 'station-id'],
+      rating: 'ATP',
+      durationSec: 10,
+      fileName: 'margarita-id-estacion-10s.mp4',
+      filePath: '/vod-lab/margarita-id-estacion-10s/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-promo-prime',
+      slug: 'promo-prime-noche-20s',
+      title: 'Promo Prime Nocturno 20s',
+      kind: 'promo',
+      category: 'Promociones',
+      tags: ['prime', 'promo'],
+      rating: 'ATP',
+      durationSec: 20,
+      fileName: 'promo-prime-noche-20s.mp4',
+      filePath: '/vod-lab/promo-prime-noche-20s/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-ad-cafe-sur',
+      slug: 'spot-cafe-austral-30s',
+      title: 'Spot Café Austral Origen 30s',
+      kind: 'ad',
+      category: 'Comerciales',
+      tags: ['alimentos', '30s'],
+      rating: 'ATP',
+      durationSec: 30,
+      fileName: 'spot-cafe-austral-30s.mp4',
+      filePath: '/vod-lab/spot-cafe-austral-30s/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-ad-movilidad',
+      slug: 'spot-bicis-electricas-20s',
+      title: 'Spot Movilidad Urbana E-Bike 20s',
+      kind: 'ad',
+      category: 'Comerciales',
+      tags: ['movilidad', '20s'],
+      rating: 'ATP',
+      durationSec: 20,
+      fileName: 'spot-bicis-electricas-20s.mp4',
+      filePath: '/vod-lab/spot-bicis-electricas-20s/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-ad-audio-hi',
+      slug: 'spot-audio-studio-15s',
+      title: 'Spot Monitores Studio Pro 15s',
+      kind: 'ad',
+      category: 'Comerciales',
+      tags: ['tecnologia', '15s'],
+      rating: 'ATP',
+      durationSec: 15,
+      fileName: 'spot-audio-studio-15s.mp4',
+      filePath: '/vod-lab/spot-audio-studio-15s/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'asset-slate-margarita',
+      slug: 'slate-margarita-continuidad',
+      title: 'Slate Continuidad Margarita Channel',
+      kind: 'slate',
+      category: 'Continuidad',
+      tags: ['slate', 'relleno', 'fallback'],
+      rating: 'ATP',
+      durationSec: 300,
+      fileName: 'slate-margarita-continuidad.mp4',
+      filePath: '/vod-lab/slate-margarita-continuidad/master.mp4',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: '1920x1080',
+      fps: 29.97,
+      ingestedAt: now,
+      updatedAt: now,
+    },
+  ];
+
+  const vodDurations: Record<string, number> = {};
+  for (const a of initialSources) {
+    vodDurations[a.id] = a.durationSec;
+  }
+
+  const initialCues: VodCueMap = {
+    'asset-doc-patagonia': {
+      assetId: 'asset-doc-patagonia',
+      segments: [
+        { id: 'seg-pat-1', label: 'Acto I — Fiordos y Glaciares', inSec: 0, outSec: 840, kind: 'episode_part', notes: 'Apertura sin corte duro' },
+        { id: 'seg-pat-2', label: 'Acto II — Ruta de Pescadores', inSec: 840, outSec: 1740, kind: 'episode_part', notes: 'Bloque central' },
+        { id: 'seg-pat-3', label: 'Acto III — Epílogo Austral', inSec: 1740, outSec: 2700, kind: 'epilogue' },
+      ],
+      nodes: [
+        { id: 'node-pat-1', atSec: 840, type: 'ad_break', podId: 'pod-prime-90', durationSec: 90, scte35EventId: '4101', note: 'Corte comercial acto I -> II' },
+        { id: 'node-pat-2', atSec: 1740, type: 'ad_break', podId: 'pod-express-60', durationSec: 60, scte35EventId: '4102', note: 'Corte comercial acto II -> III' },
+      ],
+      updatedAt: now,
+    },
+    'asset-mag-cafe-musica': {
+      assetId: 'asset-mag-cafe-musica',
+      segments: [
+        { id: 'seg-mag-1', label: 'Set Acústico Parte A', inSec: 0, outSec: 810, kind: 'episode_part' },
+        { id: 'seg-mag-2', label: 'Entrevista y Tema Final', inSec: 810, outSec: 1620, kind: 'episode_part' },
+      ],
+      nodes: [
+        { id: 'node-mag-1', atSec: 810, type: 'ad_break', podId: 'pod-express-60', durationSec: 60, scte35EventId: '4201', note: 'Pausa intermedia en estudio' },
+      ],
+      updatedAt: now,
+    },
+  };
+
+  const initialCampaigns: AdCampaign[] = [
+    {
+      id: 'camp-austral',
+      name: 'Café Austral Otoño',
+      advertiser: 'Tostadores del Sur S.A.',
+      priority: 10,
+      active: true,
+      targetImpressions: 12000,
+      deliveredImpressions: 4320,
+      startDate: '2026-11-01',
+      endDate: '2026-12-31',
+    },
+    {
+      id: 'camp-ebike',
+      name: 'Movilidad Urbana Q4',
+      advertiser: 'VeloCity Bikes',
+      priority: 8,
+      active: true,
+      targetImpressions: 8500,
+      deliveredImpressions: 3110,
+      startDate: '2026-11-15',
+      endDate: '2026-12-31',
+    },
+  ];
+
+  const initialCreatives: AdCreative[] = [
+    {
+      id: 'crea-cafe-30',
+      campaignId: 'camp-austral',
+      assetId: 'asset-ad-cafe-sur',
+      title: 'Café Austral Origen 30s',
+      durationSec: 30,
+      weight: 60,
+      scteUpid: 'AD-CAFE-0030',
+      active: true,
+    },
+    {
+      id: 'crea-ebike-20',
+      campaignId: 'camp-ebike',
+      assetId: 'asset-ad-movilidad',
+      title: 'Movilidad E-Bike 20s',
+      durationSec: 20,
+      weight: 40,
+      scteUpid: 'AD-EBIKE-0020',
+      active: true,
+    },
+    {
+      id: 'crea-audio-15',
+      campaignId: 'camp-ebike',
+      assetId: 'asset-ad-audio-hi',
+      title: 'Monitores Studio Pro 15s',
+      durationSec: 15,
+      weight: 30,
+      scteUpid: 'AD-AUDIO-0015',
+      active: true,
+    },
+  ];
+
+  const initialPods: AdPod[] = [
+    recalculateAdPod(
+      {
+        id: 'pod-express-60',
+        name: 'Tanda Express 60s',
+        targetDurationSec: 60,
+        items: [
+          { id: 'pi-1', role: 'bumper', assetId: 'asset-bumper-id', title: 'Margarita ID 10s', durationSec: 10 },
+          { id: 'pi-2', role: 'commercial', creativeId: 'crea-cafe-30', assetId: 'asset-ad-cafe-sur', title: 'Café Austral Origen 30s', durationSec: 30 },
+          { id: 'pi-3', role: 'promo', assetId: 'asset-promo-prime', title: 'Promo Prime Nocturno 20s', durationSec: 20 },
+        ],
+        actualContentSec: 60,
+        slatePaddingSec: 0,
+        overflowSec: 0,
+        fallbackAssetId: 'asset-slate-margarita',
+        scte35: {
+          enabled: true,
+          spliceEventId: 4201,
+          upid: 'MARG-POD-60-01',
+          segmentationTypeId: '0x34',
+          preRollSec: 2,
+          autoReturn: true,
+        },
+        updatedAt: now,
+      },
+      initialSources
+    ),
+    recalculateAdPod(
+      {
+        id: 'pod-prime-90',
+        name: 'Tanda Prime 90s',
+        targetDurationSec: 90,
+        items: [
+          { id: 'pi-4', role: 'bumper', assetId: 'asset-bumper-id', title: 'Margarita ID 10s', durationSec: 10 },
+          { id: 'pi-5', role: 'commercial', creativeId: 'crea-cafe-30', assetId: 'asset-ad-cafe-sur', title: 'Café Austral Origen 30s', durationSec: 30 },
+          { id: 'pi-6', role: 'commercial', creativeId: 'crea-ebike-20', assetId: 'asset-ad-movilidad', title: 'Movilidad E-Bike 20s', durationSec: 20 },
+          { id: 'pi-7', role: 'commercial', creativeId: 'crea-audio-15', assetId: 'asset-ad-audio-hi', title: 'Monitores Studio Pro 15s', durationSec: 15 },
+        ],
+        actualContentSec: 75,
+        slatePaddingSec: 15,
+        overflowSec: 0,
+        fallbackAssetId: 'asset-slate-margarita',
+        scte35: {
+          enabled: true,
+          spliceEventId: 4101,
+          upid: 'MARG-POD-90-01',
+          segmentationTypeId: '0x34',
+          preRollSec: 2,
+          autoReturn: true,
+        },
+        updatedAt: now,
+      },
+      initialSources
+    ),
+  ];
+
+  const initialTriggers: ScteTriggerRule[] = [
+    {
+      id: 'trig-pod-out',
+      name: 'Splice Insert Comercial (CUE-OUT)',
+      triggerType: 'CUE-OUT',
+      segmentationTypeId: '0x34',
+      upidPrefix: 'MARG-AD-',
+      preRollMs: 2000,
+      availDurationSec: 90,
+      autoReturn: true,
+      tagFormat: 'BOTH',
+      enabled: true,
+    },
+    {
+      id: 'trig-pod-in',
+      name: 'Retorno a Programa (CUE-IN)',
+      triggerType: 'CUE-IN',
+      segmentationTypeId: '0x35',
+      upidPrefix: 'MARG-PGM-',
+      preRollMs: 0,
+      availDurationSec: 0,
+      autoReturn: false,
+      tagFormat: 'EXT-X-DATERANGE',
+      enabled: true,
+    },
+  ];
+
+  const initialCursors: AdCursorsMap = {
+    'camp-austral': { lastCreativeIndex: 0, totalServes: 148, updatedAt: now },
+    'camp-ebike': { lastCreativeIndex: 1, totalServes: 96, updatedAt: now },
+  };
+
+  const initialLastDelivery: LastDeliveryState = {
+    lastUpdatedAt: now,
+    lastPodId: 'pod-prime-90',
+    lastCreativeId: 'crea-cafe-30',
+    lastScteEventId: '4101',
+    asRunLog: [
+      {
+        id: 'ar-101',
+        timestamp: now,
+        eventType: 'PROGRAM',
+        title: 'Patagonia Costa Sur — Bloque Estelar',
+        assetId: 'asset-doc-patagonia',
+        durationSec: 3600,
+        status: 'AIRED',
+      },
+      {
+        id: 'ar-102',
+        timestamp: now,
+        eventType: 'SCTE35_CUE_OUT',
+        title: 'Tanda Prime 90s (CUE-OUT)',
+        podId: 'pod-prime-90',
+        scteEventId: '4101',
+        durationSec: 90,
+        status: 'AIRED',
+      },
+      {
+        id: 'ar-103',
+        timestamp: now,
+        eventType: 'SLATE_FILL',
+        title: 'Slate Continuidad Margarita Channel',
+        assetId: 'asset-slate-margarita',
+        durationSec: 15,
+        status: 'AIRED',
+      },
+    ],
+  };
+
+  const initialPrograms: ProgramContainer[] = [
+    recalculateProgram(
+      {
+        id: 'prog-patagonia-60',
+        title: 'Especial Documental: Patagonia Costa Sur',
+        category: 'Documentales',
+        rating: 'ATP',
+        targetMinutes: 60,
+        targetSec: 3600,
+        items: [
+          { id: 'psi-1', itemType: 'bumper', assetId: 'asset-bumper-id', title: 'Margarita ID 10s', durationSec: 10 },
+          { id: 'psi-2', itemType: 'asset', assetId: 'asset-doc-patagonia', title: 'Patagonia Costa Sur — Master 4K (con nodos)', durationSec: 2700, inSec: 0, outSec: 2700 },
+          { id: 'psi-3', itemType: 'ad_pod', podId: 'pod-prime-90', title: 'Tanda Prime 90s', durationSec: 90 },
+          { id: 'psi-4', itemType: 'virtual_segment', assetId: 'asset-mag-cafe-musica', segmentId: 'seg-mag-1', title: 'Bonus Acústico Margarita (in=0 out=720)', durationSec: 720, inSec: 0, outSec: 720 },
+        ],
+        contentDurationSec: 3520,
+        fillerDurationSec: 80,
+        overflowSec: 0,
+        resolutionMode: 'auto_slate_padded',
+        updatedAt: now,
+      },
+      'trim'
+    ),
+    recalculateProgram(
+      {
+        id: 'prog-sesion-30',
+        title: 'Sesión Estudio Margarita Ep. 04',
+        category: 'Música & Cultura',
+        rating: '+13',
+        targetMinutes: 30,
+        targetSec: 1800,
+        items: [
+          { id: 'psi-5', itemType: 'bumper', assetId: 'asset-bumper-id', title: 'Margarita ID 10s', durationSec: 10 },
+          { id: 'psi-6', itemType: 'asset', assetId: 'asset-mag-cafe-musica', title: 'Sesión Estudio Margarita Ep. 04', durationSec: 1620, inSec: 0, outSec: 1620 },
+          { id: 'psi-7', itemType: 'ad_pod', podId: 'pod-express-60', title: 'Tanda Express 60s', durationSec: 60 },
+        ],
+        contentDurationSec: 1690,
+        fillerDurationSec: 110,
+        overflowSec: 0,
+        resolutionMode: 'auto_slate_padded',
+        updatedAt: now,
+      },
+      'trim'
+    ),
+    recalculateProgram(
+      {
+        id: 'prog-cine-30',
+        title: 'Cine Nocturno — Cortos Independientes',
+        category: 'Cine Independiente',
+        rating: '+16',
+        targetMinutes: 30,
+        targetSec: 1800,
+        items: [
+          { id: 'psi-8', itemType: 'asset', assetId: 'asset-cine-nocturno', title: 'Archivo Cine Nocturno #12', durationSec: 1580, inSec: 0, outSec: 1580 },
+          { id: 'psi-9', itemType: 'ad_pod', podId: 'pod-prime-90', title: 'Tanda Prime 90s', durationSec: 90 },
+        ],
+        contentDurationSec: 1670,
+        fillerDurationSec: 130,
+        overflowSec: 0,
+        resolutionMode: 'auto_slate_padded',
+        updatedAt: now,
+      },
+      'trim'
+    ),
+    recalculateProgram(
+      {
+        id: 'prog-capsula-05',
+        title: 'Cápsula Arquitectura Urbana',
+        category: 'Cultura',
+        rating: 'ATP',
+        targetMinutes: 5,
+        targetSec: 300,
+        items: [
+          { id: 'psi-10', itemType: 'asset', assetId: 'asset-micro-diseno', title: 'Micro Arquitectura Urbana', durationSec: 270, inSec: 0, outSec: 270 },
+          { id: 'psi-11', itemType: 'bumper', assetId: 'asset-bumper-id', title: 'Margarita ID 10s', durationSec: 10 },
+        ],
+        contentDurationSec: 280,
+        fillerDurationSec: 20,
+        overflowSec: 0,
+        resolutionMode: 'auto_slate_padded',
+        updatedAt: now,
+      },
+      'trim'
+    ),
+  ];
+
+  // Seed a clean full-day 24h grid aligned to :00 and :05 boundaries
+  const initialGrid: GridSlot[] = [
+    { id: 'slot-0000', startTime: '00:00', endTime: '01:00', startMin: 0, endMin: 60, durationMin: 60, programId: 'prog-patagonia-60', programTitle: 'Especial Documental: Patagonia Costa Sur', category: 'Documentales', rating: 'ATP' },
+    { id: 'slot-0100', startTime: '01:00', endTime: '01:30', startMin: 60, endMin: 90, durationMin: 30, programId: 'prog-cine-30', programTitle: 'Cine Nocturno — Cortos Independientes', category: 'Cine Independiente', rating: '+16' },
+    { id: 'slot-0130', startTime: '01:30', endTime: '02:00', startMin: 90, endMin: 120, durationMin: 30, programId: 'prog-sesion-30', programTitle: 'Sesión Estudio Margarita Ep. 04', category: 'Música & Cultura', rating: '+13' },
+    { id: 'slot-0200', startTime: '02:00', endTime: '02:05', startMin: 120, endMin: 125, durationMin: 5, programId: 'prog-capsula-05', programTitle: 'Cápsula Arquitectura Urbana', category: 'Cultura', rating: 'ATP' },
+    { id: 'slot-0205', startTime: '02:05', endTime: '03:05', startMin: 125, endMin: 185, durationMin: 60, programId: 'prog-patagonia-60', programTitle: 'Especial Documental: Patagonia Costa Sur', category: 'Documentales', rating: 'ATP' },
+    { id: 'slot-0305', startTime: '03:05', endTime: '03:35', startMin: 185, endMin: 215, durationMin: 30, programId: 'prog-sesion-30', programTitle: 'Sesión Estudio Margarita Ep. 04', category: 'Música & Cultura', rating: '+13' },
+    { id: 'slot-0335', startTime: '03:35', endTime: '04:05', startMin: 215, endMin: 245, durationMin: 30, programId: 'prog-cine-30', programTitle: 'Cine Nocturno — Cortos Independientes', category: 'Cine Independiente', rating: '+16' },
+  ];
+
+  // Fill remaining hours up to 24:00 cleanly on :05 / :00 boundaries
+  let cursorMin = 245;
+  const cycle = [
+    { id: 'prog-capsula-05', dur: 5 },
+    { id: 'prog-patagonia-60', dur: 60 },
+    { id: 'prog-sesion-30', dur: 30 },
+    { id: 'prog-cine-30', dur: 30 },
+  ];
+  let cIdx = 0;
+  while (cursorMin < 1440) {
+    const remaining = 1440 - cursorMin;
+    let pick = cycle[cIdx % cycle.length];
+    if (remaining < pick.dur) {
+      if (remaining >= 60) pick = { id: 'prog-patagonia-60', dur: 60 };
+      else if (remaining >= 30) pick = { id: 'prog-sesion-30', dur: 30 };
+      else pick = { id: 'prog-capsula-05', dur: 5 };
+    }
+    const dur = Math.min(pick.dur, remaining);
+    const p = initialPrograms.find((pr) => pr.id === pick.id)!;
+    initialGrid.push({
+      id: `slot-${formatMinClock(cursorMin).replace(':', '')}`,
+      startTime: formatMinClock(cursorMin),
+      endTime: formatMinClock(cursorMin + dur),
+      startMin: cursorMin,
+      endMin: cursorMin + dur,
+      durationMin: dur,
+      programId: p.id,
+      programTitle: p.title,
+      category: p.category,
+      rating: p.rating,
+    });
+    cursorMin += dur;
+    cIdx++;
+  }
+
+  const detectedTz = 'America/Caracas';
+  const metadataConfig: MetadataConfig = {
+    channelName: INTERNAL_PROJECT_BASE,
+    channelSlug: 'puig',
+    internalBaseName: INTERNAL_PROJECT_BASE,
+    channelTimezone: detectedTz,
+    showServerClock: true,
+    enforceFiveMinBoundaries: true,
+    overflowPolicy: 'trim',
+    defaultRating: 'ATP',
+    autoFillerAssetId: 'asset-slate-margarita',
+    hlsSegmentDurationSec: 4,
+    hlsWindowSegments: 10,
+    targetResolution: '1280x720',
+    targetFps: 30,
+    targetFrameRateMode: 'CFR',
+    strictProfileValidation: true,
+    scte35Enabled: true,
+    scte35DefaultPreRollSec: 2,
+    updatedAt: now,
+  };
+
+  const epgConfig: EpgConfig = {
+    channelId: 'puig.fast.tv',
+    displayName: `${INTERNAL_PROJECT_BASE} HD`,
+    language: 'es',
+    timezone: detectedTz,
+    lookaheadHours: 24,
+    includeRatings: true,
+    epgOutputUrl: '/api/hls/epg.xml',
+    updatedAt: now,
+  };
+
+  const slateInfo: SlateInfo = {
+    activeSlateId: 'asset-slate-margarita',
+    title: `${INTERNAL_PROJECT_BASE} — Volvemos en instantes`,
+    message: 'Continuidad automática de estación · Señal FAST lineal',
+    subtitle: 'Playout Lab · Emisión 24/7',
+    accentHex: '#F59E0B',
+    audioMode: 'ambient_loop',
+    updatedAt: now,
+  };
+
+  const loopConfig: LoopConfig = {
+    active: false,
+    activatedAt: null,
+    reason: 'Standby operativo',
+    items: [
+      { id: 'loop-1', assetId: 'asset-bumper-id', title: 'Margarita ID 10s', durationSec: 10, order: 1 },
+      { id: 'loop-2', assetId: 'asset-promo-prime', title: 'Promo Prime Nocturno 20s', durationSec: 20, order: 2 },
+      { id: 'loop-3', assetId: 'asset-slate-margarita', title: 'Slate Continuidad Margarita Channel', durationSec: 300, order: 3 },
+    ],
+  };
+
+  const vodMetaOverrides: VodMetaOverridesMap = {
+    'asset-doc-patagonia': {
+      overrideTitle: 'Patagonia Costa Sur (Edición Broadcast)',
+      customTags: ['hdr-sdr-lut', 'closed-captions-es'],
+      notes: 'Corte maestro sin destrucción en disco; nodos marcados a los 14m y 29m.',
+    },
+  };
+
+  const compiled = compileLinearSchedule({
+    grid: initialGrid,
+    programs: initialPrograms,
+    assets: initialSources,
+    pods: initialPods,
+    cues: initialCues,
+    metadataConfig,
+  });
+
+  const liveNow: LiveNowState = computeLiveNowState(compiled, loopConfig, metadataConfig);
+
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), initialSources);
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), vodDurations);
+  writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), initialCues);
+  writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), initialPrograms);
+  writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), initialGrid);
+  const seedGridDate = getChannelClockParts(metadataConfig.channelTimezone).dateIso;
+  writeJson(resolveConfinedPath(LAB_GRIDS_DIR, `${seedGridDate}.json`), {
+    date: seedGridDate,
+    updatedAt: now,
+    grid: initialGrid,
+  });
+  writeJson(resolveConfinedPath(LAB_DIR, 'grid-meta.json'), {
+    activeDate: seedGridDate,
+    updatedAt: now,
+  });
+  writeJson(resolveConfinedPath(LAB_DIR, 'schedule.json'), compiled);
+  writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), loopConfig);
+  writeJson(resolveConfinedPath(LAB_DIR, 'live-now.json'), liveNow);
+  writeJson(resolveConfinedPath(LAB_DIR, 'slate-info.json'), slateInfo);
+  writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), metadataConfig);
+  writeJson(resolveConfinedPath(LAB_DIR, 'epg-config.json'), epgConfig);
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), vodMetaOverrides);
+
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), initialCampaigns);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), initialCreatives);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), initialPods);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'triggers.json'), initialTriggers);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'cursors.json'), initialCursors);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), initialLastDelivery);
+
+  for (const asset of initialSources) {
+    syncVodSidecar(asset, initialCues[asset.id], vodMetaOverrides[asset.id]);
+  }
+}
+
+export function getServerClockInfo(metadataConfig: MetadataConfig): ServerClockInfo {
+  const nowDate = new Date();
+  const serverTz = detectSystemTimeZone();
+  const serverParts = getChannelClockParts(serverTz, nowDate);
+  const channelParts = getChannelClockParts(metadataConfig.channelTimezone || serverTz, nowDate);
+
+  return {
+    serverTimeZone: serverParts.timeZone,
+    serverIso: nowDate.toISOString(),
+    serverClock: serverParts.clockStr,
+    serverUtcOffset: serverParts.utcOffsetLabel,
+    channelTimeZone: channelParts.timeZone,
+    channelClock: channelParts.clockStr,
+    channelUtcOffset: channelParts.utcOffsetLabel,
+  };
+}
+
+export function computeLiveNowState(
+  schedule: CompiledSchedule,
+  loop: LoopConfig,
+  metadataConfig: MetadataConfig
+): LiveNowState {
+  const nowDate = new Date();
+  const clock = getChannelClockParts(metadataConfig.channelTimezone, nowDate);
+  const secOfDay = clock.secOfDay;
+
+  if (loop.active) {
+    return {
+      channel: metadataConfig.channelName,
+      mode: 'contingency_loop',
+      hlsUrl: '/api/hls/live.m3u8',
+      currentClock: formatClock(secOfDay),
+      currentItem: null,
+      nextItem: null,
+      elapsedSec: 0,
+      remainingSec: loop.items[0]?.durationSec ?? 60,
+      scte35Active: false,
+      activeScteEventId: null,
+      updatedAt: nowDate.toISOString(),
+    };
+  }
+
+  let currentItem: PlayoutQueueItem | null = null;
+  let nextItem: PlayoutQueueItem | null = null;
+  for (let i = 0; i < schedule.queue.length; i++) {
+    const q = schedule.queue[i];
+    if (secOfDay >= q.startSecOfDay && secOfDay < q.endSecOfDay) {
+      currentItem = q;
+      nextItem = schedule.queue[i + 1] ?? schedule.queue[0] ?? null;
+      break;
+    }
+  }
+  if (!currentItem && schedule.queue.length > 0) {
+    currentItem = schedule.queue[0];
+    nextItem = schedule.queue[1] ?? null;
+  }
+
+  const elapsedSec = currentItem ? Math.max(0, secOfDay - currentItem.startSecOfDay) : 0;
+  const remainingSec = currentItem ? Math.max(0, currentItem.endSecOfDay - secOfDay) : 0;
+  const scte35Active = Boolean(currentItem?.scte35 && currentItem.scte35.signal === 'CUE-OUT');
+
+  return {
+    channel: metadataConfig.channelName,
+    mode: currentItem ? 'linear' : 'slate',
+    hlsUrl: '/api/hls/live.m3u8',
+    currentClock: formatClock(secOfDay),
+    currentItem,
+    nextItem,
+    elapsedSec,
+    remainingSec,
+    scte35Active,
+    activeScteEventId: scte35Active ? currentItem?.scte35?.eventId ?? null : null,
+    updatedAt: nowDate.toISOString(),
+  };
+}
+
+function listBackups(): BackupEntry[] {
+  const entries: BackupEntry[] = [];
+  const dirs: Array<{ dir: string; kind: BackupEntry['kind'] }> = [
+    { dir: GRID_BACKUPS_DIR, kind: 'grid-backup' },
+    { dir: AD_META_BACKUPS_DIR, kind: 'ad-meta-backup' },
+    { dir: CHECKPOINTS_DIR, kind: 'checkpoint' },
+  ];
+
+  for (const { dir, kind } of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    for (const fileName of fs.readdirSync(dir)) {
+      if (!fileName.endsWith('.json')) continue;
+      const fullPath = resolveConfinedPath(dir, fileName);
+      const stat = fs.statSync(fullPath);
+      const parsed = readJson<{ label?: string; createdAt?: string }>(fullPath, {});
+      entries.push({
+        id: `${kind}:${fileName}`,
+        fileName,
+        kind,
+        label: parsed.label ?? fileName.replace('.json', ''),
+        createdAt: parsed.createdAt ?? stat.mtime.toISOString(),
+        sizeBytes: stat.size,
+      });
+    }
+  }
+
+  return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+function reconcileCuesFromSidecars(cues: VodCueMap, sources: MediaAsset[]): VodCueMap {
+  let changed = false;
+  const reconciled: VodCueMap = { ...cues };
+
+  for (const asset of sources) {
+    try {
+      const safeSlug = assertSafeSlug(asset.slug);
+      const metaPath = resolveConfinedPath(VOD_LAB_DIR, safeSlug, 'meta.json');
+      if (!fs.existsSync(metaPath)) continue;
+      const meta = readJson<{ nonDestructiveCues?: VodCueEntry; updatedAt?: string }>(metaPath, {});
+      const sidecarCues = meta.nonDestructiveCues;
+      if (!sidecarCues || typeof sidecarCues !== 'object') continue;
+
+      const existing = reconciled[asset.id];
+      const sidecarTs = Date.parse(sidecarCues.updatedAt || meta.updatedAt || '');
+      const existingTs = existing ? Date.parse(existing.updatedAt || '') : 0;
+
+      const sidecarHasData =
+        (sidecarCues.segments?.length ?? 0) > 0 ||
+        (sidecarCues.nodes?.length ?? 0) > 0 ||
+        (sidecarCues.hiddenRanges?.length ?? 0) > 0;
+
+      if (!existing && sidecarHasData) {
+        reconciled[asset.id] = {
+          assetId: asset.id,
+          segments: sidecarCues.segments ?? [],
+          nodes: sidecarCues.nodes ?? [],
+          hiddenRanges: sidecarCues.hiddenRanges ?? [],
+          updatedAt: sidecarCues.updatedAt || meta.updatedAt || new Date().toISOString(),
+        };
+        changed = true;
+      } else if (existing && Number.isFinite(sidecarTs) && Number.isFinite(existingTs) && sidecarTs > existingTs) {
+        reconciled[asset.id] = {
+          assetId: asset.id,
+          segments: sidecarCues.segments ?? [],
+          nodes: sidecarCues.nodes ?? [],
+          hiddenRanges: sidecarCues.hiddenRanges ?? [],
+          updatedAt: sidecarCues.updatedAt,
+        };
+        changed = true;
+      }
+    } catch {
+      // skip invalid sidecar gracefully
+    }
+  }
+
+  if (changed) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), reconciled);
+  }
+  return reconciled;
+}
+
+function defaultConnectorConfig(now: string): ExternalAdConnectorConfig {
+  return {
+    enabled: true,
+    mode: 'ssai_passthrough',
+    endpointUrl: '',
+    apiKeyHeader: '',
+    timeoutMs: 1500,
+    fallbackPolicy: 'local_slate',
+    ssaiProviderName: 'SSAI Passthrough (SCTE-35 In-Band)',
+    lastTestedAt: null,
+    lastTestStatus: 'OK',
+    lastTestMessage: 'Modo SSAI Passthrough activo con señalización SCTE-35.',
+    updatedAt: now,
+  };
+}
+
+function podsToAvails(pods: AdPod[], assets: MediaAsset[]): AdAvailTemplate[] {
+  return pods.map((pod) => {
+    const recalculated = recalculateAdPod(pod, assets);
+    return {
+      id: recalculated.id,
+      name: recalculated.name.replace(/^Tanda /i, 'Ventana Avail '),
+      targetDurationSec: recalculated.targetDurationSec,
+      items: recalculated.items.map((pi) => ({
+        id: pi.id,
+        role: pi.role,
+        assetId: pi.assetId,
+        creativeId: pi.creativeId,
+        title: pi.title,
+        durationSec: pi.durationSec,
+        autoFiller: pi.autoFiller,
+      })),
+      actualContentSec: recalculated.actualContentSec,
+      slatePaddingSec: recalculated.slatePaddingSec,
+      overflowSec: recalculated.overflowSec,
+      fallbackAssetId: recalculated.fallbackAssetId,
+      exactLock: recalculated.exactLock ?? true,
+      autoPadSlate: recalculated.autoPadSlate ?? true,
+      scte35: recalculated.scte35,
+      updatedAt: recalculated.updatedAt,
+    };
+  });
+}
+
+function computeAssetMediaMeta(asset: MediaAsset): {
+  storageOrigin: MediaAsset['storageOrigin'];
+  mediaMissing: boolean;
+} {
+  if (isRemoteHttpUrl(asset.externalMediaUrl) || isRemoteHttpUrl(asset.mediaUrl)) {
+    const remoteUrl = (asset.externalMediaUrl || asset.mediaUrl || '').trim();
+    return {
+      storageOrigin: isM3u8Url(remoteUrl) ? 'remote_hls' : 'remote_file',
+      mediaMissing: false,
+    };
+  }
+  const hasLocalMediaRef = Boolean(
+    (asset.mediaUrl && (asset.mediaUrl.startsWith('/api/media/') || asset.mediaUrl.startsWith('/api/vod-hls/'))) ||
+      (asset.hlsPlaylistUrl && asset.hlsPlaylistUrl.startsWith('/api/vod-hls/')) ||
+      asset.hlsPresegmentedBy
+  );
+  if (!hasLocalMediaRef) {
+    return { storageOrigin: 'seed', mediaMissing: false };
+  }
+  const hasFile = Boolean(resolveLocalMediaFile(asset));
+  const hasHls = Boolean(parseVodHlsManifest(asset.slug));
+  return {
+    storageOrigin: 'local',
+    mediaMissing: !hasFile && !hasHls,
+  };
+}
+
+function stripTransientAssetFields(asset: MediaAsset): MediaAsset {
+  const { mediaMissing: _omit, ...rest } = asset;
+  return rest;
+}
+
+export function getWorkspaceState(): LabWorkspaceState {
+  seedInitialLab();
+
+  const rawSources = readJson<MediaAsset[]>(resolveConfinedPath(LAB_DIR, 'sources.json'), []);
+  const sources = rawSources.map((asset) => {
+    const meta = computeAssetMediaMeta(asset);
+    const assetStatus = asset.status ?? 'active';
+    return {
+      ...asset,
+      status: assetStatus,
+      storageOrigin: meta.storageOrigin,
+      mediaMissing: assetStatus === 'purged' ? true : meta.mediaMissing,
+    };
+  });
+  const vodDurations = readJson<Record<string, number>>(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), {});
+  const rawCues = readJson<VodCueMap>(resolveConfinedPath(LAB_DIR, 'cues.json'), {});
+  const cues = reconcileCuesFromSidecars(rawCues, sources);
+  const programs = readJson<ProgramContainer[]>(resolveConfinedPath(LAB_DIR, 'programs.json'), []);
+  const grid = readJson<GridSlot[]>(resolveConfinedPath(LAB_DIR, 'grid.json'), []);
+  let schedule = readJson<CompiledSchedule>(resolveConfinedPath(LAB_DIR, 'schedule.json'), {
+    compiledAt: new Date().toISOString(),
+    channelName: INTERNAL_PROJECT_BASE,
+    totalDurationSec: 0,
+    itemCount: 0,
+    validGrid: true,
+    issues: [],
+    queue: [],
+  });
+  let loop = readJson<LoopConfig>(resolveConfinedPath(LAB_DIR, 'loop.json'), {
+    active: false,
+    activatedAt: null,
+    reason: '',
+    items: [],
+  });
+  const slateInfo = readJson<SlateInfo>(resolveConfinedPath(LAB_DIR, 'slate-info.json'), {
+    activeSlateId: 'asset-slate-margarita',
+    title: 'Slate Estación',
+    message: 'Continuidad automática',
+    subtitle: INTERNAL_PROJECT_BASE,
+    accentHex: '#F59E0B',
+    audioMode: 'ambient_loop',
+    updatedAt: new Date().toISOString(),
+  });
+  const detectedTz = 'America/Caracas';
+  const rawMetadataConfig = readJson<MetadataConfig>(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), {
+    channelName: INTERNAL_PROJECT_BASE,
+    channelSlug: 'puig',
+    internalBaseName: INTERNAL_PROJECT_BASE,
+    channelTimezone: detectedTz,
+    showServerClock: true,
+    enforceFiveMinBoundaries: true,
+    overflowPolicy: 'trim',
+    defaultRating: 'ATP',
+    autoFillerAssetId: 'asset-slate-margarita',
+    hlsSegmentDurationSec: 4,
+    hlsWindowSegments: 10,
+    targetResolution: '1280x720',
+    targetFps: 30,
+    targetFrameRateMode: 'CFR',
+    strictProfileValidation: true,
+    scte35Enabled: true,
+    scte35DefaultPreRollSec: 2,
+    updatedAt: new Date().toISOString(),
+  });
+  const metadataConfig: MetadataConfig = {
+    ...rawMetadataConfig,
+    channelName: rawMetadataConfig.channelName?.trim() || INTERNAL_PROJECT_BASE,
+    channelSlug: rawMetadataConfig.channelSlug?.trim() || 'puig',
+    internalBaseName: rawMetadataConfig.internalBaseName?.trim() || INTERNAL_PROJECT_BASE,
+    channelTimezone: isValidTimeZone(rawMetadataConfig.channelTimezone) ? rawMetadataConfig.channelTimezone : detectedTz,
+    showServerClock: rawMetadataConfig.showServerClock ?? true,
+    hlsSegmentDurationSec: rawMetadataConfig.hlsSegmentDurationSec || 4,
+    hlsWindowSegments: rawMetadataConfig.hlsWindowSegments || 10,
+    targetResolution: rawMetadataConfig.targetResolution || '1280x720',
+    targetFps: rawMetadataConfig.targetFps || 30,
+    targetFrameRateMode: rawMetadataConfig.targetFrameRateMode || 'CFR',
+    strictProfileValidation: rawMetadataConfig.strictProfileValidation ?? true,
+  };
+  const epgConfig = readJson<EpgConfig>(resolveConfinedPath(LAB_DIR, 'epg-config.json'), {
+    channelId: 'puig.fast.tv',
+    displayName: metadataConfig.channelName,
+    language: 'es',
+    timezone: metadataConfig.channelTimezone || detectedTz,
+    lookaheadHours: 24,
+    includeRatings: true,
+    epgOutputUrl: '/api/hls/epg.xml',
+    updatedAt: new Date().toISOString(),
+  });
+  const vodMetaOverrides = readJson<VodMetaOverridesMap>(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), {});
+
+  const campaigns = readJson<AdCampaign[]>(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), []);
+  const creatives = readJson<AdCreative[]>(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), []);
+  const legacyPods = readJson<AdPod[]>(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), []);
+  const legacyTriggers = readJson<ScteTriggerRule[]>(resolveConfinedPath(LAB_AD_DIR, 'triggers.json'), []);
+  const cursors = readJson<AdCursorsMap>(resolveConfinedPath(LAB_AD_DIR, 'cursors.json'), {});
+  const lastDelivery = readJson<LastDeliveryState>(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), {
+    lastUpdatedAt: new Date().toISOString(),
+    lastPodId: null,
+    lastCreativeId: null,
+    lastScteEventId: null,
+    asRunLog: [],
+  });
+
+  // Load or lazily migrate decoupled Playout Avails, SCTE-35 Triggers, Ad Connector, and Technical As-Run Log
+  const availsPath = resolveConfinedPath(LAB_DIR, 'avails.json');
+  let avails = readJson<AdAvailTemplate[]>(availsPath, []);
+  if (!fs.existsSync(availsPath)) {
+    avails = podsToAvails(legacyPods, sources);
+    writeJson(availsPath, avails);
+  }
+
+  const sctePath = resolveConfinedPath(LAB_DIR, 'scte-triggers.json');
+  let scteTriggers = readJson<ScteTriggerRule[]>(sctePath, []);
+  if (!fs.existsSync(sctePath)) {
+    scteTriggers = legacyTriggers;
+    writeJson(sctePath, scteTriggers);
+  }
+
+  const connectorPath = resolveConfinedPath(LAB_DIR, 'ad-connector.json');
+  let adConnector = readJson<ExternalAdConnectorConfig>(connectorPath, defaultConnectorConfig(new Date().toISOString()));
+  if (!fs.existsSync(connectorPath)) {
+    writeJson(connectorPath, adConnector);
+  }
+
+  const asRunPath = resolveConfinedPath(LAB_DIR, 'as-run.json');
+  let asRunLog = readJson<AsRunRecord[]>(asRunPath, []);
+  if (!fs.existsSync(asRunPath)) {
+    asRunLog = lastDelivery.asRunLog ?? [];
+    writeJson(asRunPath, asRunLog);
+  }
+
+  // Keep pods synchronized cleanly with avails for Step 2 & Step 4 selectors
+  const pods: AdPod[] = avails.map((av) => ({
+    ...av,
+    items: av.items.map((i) => ({
+      id: i.id,
+      role: i.role,
+      creativeId: i.creativeId,
+      assetId: i.assetId,
+      title: i.title,
+      durationSec: i.durationSec,
+      autoFiller: i.autoFiller,
+    })),
+  }));
+
+  const effectiveTz = metadataConfig.channelTimezone || detectedTz;
+  const activeGridDate = getChannelClockParts(effectiveTz).dateIso;
+  const gridsByDate = loadDatedGrids(programs);
+  const gridMetaPath = resolveConfinedPath(LAB_DIR, 'grid-meta.json');
+  const gridMeta = readJson<{ activeDate?: string; autoLoopDate?: string; updatedAt?: string }>(
+    gridMetaPath,
+    {}
+  );
+
+  // The dated grid file is the ONLY source of truth for a given day.
+  // `grid.json` is just a cache of the active day; it must never be carried over
+  // to a new day that has no saved grid (that made old programs repeat daily).
+  const datedGrid = gridsByDate[activeGridDate];
+  const dateChanged = gridMeta.activeDate !== activeGridDate;
+  const effectiveGrid: GridSlot[] = datedGrid ?? [];
+  const gridChanged = JSON.stringify(grid) !== JSON.stringify(effectiveGrid);
+
+  if (gridChanged) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), effectiveGrid);
+  }
+
+  // Show the real dated grid to the UI. Do not invent an entry for a day that
+  // was never saved, so the calendar can render it as blank.
+  if (datedGrid !== undefined) {
+    gridsByDate[activeGridDate] = datedGrid;
+  } else {
+    delete gridsByDate[activeGridDate];
+  }
+
+  const scheduledDates = Object.keys(gridsByDate)
+    .filter((d) => (gridsByDate[d]?.length ?? 0) > 0)
+    .sort();
+
+  const nextGridMeta: { activeDate?: string; autoLoopDate?: string; updatedAt?: string } = {
+    ...gridMeta,
+    activeDate: activeGridDate,
+  };
+  let gridMetaChanged = dateChanged;
+
+  const isAutoLoop = loop.active && loop.reason === AUTO_LOOP_REASON;
+  if (effectiveGrid.length > 0 && isAutoLoop) {
+    // A real grid arrived: release the automatic contingency loop.
+    loop = { ...loop, active: false, activatedAt: null, reason: '' };
+    writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), loop);
+    nextGridMeta.autoLoopDate = undefined;
+    gridMetaChanged = true;
+  } else if (
+    effectiveGrid.length === 0 &&
+    !loop.active &&
+    nextGridMeta.autoLoopDate !== activeGridDate
+  ) {
+    // No programming for today: stay on air with the contingency loop.
+    loop = {
+      ...loop,
+      active: true,
+      activatedAt: new Date().toISOString(),
+      reason: AUTO_LOOP_REASON,
+    };
+    writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), loop);
+    nextGridMeta.autoLoopDate = activeGridDate;
+    gridMetaChanged = true;
+  }
+
+  if (gridMetaChanged) {
+    nextGridMeta.updatedAt = new Date().toISOString();
+    writeJson(gridMetaPath, nextGridMeta);
+  }
+
+  // Recompile when the grid content changed AND on a day rollover: the compiled
+  // queue carries absolute times for the active day, so a stale schedule from
+  // yesterday must never be reused even if the slot list looks identical.
+  if (gridChanged || dateChanged) {
+    schedule = compileLinearSchedule({
+      grid: effectiveGrid,
+      programs,
+      assets: sources,
+      pods,
+      cues,
+      metadataConfig,
+    });
+    writeJson(resolveConfinedPath(LAB_DIR, 'schedule.json'), schedule);
+  }
+
+  const gridIssues = validateGrid(effectiveGrid, programs, metadataConfig.enforceFiveMinBoundaries);
+  const profileAudit = auditTechnicalProfiles(sources, programs, pods, loop, metadataConfig);
+  const liveNow = computeLiveNowState(schedule, loop, metadataConfig);
+  const serverInfo = getServerClockInfo(metadataConfig);
+  writeJson(resolveConfinedPath(LAB_DIR, 'live-now.json'), liveNow);
+
+  return {
+    sources,
+    vodDurations,
+    cues,
+    programs,
+    grid: effectiveGrid,
+    activeGridDate,
+    scheduledDates,
+    gridsByDate,
+    gridIssues,
+    schedule,
+    loop,
+    liveNow,
+    slateInfo,
+    metadataConfig,
+    epgConfig,
+    vodMetaOverrides,
+    avails,
+    scteTriggers,
+    adConnector,
+    asRunLog,
+    serverInfo,
+    ad: {
+      campaigns,
+      creatives,
+      pods,
+      triggers: scteTriggers,
+      cursors,
+      lastDelivery: {
+        ...lastDelivery,
+        asRunLog,
+      },
+    },
+    backups: listBackups(),
+    hlsManifestPreview: buildHlsManifest(
+      schedule,
+      loop,
+      metadataConfig,
+      slateInfo,
+      sources,
+      avails,
+      adConnector
+    ),
+    profileAudit,
+  };
+}
+
+function auditTechnicalProfiles(
+  sources: MediaAsset[],
+  programs: ProgramContainer[],
+  pods: AdPod[],
+  loop: LoopConfig,
+  metadataConfig: MetadataConfig
+): TechnicalProfileIssue[] {
+  if (metadataConfig.strictProfileValidation === false) return [];
+  const targetRes = metadataConfig.targetResolution || '1280x720';
+  const targetFps = metadataConfig.targetFps || 30;
+  const targetRateMode: FrameRateMode = metadataConfig.targetFrameRateMode || 'CFR';
+  const targetSegSec = metadataConfig.hlsSegmentDurationSec || 4;
+
+  const programAssetIds = new Set<string>();
+  for (const p of programs) {
+    for (const item of p.items) {
+      if (item.assetId) programAssetIds.add(item.assetId);
+    }
+  }
+  const podAssetIds = new Set<string>();
+  for (const pod of pods) {
+    for (const pi of pod.items) {
+      if (pi.assetId) podAssetIds.add(pi.assetId);
+    }
+    if (pod.fallbackAssetId) podAssetIds.add(pod.fallbackAssetId);
+  }
+  const loopAssetIds = new Set<string>(loop.items.map((li) => li.assetId));
+
+  const issues: TechnicalProfileIssue[] = [];
+  for (const asset of sources) {
+    const reasons: string[] = [];
+    const assetRateMode: FrameRateMode = asset.frameRateMode || 'CFR';
+    if (asset.resolution !== targetRes) {
+      reasons.push(`Resolución ${asset.resolution} ≠ ${targetRes}`);
+    }
+    if (Math.abs((asset.fps || 0) - targetFps) > 0.05) {
+      reasons.push(`FPS ${asset.fps} ≠ ${targetFps}`);
+    }
+    if (assetRateMode !== targetRateMode) {
+      reasons.push(`Modo FPS ${assetRateMode} ≠ ${targetRateMode}`);
+    }
+    if (asset.segmentDurationSec && asset.segmentDurationSec !== targetSegSec) {
+      reasons.push(`Segmento ${asset.segmentDurationSec}s ≠ ${targetSegSec}s`);
+    }
+    if (reasons.length > 0) {
+      issues.push({
+        assetId: asset.id,
+        title: asset.title,
+        kind: asset.kind,
+        actualResolution: asset.resolution,
+        actualFps: asset.fps,
+        actualFrameRateMode: assetRateMode,
+        actualSegmentSec: asset.segmentDurationSec,
+        reasons,
+        usedInPrograms: programAssetIds.has(asset.id),
+        usedInPods: podAssetIds.has(asset.id),
+        usedInLoop: loopAssetIds.has(asset.id),
+      });
+    }
+  }
+  return issues;
+}
+
+export function recompileAndSaveSchedule(): LabWorkspaceState {
+  clearHlsCache();
+  const state = getWorkspaceState();
+  const gridProgramIds = new Set(state.grid.map((slot) => slot.programId));
+  const missingPods = findMissingExplicitPods(
+    state.programs.filter((program) => gridProgramIds.has(program.id)),
+    state.ad.pods
+  );
+  if (missingPods.length > 0) {
+    throw new Error(
+      `No se puede compilar la parrilla: ${formatMissingExplicitPods(missingPods)}. ` +
+        'Corrige o elimina el bloque de tanda antes de compilar.'
+    );
+  }
+  const compiled = compileLinearSchedule({
+    grid: state.grid,
+    programs: state.programs,
+    assets: state.sources,
+    pods: state.ad.pods,
+    cues: state.cues,
+    metadataConfig: state.metadataConfig,
+  });
+  writeJson(resolveConfinedPath(LAB_DIR, 'schedule.json'), compiled);
+  const liveNow = computeLiveNowState(compiled, state.loop, state.metadataConfig);
+  writeJson(resolveConfinedPath(LAB_DIR, 'live-now.json'), liveNow);
+  return getWorkspaceState();
+}
+
+function applyAssetHlsStatusPatch(assetId: string, patch: PresegStatusPatch): void {
+  const sourcesPath = resolveConfinedPath(LAB_DIR, 'sources.json');
+  const sources = readJson<MediaAsset[]>(sourcesPath, []);
+  const cues = readJson<VodCueMap>(resolveConfinedPath(LAB_DIR, 'cues.json'), {});
+  const overrides = readJson<VodMetaOverridesMap>(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), {});
+  let changed = false;
+  const nextSources = sources.map((s) => {
+    if (s.id !== assetId) return s;
+    changed = true;
+    const updated: MediaAsset = {
+      ...s,
+      hlsStatus: patch.hlsStatus,
+      hlsProgressPct: patch.hlsProgressPct,
+      hlsPlaylistUrl: patch.hlsPlaylistUrl ?? s.hlsPlaylistUrl,
+      hlsSegmentsCount: patch.hlsSegmentsCount ?? s.hlsSegmentsCount,
+      hlsPresegmentedBy: patch.hlsPresegmentedBy ?? s.hlsPresegmentedBy,
+      hlsError: patch.hlsError,
+      masterBackupPath: patch.masterBackupPath ?? s.masterBackupPath,
+      updatedAt: new Date().toISOString(),
+    };
+    syncVodSidecar(updated, cues[updated.id], overrides[updated.id]);
+    return updated;
+  });
+  if (changed) {
+    writeJson(sourcesPath, nextSources);
+  }
+}
+
+export function triggerAssetPresegmentation(assetIds?: string[], _force = false): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const targetRes = state.metadataConfig.targetResolution || '1280x720';
+  const targetFps = state.metadataConfig.targetFps || 30;
+  const targetRateMode: FrameRateMode = state.metadataConfig.targetFrameRateMode || 'CFR';
+  const targetSeg = state.metadataConfig.hlsSegmentDurationSec || 4;
+  const idSet = assetIds && assetIds.length > 0 ? new Set(assetIds) : null;
+
+  for (const asset of state.sources) {
+    if (idSet && !idSet.has(asset.id)) continue;
+    enqueueVodPresegmentation({
+      asset,
+      targetResolution: targetRes,
+      targetFps,
+      rateMode: targetRateMode,
+      segmentDurationSec: targetSeg,
+      onUpdate: applyAssetHlsStatusPatch,
+    });
+  }
+  return getWorkspaceState();
+}
+
+export function ingestMediaAsset(input: {
+  title: string;
+  slug?: string;
+  kind: MediaAsset['kind'];
+  category: string;
+  tags: string[];
+  rating: ContentRating;
+  durationSec: number;
+  fileName?: string;
+  mediaUrl?: string;
+  resolution?: string;
+  fps?: number;
+  frameRateMode?: FrameRateMode;
+  segmentDurationSec?: number;
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const rawSlug =
+    input.slug?.trim() ||
+    input.title
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 60) ||
+    `asset-${Date.now()}`;
+  const safeSlug = assertSafeSlug(
+    state.sources.some((s) => s.slug === rawSlug) ? `${rawSlug}-${Date.now().toString().slice(-4)}` : rawSlug
+  );
+  const now = new Date().toISOString();
+  const id = `asset-${crypto.randomUUID().slice(0, 8)}`;
+
+  const hasPhysicalUpload = Boolean(input.mediaUrl && input.mediaUrl.startsWith('/api/media/'));
+  const newAsset: MediaAsset = {
+    id,
+    slug: safeSlug,
+    title: input.title.trim(),
+    kind: input.kind,
+    category: input.category.trim() || 'General',
+    tags: input.tags.map((t) => t.trim()).filter(Boolean),
+    rating: input.rating,
+    durationSec: Math.max(1, Math.round(input.durationSec)),
+    fileName: input.fileName || `${safeSlug}.mp4`,
+    filePath: input.mediaUrl || `/vod-lab/${safeSlug}/master.mp4`,
+    mediaUrl: input.mediaUrl,
+    videoCodec: 'H.264 High@L4.1',
+    audioCodec: 'AAC-LC 48kHz',
+    resolution: input.resolution || state.metadataConfig.targetResolution || '1280x720',
+    fps: input.fps || state.metadataConfig.targetFps || 30,
+    frameRateMode: input.frameRateMode === 'VFR' ? 'VFR' : state.metadataConfig.targetFrameRateMode || 'CFR',
+    segmentDurationSec: input.segmentDurationSec || state.metadataConfig.hlsSegmentDurationSec || 4,
+    hlsStatus: hasPhysicalUpload ? 'queued' : 'none',
+    hlsProgressPct: 0,
+    ingestedAt: now,
+    updatedAt: now,
+  };
+
+  const nextSources = [newAsset, ...state.sources].map(stripTransientAssetFields);
+  const nextDurations = { ...state.vodDurations, [newAsset.id]: newAsset.durationSec };
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+  syncVodSidecar(newAsset);
+
+  if (hasPhysicalUpload) {
+    enqueueVodPresegmentation({
+      asset: newAsset,
+      targetResolution: state.metadataConfig.targetResolution || '1280x720',
+      targetFps: state.metadataConfig.targetFps || 30,
+      rateMode: state.metadataConfig.targetFrameRateMode || 'CFR',
+      segmentDurationSec: state.metadataConfig.hlsSegmentDurationSec || 4,
+      onUpdate: applyAssetHlsStatusPatch,
+    });
+  }
+
+  return getWorkspaceState();
+}
+
+async function stageHlsPackageIntoSlugDir(params: {
+  stagingId: string;
+  manifestFileName: string;
+  targetSlug: string;
+  fallbackSegmentSec?: number;
+  fallbackDurationSec?: number;
+}): Promise<{
+  playlistUrl: string;
+  segmentsCount: number;
+  computedTotalSec: number;
+  detectedSegDur: number;
+  resolution?: string;
+  fps?: number;
+}> {
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(params.stagingId)) {
+    throw new Error('stagingId inválido para paquete HLS.');
+  }
+  const stagingDir = resolveConfinedPath(MEDIA_UPLOADS_DIR, `.hls-staging-${params.stagingId}`);
+  if (!fs.existsSync(stagingDir)) {
+    throw new Error('Carpeta temporal del paquete HLS no encontrada.');
+  }
+
+  const safeManifestName = path.basename(params.manifestFileName);
+  if (!safeManifestName.toLowerCase().endsWith('.m3u8')) {
+    throw new Error('El paquete debe incluir un archivo guía .m3u8.');
+  }
+  const stagedManifestPath = resolveConfinedPath(stagingDir, safeManifestName);
+  if (!fs.existsSync(stagedManifestPath)) {
+    throw new Error('No se encontró el archivo guía .m3u8 subido.');
+  }
+
+  const rawManifest = fs.readFileSync(stagedManifestPath, 'utf-8');
+  const rawLines = rawManifest.split(/\r?\n/);
+  const parsedSegments: Array<{ srcName: string; durationSec: number }> = [];
+  let pendingDur = params.fallbackSegmentSec || 4;
+  let targetDuration = 0;
+
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const val = Number(line.slice('#EXT-X-TARGETDURATION:'.length));
+      if (Number.isFinite(val) && val > 0) targetDuration = Math.round(val);
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const val = Number(line.slice('#EXTINF:'.length).split(',')[0]);
+      if (Number.isFinite(val) && val > 0) pendingDur = val;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    const cleanSegName = path.basename(line.split('?')[0]);
+    if (!/^[a-zA-Z0-9._-]+\.ts$/i.test(cleanSegName)) continue;
+    const segPath = resolveConfinedPath(stagingDir, cleanSegName);
+    if (!fs.existsSync(segPath)) {
+      throw new Error(`Falta el segmento "${cleanSegName}" referenciado por ${safeManifestName}.`);
+    }
+    parsedSegments.push({ srcName: cleanSegName, durationSec: Math.max(0.25, pendingDur) });
+    pendingDur = targetDuration || params.fallbackSegmentSec || 4;
+  }
+
+  if (parsedSegments.length === 0) {
+    throw new Error('El archivo .m3u8 no contiene segmentos .ts válidos.');
+  }
+
+  const destHlsDir = getVodHlsDir(params.targetSlug);
+  ensureDir(path.dirname(destHlsDir));
+  if (fs.existsSync(destHlsDir)) fs.rmSync(destHlsDir, { recursive: true, force: true });
+  fs.mkdirSync(destHlsDir, { recursive: true });
+
+  const normalizedLines: string[] = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    `#EXT-X-TARGETDURATION:${Math.max(2, targetDuration || Math.ceil(Math.max(...parsedSegments.map((s) => s.durationSec))))}`,
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+  ];
+
+  let totalSec = 0;
+  let firstSegDest = '';
+  for (let i = 0; i < parsedSegments.length; i++) {
+    const seg = parsedSegments[i];
+    const destName = `seg_${String(i).padStart(5, '0')}.ts`;
+    const srcFull = resolveConfinedPath(stagingDir, seg.srcName);
+    const dstFull = path.resolve(destHlsDir, destName);
+    if (!dstFull.startsWith(destHlsDir + path.sep)) {
+      throw new Error('Ruta destino inválida.');
+    }
+    fs.renameSync(srcFull, dstFull);
+    if (i === 0) firstSegDest = dstFull;
+    totalSec += seg.durationSec;
+    normalizedLines.push(`#EXTINF:${seg.durationSec.toFixed(6)},`);
+    normalizedLines.push(destName);
+  }
+  normalizedLines.push('#EXT-X-ENDLIST');
+  fs.writeFileSync(path.resolve(destHlsDir, 'index.m3u8'), normalizedLines.join('\n'), 'utf-8');
+
+  try {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  } catch {
+    // non-fatal cleanup
+  }
+
+  const probed = firstSegDest ? await probeMediaTechnicalMeta(firstSegDest) : {};
+  const computedTotalSec = Math.max(
+    1,
+    Math.round(totalSec || params.fallbackDurationSec || parsedSegments.length * 4)
+  );
+  const detectedSegDur = Math.max(
+    2,
+    Math.round(targetDuration || parsedSegments[0]?.durationSec || params.fallbackSegmentSec || 4)
+  );
+  return {
+    playlistUrl: `/api/vod-hls/${params.targetSlug}/index.m3u8`,
+    segmentsCount: parsedSegments.length,
+    computedTotalSec,
+    detectedSegDur,
+    resolution: probed.resolution,
+    fps: probed.fps,
+  };
+}
+
+export async function ingestPresegmentedHlsPackage(input: {
+  title: string;
+  slug?: string;
+  kind: MediaAsset['kind'];
+  category: string;
+  tags: string[];
+  rating: ContentRating;
+  stagingId: string;
+  manifestFileName: string;
+  durationSec?: number;
+  resolution?: string;
+  fps?: number;
+  frameRateMode?: FrameRateMode;
+  segmentDurationSec?: number;
+}): Promise<LabWorkspaceState> {
+  const state = getWorkspaceState();
+  const rawSlug =
+    input.slug?.trim() ||
+    input.title
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 60) ||
+    `hls-${Date.now()}`;
+  const safeSlug = assertSafeSlug(
+    state.sources.some((s) => s.slug === rawSlug) ? `${rawSlug}-${Date.now().toString().slice(-4)}` : rawSlug
+  );
+
+  const staged = await stageHlsPackageIntoSlugDir({
+    stagingId: input.stagingId,
+    manifestFileName: input.manifestFileName,
+    targetSlug: safeSlug,
+    fallbackSegmentSec: input.segmentDurationSec,
+    fallbackDurationSec: input.durationSec,
+  });
+
+  const now = new Date().toISOString();
+  const id = `asset-${crypto.randomUUID().slice(0, 8)}`;
+
+  const newAsset: MediaAsset = {
+    id,
+    slug: safeSlug,
+    title: input.title.trim(),
+    kind: input.kind,
+    category: input.category.trim() || 'General',
+    tags: input.tags.map((t) => t.trim()).filter(Boolean),
+    rating: input.rating,
+    durationSec: staged.computedTotalSec,
+    fileName: `${safeSlug}.m3u8`,
+    filePath: `/vod-lab/${safeSlug}/hls/index.m3u8`,
+    mediaUrl: staged.playlistUrl,
+    videoCodec: 'H.264 High@L4.1',
+    audioCodec: 'AAC-LC 48kHz',
+    resolution: input.resolution || staged.resolution || state.metadataConfig.targetResolution || '1280x720',
+    fps: input.fps || staged.fps || state.metadataConfig.targetFps || 30,
+    frameRateMode: input.frameRateMode === 'VFR' ? 'VFR' : state.metadataConfig.targetFrameRateMode || 'CFR',
+    segmentDurationSec: staged.detectedSegDur,
+    storageOrigin: 'local',
+    hlsStatus: 'ready',
+    hlsProgressPct: 100,
+    hlsPlaylistUrl: staged.playlistUrl,
+    hlsSegmentsCount: staged.segmentsCount,
+    hlsPresegmentedBy: 'imported',
+    ingestedAt: now,
+    updatedAt: now,
+  };
+
+  const nextSources = [newAsset, ...state.sources].map(stripTransientAssetFields);
+  const nextDurations = { ...state.vodDurations, [newAsset.id]: newAsset.durationSec };
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+  syncVodSidecar(newAsset);
+  clearHlsCache();
+
+  return getWorkspaceState();
+}
+
+export async function ingestRemoteMediaAsset(input: {
+  title: string;
+  slug?: string;
+  kind: MediaAsset['kind'];
+  category: string;
+  tags: string[];
+  rating: ContentRating;
+  externalUrl: string;
+  durationSec?: number;
+  resolution?: string;
+  fps?: number;
+  frameRateMode?: FrameRateMode;
+  segmentDurationSec?: number;
+}): Promise<LabWorkspaceState> {
+  const urlCheck = validateSafeExternalHttpUrl(input.externalUrl);
+  if (!urlCheck.ok) {
+    throw new Error(urlCheck.reason);
+  }
+  const canonicalUrl = urlCheck.url.toString();
+  const isM3u8 = isM3u8Url(canonicalUrl);
+
+  let detectedDuration = input.durationSec ? Math.max(1, Math.round(input.durationSec)) : 0;
+  let detectedSegDur = input.segmentDurationSec || 4;
+  let segmentsCount: number | undefined;
+  let resolvedRemoteUrl = canonicalUrl;
+  let probedResolution = input.resolution;
+  let probedFps = input.fps;
+
+  if (isM3u8) {
+    const probedHls = await probeRemoteHlsManifest(canonicalUrl);
+    detectedDuration = input.durationSec && input.durationSec > 0 ? Math.round(input.durationSec) : probedHls.durationSec;
+    detectedSegDur = probedHls.segmentDurationSec;
+    segmentsCount = probedHls.segmentsCount;
+    resolvedRemoteUrl = probedHls.resolvedUrl;
+  } else {
+    const probed = await probeMediaTechnicalMeta(canonicalUrl);
+    if (!detectedDuration) detectedDuration = probed.durationSec || 60;
+    if (!probedResolution) probedResolution = probed.resolution;
+    if (!probedFps) probedFps = probed.fps;
+  }
+
+  const state = getWorkspaceState();
+  const rawSlug =
+    input.slug?.trim() ||
+    input.title
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 60) ||
+    `remote-${Date.now()}`;
+  const safeSlug = assertSafeSlug(
+    state.sources.some((s) => s.slug === rawSlug) ? `${rawSlug}-${Date.now().toString().slice(-4)}` : rawSlug
+  );
+
+  const remotePathName = path.basename(urlCheck.url.pathname.replace(/\/+$/, '')) || `${safeSlug}${isM3u8 ? '.m3u8' : '.mp4'}`;
+  const now = new Date().toISOString();
+  const id = `asset-${crypto.randomUUID().slice(0, 8)}`;
+
+  const newAsset: MediaAsset = {
+    id,
+    slug: safeSlug,
+    title: input.title.trim(),
+    kind: input.kind,
+    category: input.category.trim() || 'General',
+    tags: input.tags.map((t) => t.trim()).filter(Boolean),
+    rating: input.rating,
+    durationSec: Math.max(1, detectedDuration || 60),
+    fileName: remotePathName,
+    filePath: resolvedRemoteUrl,
+    mediaUrl: resolvedRemoteUrl,
+    externalMediaUrl: resolvedRemoteUrl,
+    storageOrigin: isM3u8 ? 'remote_hls' : 'remote_file',
+    videoCodec: 'H.264 High@L4.1',
+    audioCodec: 'AAC-LC 48kHz',
+    resolution: probedResolution || state.metadataConfig.targetResolution || '1280x720',
+    fps: probedFps || state.metadataConfig.targetFps || 30,
+    frameRateMode: input.frameRateMode === 'VFR' ? 'VFR' : state.metadataConfig.targetFrameRateMode || 'CFR',
+    segmentDurationSec: detectedSegDur || state.metadataConfig.hlsSegmentDurationSec || 4,
+    hlsStatus: isM3u8 ? 'ready' : 'none',
+    hlsProgressPct: isM3u8 ? 100 : 0,
+    hlsPlaylistUrl: isM3u8 ? resolvedRemoteUrl : undefined,
+    hlsSegmentsCount: segmentsCount,
+    hlsPresegmentedBy: isM3u8 ? 'imported' : undefined,
+    ingestedAt: now,
+    updatedAt: now,
+  };
+
+  const nextSources = [newAsset, ...state.sources].map(stripTransientAssetFields);
+  const nextDurations = { ...state.vodDurations, [newAsset.id]: newAsset.durationSec };
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+  syncVodSidecar(newAsset);
+  clearHlsCache();
+
+  return getWorkspaceState();
+}
+
+function copyDirRecursive(srcDir: string, destDir: string): void {
+  ensureDir(destDir);
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+export function isAssetReferencedInSchedule(
+  assetId: string,
+  state: Pick<LabWorkspaceState, 'programs' | 'avails' | 'ad' | 'loop' | 'slateInfo' | 'metadataConfig'>
+): string[] {
+  const reasons: string[] = [];
+  const usedPrograms = state.programs.filter((p) => p.items.some((i) => i.assetId === assetId));
+  if (usedPrograms.length > 0) {
+    reasons.push(`Programas (${usedPrograms.map((p) => `"${p.title}"`).join(', ')})`);
+  }
+  const usedAvails = state.avails.filter(
+    (av) => av.fallbackAssetId === assetId || av.items.some((i) => i.assetId === assetId)
+  );
+  if (usedAvails.length > 0) {
+    reasons.push(`Ventanas Avail (${usedAvails.map((a) => `"${a.name}"`).join(', ')})`);
+  }
+  const usedCreatives = state.ad.creatives.filter((c) => c.assetId === assetId);
+  if (usedCreatives.length > 0) {
+    reasons.push(`Creativos Ad (${usedCreatives.map((c) => `"${c.title}"`).join(', ')})`);
+  }
+  if (state.loop.items.some((li) => li.assetId === assetId)) {
+    reasons.push('Loop de Contingencia');
+  }
+  if (state.slateInfo.activeSlateId === assetId || state.metadataConfig.autoFillerAssetId === assetId) {
+    reasons.push('Slate / Relleno Automático del Canal');
+  }
+  return reasons;
+}
+
+function cleanupUnreferencedAssetFiles(
+  removedAsset: MediaAsset,
+  remainingSources: MediaAsset[]
+): void {
+  try {
+    const safeSlug = assertSafeSlug(removedAsset.slug);
+    const slugInUse = remainingSources.some((s) => s.slug === safeSlug);
+    if (!slugInUse) {
+      const vodFolder = resolveConfinedPath(VOD_LAB_DIR, safeSlug);
+      if (fs.existsSync(vodFolder)) {
+        fs.rmSync(vodFolder, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+
+  const stillReferencedBaseNames = new Set<string>();
+  for (const s of remainingSources) {
+    for (const candidate of [s.mediaUrl, s.filePath, s.masterBackupPath]) {
+      if (candidate && (candidate.startsWith('/api/media/') || candidate.startsWith('/media-masters/'))) {
+        stillReferencedBaseNames.add(path.basename(candidate.split(/[?#]/)[0]));
+      }
+    }
+  }
+
+  const candidateRemoveNames = new Set<string>();
+  for (const candidate of [removedAsset.mediaUrl, removedAsset.masterBackupPath]) {
+    if (candidate && (candidate.startsWith('/api/media/') || candidate.startsWith('/media-masters/'))) {
+      candidateRemoveNames.add(path.basename(candidate.split(/[?#]/)[0]));
+    }
+  }
+
+  for (const fileName of candidateRemoveNames) {
+    if (!fileName || stillReferencedBaseNames.has(fileName)) continue;
+    try {
+      const upPath = resolveConfinedPath(MEDIA_UPLOADS_DIR, fileName);
+      if (fs.existsSync(upPath)) fs.unlinkSync(upPath);
+      const msPath = resolveConfinedPath(MEDIA_MASTERS_DIR, fileName);
+      if (fs.existsSync(msPath)) fs.unlinkSync(msPath);
+    } catch {
+      // non-fatal cleanup
+    }
+  }
+}
+
+export function listServerLocalMediaFiles(): ServerLocalMediaItem[] {
+  const state = getWorkspaceState();
+  const items: ServerLocalMediaItem[] = [];
+  const validMediaExts = new Set(['.mp4', '.mov', '.webm', '.m4v', '.ts']);
+
+  const findUsingTitles = (fileName: string, hlsSlug?: string): string[] => {
+    const titles: string[] = [];
+    for (const s of state.sources) {
+      if (hlsSlug && s.slug === hlsSlug && s.hlsStatus === 'ready') {
+        titles.push(s.title);
+        continue;
+      }
+      const refs = [s.mediaUrl, s.filePath, s.masterBackupPath].filter((u): u is string => Boolean(u));
+      if (refs.some((u) => path.basename(u.split(/[?#]/)[0]) === fileName)) {
+        titles.push(s.title);
+      }
+    }
+    return titles;
+  };
+
+  const scanFileDir = (dirPath: string, locationLabel: 'media-masters/' | 'media-uploads/') => {
+    if (!fs.existsSync(dirPath)) return;
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!validMediaExts.has(ext)) continue;
+      const fullPath = resolveConfinedPath(dirPath, entry.name);
+      const stat = fs.statSync(fullPath);
+      if (stat.size < 1024) continue; // skip tiny corrupt stubs
+      items.push({
+        key: `file:${entry.name}`,
+        kind: 'file',
+        label: entry.name,
+        fileName: entry.name,
+        locationLabel,
+        mediaUrl: `/api/media/${entry.name}`,
+        sizeBytes: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+        inUseByTitles: findUsingTitles(entry.name),
+      });
+    }
+  };
+
+  scanFileDir(MEDIA_MASTERS_DIR, 'media-masters/');
+  scanFileDir(MEDIA_UPLOADS_DIR, 'media-uploads/');
+
+  if (fs.existsSync(VOD_LAB_DIR)) {
+    for (const entry of fs.readdirSync(VOD_LAB_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const parsed = parseVodHlsManifest(entry.name);
+      if (!parsed || parsed.segments.length === 0) continue;
+      let totalSize = 0;
+      for (const seg of parsed.segments) {
+        try {
+          totalSize += fs.statSync(seg.fullPath).size;
+        } catch {
+          // ignore
+        }
+      }
+      const stat = fs.statSync(parsed.indexPath);
+      items.push({
+        key: `hls:${entry.name}`,
+        kind: 'hls_folder',
+        label: `${entry.name} (HLS ${parsed.segments.length} segs · ~${parsed.totalDurationSec}s)`,
+        fileName: `${entry.name}/hls/index.m3u8`,
+        locationLabel: `vod-lab/${entry.name}/hls/`,
+        mediaUrl: `/api/vod-hls/${entry.name}/index.m3u8`,
+        hlsSlug: entry.name,
+        sizeBytes: totalSize,
+        segmentsCount: parsed.segments.length,
+        durationSec: parsed.totalDurationSec,
+        updatedAt: stat.mtime.toISOString(),
+        inUseByTitles: findUsingTitles('', entry.name),
+      });
+    }
+  }
+
+  return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function cleanVodLibraryTitle(raw: string): string {
+  return raw
+    .replace(/[_]+/g, ' ')
+    .replace(/-{2,}/g, ' - ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function readLocalHlsIndexSummary(
+  indexPath: string,
+  depth = 0
+): { durationSec: number; segmentsCount: number; segmentDurationSec: number } | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(indexPath, 'utf-8');
+  } catch {
+    return null;
+  }
+  if (!text.includes('#EXTM3U')) return null;
+
+  // Si es un master playlist, seguimos la primera variante relativa.
+  if (/#EXT-X-STREAM-INF:/i.test(text) && depth < 1) {
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const variantPath = path.resolve(path.dirname(indexPath), line.split('?')[0]);
+      return readLocalHlsIndexSummary(variantPath, depth + 1);
+    }
+    return null;
+  }
+
+  let targetDur = 4;
+  let pendingDur = 0;
+  let totalDur = 0;
+  let count = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const val = Number(line.slice('#EXT-X-TARGETDURATION:'.length));
+      if (Number.isFinite(val) && val > 0) targetDur = val;
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const val = Number(line.slice('#EXTINF:'.length).split(',')[0]);
+      if (Number.isFinite(val) && val > 0) pendingDur = val;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    count += 1;
+    totalDur += pendingDur > 0 ? pendingDur : targetDur;
+    pendingDur = 0;
+  }
+  if (count === 0) return null;
+  return {
+    durationSec: Math.max(1, Math.round(totalDur)),
+    segmentsCount: count,
+    segmentDurationSec: Math.max(1, Math.round(targetDur)),
+  };
+}
+
+let vodLibraryCache: { atMs: number; result: VodLibraryScanResult } | null = null;
+const VOD_LIBRARY_CACHE_MS = 30_000;
+
+export function listServerVodLibrary(force = false): VodLibraryScanResult {
+  const nowMs = Date.now();
+  if (!force && vodLibraryCache && nowMs - vodLibraryCache.atMs < VOD_LIBRARY_CACHE_MS) {
+    return vodLibraryCache.result;
+  }
+
+  const state = getWorkspaceState();
+  const items: VodLibraryItem[] = [];
+  let dirs: fs.Dirent[] = [];
+  try {
+    dirs = fs.readdirSync(SERVER_VOD_LIBRARY_DIR, { withFileTypes: true });
+  } catch {
+    const empty = { root: SERVER_VOD_LIBRARY_DIR, baseUrl: SERVER_VOD_BASE_URL, items: [] };
+    vodLibraryCache = { atMs: nowMs, result: empty };
+    return empty;
+  }
+
+  for (const entry of dirs) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const slug = entry.name;
+    const dirPath = path.join(SERVER_VOD_LIBRARY_DIR, slug);
+    const meta = readJson<Record<string, unknown>>(path.join(dirPath, 'meta.json'), {});
+    const indexPath = path.join(dirPath, 'index.m3u8');
+    if (!fs.existsSync(indexPath)) continue;
+
+    const summary =
+      typeof meta.durationSec === 'number' && Number(meta.durationSec) > 0
+        ? {
+            durationSec: Math.round(Number(meta.durationSec)),
+            segmentsCount: Number(meta.segments) || 0,
+            segmentDurationSec: Number(meta.segSeconds) || 4,
+          }
+        : readLocalHlsIndexSummary(indexPath);
+    if (!summary || summary.segmentsCount <= 0) continue;
+
+    const manifestUrl = `${SERVER_VOD_BASE_URL}/${encodeURIComponent(slug)}/index.m3u8`;
+    const inCatalog = state.sources.find(
+      (s) =>
+        s.slug === slug ||
+        s.externalMediaUrl === manifestUrl ||
+        s.mediaUrl === manifestUrl
+    );
+    const metaTitle = typeof meta.title === 'string' ? meta.title : '';
+    const resHeight = Number(meta.resHeight);
+
+    items.push({
+      slug,
+      title: cleanVodLibraryTitle(metaTitle || slug),
+      manifestUrl,
+      durationSec: summary.durationSec,
+      segmentsCount: summary.segmentsCount,
+      segmentDurationSec: summary.segmentDurationSec,
+      metaCategory: typeof meta.category === 'string' ? meta.category : undefined,
+      resolution:
+        Number.isFinite(resHeight) && resHeight > 0 ? `auto x ${resHeight}p` : undefined,
+      fps: typeof meta.fps === 'number' ? meta.fps : undefined,
+      alreadyInCatalog: Boolean(inCatalog),
+      inCatalogAs: inCatalog?.title,
+      catalogStatus: inCatalog ? inCatalog.status ?? 'active' : undefined,
+    });
+  }
+
+  items.sort((a, b) => a.title.localeCompare(b.title, 'es'));
+  const result = { root: SERVER_VOD_LIBRARY_DIR, baseUrl: SERVER_VOD_BASE_URL, items };
+  vodLibraryCache = { atMs: nowMs, result };
+  return result;
+}
+
+export function importServerVodLibrary(input: {
+  slugs: string[];
+  kind: MediaAsset['kind'];
+  category: string;
+  rating: ContentRating;
+  tags?: string[];
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const library = listServerVodLibrary(true);
+  const bySlug = new Map(library.items.map((item) => [item.slug, item]));
+  const selected = Array.from(new Set(input.slugs.map(String)))
+    .map((slug) => bySlug.get(slug))
+    .filter((item): item is VodLibraryItem => Boolean(item));
+
+  if (selected.length === 0) {
+    throw new Error('No hay clips válidos de la videoteca seleccionados.');
+  }
+
+  const now = new Date().toISOString();
+  const newAssets: MediaAsset[] = [];
+  for (const item of selected) {
+    const already = state.sources.some(
+      (s) =>
+        s.slug === item.slug ||
+        s.externalMediaUrl === item.manifestUrl ||
+        s.mediaUrl === item.manifestUrl
+    );
+    if (already) continue;
+    newAssets.push({
+      id: `asset-${crypto.randomUUID().slice(0, 8)}`,
+      slug: item.slug,
+      title: item.title,
+      kind: input.kind,
+      category: input.category.trim() || item.metaCategory || 'General',
+      tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean),
+      rating: input.rating,
+      durationSec: Math.max(1, Math.round(item.durationSec)),
+      fileName: `${item.slug}/index.m3u8`,
+      filePath: item.manifestUrl,
+      mediaUrl: item.manifestUrl,
+      externalMediaUrl: item.manifestUrl,
+      storageOrigin: 'remote_hls',
+      videoCodec: 'H.264',
+      audioCodec: 'AAC-LC',
+      resolution: state.metadataConfig.targetResolution || '1280x720',
+      fps: item.fps || state.metadataConfig.targetFps || 30,
+      frameRateMode: 'CFR',
+      segmentDurationSec: item.segmentDurationSec,
+      ingestedAt: now,
+      updatedAt: now,
+    });
+  }
+
+  if (newAssets.length === 0) {
+    throw new Error('Los clips seleccionados ya están en el catálogo (activos o archivados).');
+  }
+
+  const nextSources = [...state.sources, ...newAssets];
+  writeJson(
+    resolveConfinedPath(LAB_DIR, 'sources.json'),
+    nextSources.map(stripTransientAssetFields)
+  );
+  const nextDurations = { ...state.vodDurations };
+  for (const asset of newAssets) nextDurations[asset.id] = asset.durationSec;
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+export async function relinkMediaAsset(input: {
+  assetId: string;
+  mode: 'single_file' | 'hls_package' | 'remote_url' | 'existing_asset' | 'server_file';
+  fileName?: string;
+  mediaUrl?: string;
+  stagingId?: string;
+  manifestFileName?: string;
+  externalUrl?: string;
+  sourceAssetId?: string;
+  deleteSourceAsset?: boolean;
+  serverFileName?: string;
+  serverHlsSlug?: string;
+  durationSec?: number;
+  resolution?: string;
+  fps?: number;
+  frameRateMode?: FrameRateMode;
+  segmentDurationSec?: number;
+}): Promise<LabWorkspaceState> {
+  const state = getWorkspaceState();
+  const existing = state.sources.find((s) => s.id === input.assetId);
+  if (!existing) {
+    throw new Error('Activo no encontrado para re-vincular.');
+  }
+
+  const safeSlug = assertSafeSlug(existing.slug);
+  const now = new Date().toISOString();
+  let updatedAsset: MediaAsset;
+  let sourceAssetToRemove: MediaAsset | null = null;
+  let shouldEnqueuePreseg = false;
+
+  if (input.mode === 'server_file') {
+    if (input.serverHlsSlug) {
+      const donorSlug = assertSafeSlug(input.serverHlsSlug);
+      const parsed = parseVodHlsManifest(donorSlug);
+      if (!parsed || parsed.segments.length === 0) {
+        throw new Error(`No se encontró una carpeta HLS válida en vod-lab/${donorSlug}/hls.`);
+      }
+      const targetHlsDir = getVodHlsDir(safeSlug);
+      if (donorSlug !== safeSlug) {
+        if (fs.existsSync(targetHlsDir)) {
+          fs.rmSync(targetHlsDir, { recursive: true, force: true });
+        }
+        copyDirRecursive(parsed.hlsDir, targetHlsDir);
+      }
+      const targetPlaylist = `/api/vod-hls/${safeSlug}/index.m3u8`;
+      const probed = parsed.segments[0]?.fullPath ? await probeMediaTechnicalMeta(parsed.segments[0].fullPath) : {};
+
+      // Also check if meta.json in donorSlug points to a real masterBackupPath still on disk
+      const donorMeta = readJson<{ fileName?: string; hls?: { masterBackupPath?: string } }>(
+        resolveConfinedPath(VOD_LAB_DIR, donorSlug, 'meta.json'),
+        {}
+      );
+      let linkedMasterUrl: string | undefined;
+      let linkedMasterBackupPath: string | undefined;
+      if (donorMeta.hls?.masterBackupPath) {
+        const masterBase = path.basename(donorMeta.hls.masterBackupPath);
+        const masterFull = resolveConfinedPath(MEDIA_MASTERS_DIR, masterBase);
+        if (fs.existsSync(masterFull)) {
+          linkedMasterUrl = `/api/media/${masterBase}`;
+          linkedMasterBackupPath = `/media-masters/${masterBase}`;
+        }
+      }
+
+      updatedAsset = {
+        ...existing,
+        fileName: donorMeta.fileName || `${safeSlug}.m3u8`,
+        filePath: linkedMasterUrl || `/vod-lab/${safeSlug}/hls/index.m3u8`,
+        mediaUrl: linkedMasterUrl || targetPlaylist,
+        externalMediaUrl: undefined,
+        storageOrigin: 'local',
+        durationSec:
+          input.durationSec && input.durationSec > 0 ? Math.round(input.durationSec) : parsed.totalDurationSec,
+        resolution: input.resolution || probed.resolution || existing.resolution,
+        fps: input.fps || probed.fps || existing.fps,
+        frameRateMode: input.frameRateMode || existing.frameRateMode || 'CFR',
+        segmentDurationSec: input.segmentDurationSec || parsed.segmentDurationSec || existing.segmentDurationSec || 4,
+        hlsStatus: 'ready',
+        hlsProgressPct: 100,
+        hlsPlaylistUrl: targetPlaylist,
+        hlsSegmentsCount: parsed.segments.length,
+        hlsPresegmentedBy: 'imported',
+        hlsError: undefined,
+        masterBackupPath: linkedMasterBackupPath,
+        updatedAt: now,
+      };
+    } else if (input.serverFileName) {
+      const safeFile = path.basename(input.serverFileName.trim());
+      if (!safeFile || safeFile.startsWith('.')) {
+        throw new Error('Nombre de archivo de servidor inválido.');
+      }
+      const inMasters = resolveConfinedPath(MEDIA_MASTERS_DIR, safeFile);
+      const inUploads = resolveConfinedPath(MEDIA_UPLOADS_DIR, safeFile);
+      const localPath = fs.existsSync(inMasters) ? inMasters : fs.existsSync(inUploads) ? inUploads : null;
+      if (!localPath) {
+        throw new Error(`El archivo "${safeFile}" no existe en media-masters/ ni en media-uploads/.`);
+      }
+      const isMaster = localPath.startsWith(MEDIA_MASTERS_DIR + path.sep);
+      const probed = await probeMediaTechnicalMeta(localPath);
+      const nextDuration =
+        input.durationSec && input.durationSec > 0
+          ? Math.round(input.durationSec)
+          : probed.durationSec || existing.durationSec;
+
+      const existingOwnHls = parseVodHlsManifest(safeSlug);
+      const mediaUrl = `/api/media/${safeFile}`;
+      shouldEnqueuePreseg = !existingOwnHls;
+
+      updatedAsset = {
+        ...existing,
+        fileName: safeFile,
+        filePath: mediaUrl,
+        mediaUrl,
+        externalMediaUrl: undefined,
+        storageOrigin: 'local',
+        durationSec: nextDuration,
+        resolution: input.resolution || probed.resolution || existing.resolution,
+        fps: input.fps || probed.fps || existing.fps,
+        frameRateMode: input.frameRateMode || existing.frameRateMode || 'CFR',
+        segmentDurationSec: input.segmentDurationSec || existing.segmentDurationSec || state.metadataConfig.hlsSegmentDurationSec || 4,
+        hlsStatus: existingOwnHls ? 'ready' : 'queued',
+        hlsProgressPct: existingOwnHls ? 100 : 0,
+        hlsPlaylistUrl: existingOwnHls ? `/api/vod-hls/${safeSlug}/index.m3u8` : undefined,
+        hlsSegmentsCount: existingOwnHls ? existingOwnHls.segments.length : undefined,
+        hlsPresegmentedBy: existingOwnHls ? existing.hlsPresegmentedBy || 'auto' : undefined,
+        hlsError: undefined,
+        masterBackupPath: isMaster ? `/media-masters/${safeFile}` : undefined,
+        updatedAt: now,
+      };
+    } else {
+      throw new Error('Debes seleccionar un archivo o carpeta HLS del servidor.');
+    }
+  } else if (input.mode === 'existing_asset') {
+    if (!input.sourceAssetId || input.sourceAssetId === existing.id) {
+      throw new Error('Selecciona otro clip válido del catálogo para transferir su media.');
+    }
+    const donor = state.sources.find((s) => s.id === input.sourceAssetId);
+    if (!donor) {
+      throw new Error('El clip de origen seleccionado no existe.');
+    }
+    const donorMeta = computeAssetMediaMeta(donor);
+    if (donorMeta.mediaMissing || (!donor.mediaUrl && !donor.hlsPlaylistUrl && !donor.externalMediaUrl)) {
+      throw new Error('El clip de origen seleccionado tampoco tiene un archivo de video válido.');
+    }
+
+    const oldHlsDir = getVodHlsDir(safeSlug);
+    if (fs.existsSync(oldHlsDir)) {
+      fs.rmSync(oldHlsDir, { recursive: true, force: true });
+    }
+
+    let nextMediaUrl = donor.mediaUrl;
+    let nextFilePath = donor.filePath;
+    let nextHlsPlaylistUrl = donor.hlsPlaylistUrl;
+
+    if (donorMeta.storageOrigin === 'local') {
+      const donorSlug = assertSafeSlug(donor.slug);
+      const donorHlsDir = getVodHlsDir(donorSlug);
+      if (fs.existsSync(path.join(donorHlsDir, 'index.m3u8'))) {
+        copyDirRecursive(donorHlsDir, oldHlsDir);
+        const targetPlaylist = `/api/vod-hls/${safeSlug}/index.m3u8`;
+        nextHlsPlaylistUrl = targetPlaylist;
+        if (donor.mediaUrl === `/api/vod-hls/${donorSlug}/index.m3u8` || !donor.mediaUrl?.startsWith('/api/media/')) {
+          nextMediaUrl = targetPlaylist;
+          nextFilePath = `/vod-lab/${safeSlug}/hls/index.m3u8`;
+        }
+      }
+    }
+
+    updatedAsset = {
+      ...existing,
+      fileName: donor.fileName,
+      filePath: nextFilePath,
+      mediaUrl: nextMediaUrl,
+      externalMediaUrl: donor.externalMediaUrl,
+      storageOrigin: donorMeta.storageOrigin,
+      durationSec: input.durationSec && input.durationSec > 0 ? Math.round(input.durationSec) : donor.durationSec,
+      resolution: input.resolution || donor.resolution,
+      fps: input.fps || donor.fps,
+      frameRateMode: input.frameRateMode || donor.frameRateMode || 'CFR',
+      segmentDurationSec: input.segmentDurationSec || donor.segmentDurationSec || existing.segmentDurationSec || 4,
+      hlsStatus: donor.hlsStatus,
+      hlsProgressPct: donor.hlsProgressPct,
+      hlsPlaylistUrl: nextHlsPlaylistUrl,
+      hlsSegmentsCount: donor.hlsSegmentsCount,
+      hlsPresegmentedBy: donor.hlsPresegmentedBy,
+      hlsError: donor.hlsError,
+      masterBackupPath: donor.masterBackupPath,
+      updatedAt: now,
+    };
+
+    if (input.deleteSourceAsset) {
+      const refs = isAssetReferencedInSchedule(donor.id, state);
+      if (refs.length === 0) {
+        sourceAssetToRemove = donor;
+      }
+    }
+  } else if (input.mode === 'single_file') {
+    shouldEnqueuePreseg = true;
+    if (!input.mediaUrl || !input.mediaUrl.startsWith('/api/media/')) {
+      throw new Error('Archivo de reemplazo inválido.');
+    }
+    const localPath = resolveLocalMediaFile({ ...existing, mediaUrl: input.mediaUrl, fileName: input.fileName || existing.fileName });
+    if (!localPath) {
+      throw new Error('No se encontró el archivo subido en el servidor.');
+    }
+    const oldHlsDir = getVodHlsDir(safeSlug);
+    if (fs.existsSync(oldHlsDir)) {
+      fs.rmSync(oldHlsDir, { recursive: true, force: true });
+    }
+    const probed = await probeMediaTechnicalMeta(localPath);
+    const nextDuration =
+      input.durationSec && input.durationSec > 0
+        ? Math.round(input.durationSec)
+        : probed.durationSec || existing.durationSec;
+
+    updatedAsset = {
+      ...existing,
+      fileName: input.fileName || path.basename(localPath),
+      filePath: input.mediaUrl,
+      mediaUrl: input.mediaUrl,
+      externalMediaUrl: undefined,
+      storageOrigin: 'local',
+      durationSec: nextDuration,
+      resolution: input.resolution || probed.resolution || existing.resolution,
+      fps: input.fps || probed.fps || existing.fps,
+      frameRateMode: input.frameRateMode || existing.frameRateMode || 'CFR',
+      segmentDurationSec: input.segmentDurationSec || existing.segmentDurationSec || state.metadataConfig.hlsSegmentDurationSec || 4,
+      hlsStatus: 'queued',
+      hlsProgressPct: 0,
+      hlsPlaylistUrl: undefined,
+      hlsSegmentsCount: undefined,
+      hlsPresegmentedBy: undefined,
+      hlsError: undefined,
+      masterBackupPath: undefined,
+      updatedAt: now,
+    };
+  } else if (input.mode === 'hls_package') {
+    if (!input.stagingId || !input.manifestFileName) {
+      throw new Error('Faltan archivos .m3u8 + .ts para re-vincular.');
+    }
+    const staged = await stageHlsPackageIntoSlugDir({
+      stagingId: input.stagingId,
+      manifestFileName: input.manifestFileName,
+      targetSlug: safeSlug,
+      fallbackSegmentSec: input.segmentDurationSec || existing.segmentDurationSec,
+      fallbackDurationSec: input.durationSec || existing.durationSec,
+    });
+    const nextDuration =
+      input.durationSec && input.durationSec > 0
+        ? Math.round(input.durationSec)
+        : staged.computedTotalSec || existing.durationSec;
+
+    updatedAsset = {
+      ...existing,
+      fileName: `${safeSlug}.m3u8`,
+      filePath: `/vod-lab/${safeSlug}/hls/index.m3u8`,
+      mediaUrl: staged.playlistUrl,
+      externalMediaUrl: undefined,
+      storageOrigin: 'local',
+      durationSec: nextDuration,
+      resolution: input.resolution || staged.resolution || existing.resolution,
+      fps: input.fps || staged.fps || existing.fps,
+      frameRateMode: input.frameRateMode || existing.frameRateMode || 'CFR',
+      segmentDurationSec: staged.detectedSegDur,
+      hlsStatus: 'ready',
+      hlsProgressPct: 100,
+      hlsPlaylistUrl: staged.playlistUrl,
+      hlsSegmentsCount: staged.segmentsCount,
+      hlsPresegmentedBy: 'imported',
+      hlsError: undefined,
+      masterBackupPath: undefined,
+      updatedAt: now,
+    };
+  } else {
+    if (!input.externalUrl) {
+      throw new Error('Debes indicar una URL externa HTTP/HTTPS válida.');
+    }
+    const check = validateSafeExternalHttpUrl(input.externalUrl);
+    if (!check.ok) {
+      throw new Error(check.reason);
+    }
+    const canonicalUrl = check.url.toString();
+    const isM3u8 = isM3u8Url(canonicalUrl);
+    const oldHlsDir = getVodHlsDir(safeSlug);
+    if (fs.existsSync(oldHlsDir)) {
+      fs.rmSync(oldHlsDir, { recursive: true, force: true });
+    }
+
+    let resolvedUrl = canonicalUrl;
+    let nextDuration = input.durationSec && input.durationSec > 0 ? Math.round(input.durationSec) : existing.durationSec;
+    let nextSegDur = input.segmentDurationSec || existing.segmentDurationSec || 4;
+    let segsCount: number | undefined;
+    let probedRes = input.resolution || existing.resolution;
+    let probedFps = input.fps || existing.fps;
+
+    if (isM3u8) {
+      const probedHls = await probeRemoteHlsManifest(canonicalUrl);
+      resolvedUrl = probedHls.resolvedUrl;
+      if (!input.durationSec && probedHls.durationSec > 0) {
+        nextDuration = probedHls.durationSec;
+      }
+      nextSegDur = probedHls.segmentDurationSec;
+      segsCount = probedHls.segmentsCount;
+    } else {
+      const probed = await probeMediaTechnicalMeta(canonicalUrl);
+      if (!input.durationSec && probed.durationSec) nextDuration = probed.durationSec;
+      if (!input.resolution && probed.resolution) probedRes = probed.resolution;
+      if (!input.fps && probed.fps) probedFps = probed.fps;
+    }
+
+    const remoteBase = path.basename(check.url.pathname.replace(/\/+$/, '')) || `${safeSlug}${isM3u8 ? '.m3u8' : '.mp4'}`;
+    updatedAsset = {
+      ...existing,
+      fileName: remoteBase,
+      filePath: resolvedUrl,
+      mediaUrl: resolvedUrl,
+      externalMediaUrl: resolvedUrl,
+      storageOrigin: isM3u8 ? 'remote_hls' : 'remote_file',
+      durationSec: nextDuration,
+      resolution: probedRes,
+      fps: probedFps,
+      frameRateMode: input.frameRateMode || existing.frameRateMode || 'CFR',
+      segmentDurationSec: nextSegDur,
+      hlsStatus: isM3u8 ? 'ready' : 'none',
+      hlsProgressPct: isM3u8 ? 100 : 0,
+      hlsPlaylistUrl: isM3u8 ? resolvedUrl : undefined,
+      hlsSegmentsCount: segsCount,
+      hlsPresegmentedBy: isM3u8 ? 'imported' : undefined,
+      hlsError: undefined,
+      masterBackupPath: undefined,
+      updatedAt: now,
+    };
+  }
+
+  const nextSources = state.sources
+    .filter((s) => !sourceAssetToRemove || s.id !== sourceAssetToRemove.id)
+    .map((s) => (s.id === existing.id ? updatedAsset : s))
+    .map(stripTransientAssetFields);
+
+  const nextDurations = { ...state.vodDurations, [existing.id]: updatedAsset.durationSec };
+  if (sourceAssetToRemove) {
+    delete nextDurations[sourceAssetToRemove.id];
+  }
+
+  const nextPrograms = state.programs.map((p) =>
+    recalculateProgram(
+      {
+        ...p,
+        items: p.items.map((item) =>
+          item.assetId === existing.id && item.itemType === 'asset' && !item.segmentId
+            ? { ...item, durationSec: updatedAsset.durationSec }
+            : item
+        ),
+      },
+      state.metadataConfig.overflowPolicy,
+      {
+        assets: nextSources,
+        pods: state.ad.pods,
+        cues: state.cues,
+        metadataConfig: state.metadataConfig,
+      }
+    )
+  );
+  const nextCreatives = state.ad.creatives.map((c) =>
+    c.assetId === existing.id ? { ...c, durationSec: updatedAsset.durationSec } : c
+  );
+  const nextPods = state.ad.pods.map((pod) =>
+    recalculateAdPod(
+      {
+        ...pod,
+        items: pod.items.map((pi) =>
+          pi.assetId === existing.id && !pi.autoFiller ? { ...pi, durationSec: updatedAsset.durationSec } : pi
+        ),
+      },
+      nextSources
+    )
+  );
+  const nextLoop: LoopConfig = {
+    ...state.loop,
+    items: state.loop.items.map((li) =>
+      li.assetId === existing.id ? { ...li, durationSec: updatedAsset.durationSec } : li
+    ),
+  };
+
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+  writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), nextCreatives);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), nextPods);
+  writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), nextLoop);
+  let nextCuesMap = state.cues;
+  if (sourceAssetToRemove) {
+    const nextCues = { ...state.cues };
+    const donorCues = state.cues[sourceAssetToRemove.id];
+    const targetCues = state.cues[existing.id];
+    const targetHasCues = Boolean(
+      targetCues &&
+        ((targetCues.segments?.length ?? 0) > 0 ||
+          (targetCues.nodes?.length ?? 0) > 0 ||
+          (targetCues.hiddenRanges?.length ?? 0) > 0)
+    );
+    const donorHasCues = Boolean(
+      donorCues &&
+        ((donorCues.segments?.length ?? 0) > 0 ||
+          (donorCues.nodes?.length ?? 0) > 0 ||
+          (donorCues.hiddenRanges?.length ?? 0) > 0)
+    );
+    if (!targetHasCues && donorHasCues && donorCues) {
+      nextCues[existing.id] = {
+        ...donorCues,
+        assetId: existing.id,
+        updatedAt: now,
+      };
+    }
+    delete nextCues[sourceAssetToRemove.id];
+    nextCuesMap = nextCues;
+    writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), nextCues);
+    const nextOverrides = { ...state.vodMetaOverrides };
+    delete nextOverrides[sourceAssetToRemove.id];
+    writeJson(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), nextOverrides);
+    cleanupUnreferencedAssetFiles(sourceAssetToRemove, nextSources);
+  }
+  syncVodSidecar(updatedAsset, nextCuesMap[updatedAsset.id], state.vodMetaOverrides[updatedAsset.id]);
+
+  if (shouldEnqueuePreseg) {
+    enqueueVodPresegmentation({
+      asset: updatedAsset,
+      targetResolution: state.metadataConfig.targetResolution || '1280x720',
+      targetFps: state.metadataConfig.targetFps || 30,
+      rateMode: state.metadataConfig.targetFrameRateMode || 'CFR',
+      segmentDurationSec: state.metadataConfig.hlsSegmentDurationSec || 4,
+      onUpdate: applyAssetHlsStatusPatch,
+    });
+  }
+
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+function appendAsRunEntry(record: AsRunRecord): AsRunRecord[] {
+  const jsonlPath = resolveConfinedPath(LAB_DIR, 'as-run.jsonl');
+  try {
+    fs.appendFileSync(jsonlPath, `${JSON.stringify(record)}\n`, 'utf-8');
+  } catch {
+    // non-fatal: el log histórico no debe bloquear la emisión
+  }
+  const asRunPath = resolveConfinedPath(LAB_DIR, 'as-run.json');
+  const existing = readJson<AsRunRecord[]>(asRunPath, []);
+  const nextAsRun = [record, ...existing].slice(0, 80);
+  writeJson(asRunPath, nextAsRun);
+  return nextAsRun;
+}
+
+const airedQueueItemKeys = new Set<string>();
+
+export function logAiredQueueItem(item: PlayoutQueueItem, dayKey: string): void {
+  const dedupeKey = `${dayKey}:${item.id}`;
+  if (airedQueueItemKeys.has(dedupeKey)) return;
+  if (airedQueueItemKeys.size > 4000) airedQueueItemKeys.clear();
+  airedQueueItemKeys.add(dedupeKey);
+
+  const record: AsRunRecord = {
+    id: `ar-aired-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    eventType:
+      item.itemType === 'ad_creative'
+        ? 'AD_POD'
+        : item.itemType === 'slate_filler'
+          ? 'SLATE_FILL'
+          : 'PROGRAM',
+    title: item.title,
+    assetId: item.assetId,
+    assetTitle: item.title,
+    assetSlug: item.slug,
+    programId: item.programId,
+    programTitle: item.programTitle,
+    startClock: item.startClock,
+    durationSec: item.durationSec,
+    status: item.assetArchived ? 'FALLBACK' : 'AIRED',
+  };
+  appendAsRunEntry(record);
+}
+
+export function logAiredLoopItem(
+  info: { itemId: string; assetId: string; title: string; durationSec: number; unavailable: boolean },
+  dayKey: string
+): void {
+  const dedupeKey = `loop:${dayKey}:${info.itemId}`;
+  if (airedQueueItemKeys.has(dedupeKey)) return;
+  if (airedQueueItemKeys.size > 4000) airedQueueItemKeys.clear();
+  airedQueueItemKeys.add(dedupeKey);
+
+  appendAsRunEntry({
+    id: `ar-loop-aired-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    eventType: 'PROGRAM',
+    title: info.title,
+    assetId: info.assetId,
+    assetTitle: info.title,
+    durationSec: info.durationSec,
+    status: info.unavailable ? 'FALLBACK' : 'AIRED',
+  });
+}
+
+export function getAssetReferences(assetId: string): AssetReferences {
+  const state = getWorkspaceState();
+  const target = state.sources.find((s) => s.id === assetId);
+  if (!target) {
+    throw new Error('Clip no encontrado.');
+  }
+
+  const programs = state.programs
+    .filter((p) => p.items.some((i) => i.assetId === assetId))
+    .map((p) => ({
+      id: p.id,
+      title: p.title,
+      detail: `${p.items.filter((i) => i.assetId === assetId).length} uso(s)`,
+    }));
+  const programIds = new Set(programs.map((p) => p.id));
+
+  const gridMap = new Map<string, AssetReferenceGroupItem>();
+  const gridDates = Object.keys(state.gridsByDate ?? {});
+  for (const date of gridDates) {
+    for (const slot of state.gridsByDate[date] ?? []) {
+      if (!programIds.has(slot.programId)) continue;
+      gridMap.set(`${date}:${slot.id}`, {
+        id: `${date}:${slot.id}`,
+        title: slot.programTitle,
+        detail: `${date} · ${slot.startTime}–${slot.endTime}`,
+      });
+    }
+  }
+  for (const slot of state.grid) {
+    if (!programIds.has(slot.programId)) continue;
+    const key = `${state.activeGridDate}:${slot.id}`;
+    if (!gridMap.has(key)) {
+      gridMap.set(key, {
+        id: key,
+        title: slot.programTitle,
+        detail: `${state.activeGridDate} · ${slot.startTime}–${slot.endTime}`,
+      });
+    }
+  }
+
+  return {
+    assetId,
+    programs,
+    gridSlots: Array.from(gridMap.values()),
+    avails: state.avails
+      .filter((av) => av.fallbackAssetId === assetId || av.items.some((i) => i.assetId === assetId))
+      .map((av) => ({ id: av.id, title: av.name })),
+    creatives: state.ad.creatives
+      .filter((c) => c.assetId === assetId)
+      .map((c) => ({ id: c.id, title: c.title })),
+    loop: state.loop.items.some((i) => i.assetId === assetId),
+    autoFiller: state.metadataConfig.autoFillerAssetId === assetId,
+    activeSlate: state.slateInfo.activeSlateId === assetId,
+    scheduleOccurrences: state.schedule.queue.filter((q) => q.assetId === assetId).length,
+    asRunOccurrences: state.asRunLog.filter((r) => r.assetId === assetId).length,
+  };
+}
+
+export function archiveMediaAsset(assetId: string, note?: string): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const target = state.sources.find((s) => s.id === assetId);
+  if (!target) {
+    throw new Error('Clip no encontrado.');
+  }
+  if ((target.status ?? 'active') === 'archived') {
+    return state;
+  }
+  if (state.metadataConfig.autoFillerAssetId === assetId) {
+    throw new Error(
+      `No se puede archivar "${target.title}" porque es el relleno automático del canal. Cambia el relleno antes de archivarlo.`
+    );
+  }
+  if (state.slateInfo.activeSlateId === assetId) {
+    throw new Error(
+      `No se puede archivar "${target.title}" porque es el slate activo del canal. Elige otro slate antes de archivarlo.`
+    );
+  }
+  const remainingActive = state.sources.filter(
+    (s) => s.id !== assetId && (s.status ?? 'active') === 'active'
+  ).length;
+  if (remainingActive < 1) {
+    throw new Error('El catálogo debe conservar al menos un activo disponible.');
+  }
+
+  const now = new Date().toISOString();
+  const nextSources = state.sources.map((s) =>
+    s.id === assetId
+      ? {
+          ...stripTransientAssetFields(s),
+          status: 'archived' as const,
+          archivedAt: now,
+          archiveNote: note?.trim() || undefined,
+          updatedAt: now,
+        }
+      : stripTransientAssetFields(s)
+  );
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+export function restoreMediaAsset(assetId: string): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const target = state.sources.find((s) => s.id === assetId);
+  if (!target) {
+    throw new Error('Clip no encontrado.');
+  }
+  if ((target.status ?? 'active') === 'purged') {
+    throw new Error('Este clip fue eliminado definitivamente; solo conserva su registro histórico.');
+  }
+  const now = new Date().toISOString();
+  const nextSources = state.sources.map((s) =>
+    s.id === assetId
+      ? {
+          ...stripTransientAssetFields(s),
+          status: 'active' as const,
+          archivedAt: undefined,
+          archiveNote: undefined,
+          updatedAt: now,
+        }
+      : stripTransientAssetFields(s)
+  );
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+export function purgeMediaAsset(assetId: string): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const target = state.sources.find((s) => s.id === assetId);
+  if (!target) {
+    throw new Error('Clip no encontrado.');
+  }
+  if ((target.status ?? 'active') !== 'archived') {
+    throw new Error('Archiva el clip antes de eliminarlo definitivamente.');
+  }
+  if (state.metadataConfig.autoFillerAssetId === assetId || state.slateInfo.activeSlateId === assetId) {
+    throw new Error('No se puede eliminar definitivamente el relleno o el slate activo del canal.');
+  }
+
+  const now = new Date().toISOString();
+  const tombstone: MediaAsset = {
+    ...stripTransientAssetFields(target),
+    status: 'purged',
+    purgedAt: now,
+    archivedAt: target.archivedAt ?? now,
+    filePath: '',
+    mediaUrl: undefined,
+    externalMediaUrl: undefined,
+    masterBackupPath: undefined,
+    hlsPlaylistUrl: undefined,
+    hlsPresegmentedBy: undefined,
+    hlsStatus: 'none',
+    hlsProgressPct: 0,
+    hlsSegmentsCount: 0,
+    segmentDurationSec: target.segmentDurationSec,
+    mediaMissing: true,
+    updatedAt: now,
+  };
+  const nextSources = state.sources.map((s) => (s.id === assetId ? tombstone : stripTransientAssetFields(s)));
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
+
+  cleanupUnreferencedAssetFiles(
+    target,
+    nextSources.filter((s) => s.id !== assetId)
+  );
+
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+export function deleteMediaAsset(assetId: string): LabWorkspaceState {
+  // Compatibilidad: eliminar desde catálogo ahora archiva (borrado lógico).
+  return archiveMediaAsset(assetId);
+}
+
+export function forgetMediaAsset(assetId: string): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const target = state.sources.find((s) => s.id === assetId);
+  if (!target) {
+    throw new Error('Clip no encontrado.');
+  }
+  if ((target.status ?? 'active') !== 'purged') {
+    throw new Error('Elimina definitivamente el contenido antes de borrar la ficha del catálogo.');
+  }
+
+  const refs = getAssetReferences(assetId);
+  const blockers: string[] = [];
+  if (refs.programs.length > 0) blockers.push(`${refs.programs.length} programa(s)`);
+  if (refs.gridSlots.length > 0) blockers.push(`${refs.gridSlots.length} bloque(s) de parrilla`);
+  if (refs.avails.length > 0) blockers.push(`${refs.avails.length} ventana(s) Avail`);
+  if (refs.creatives.length > 0) blockers.push(`${refs.creatives.length} creativo(s) publicitario(s)`);
+  if (refs.loop) blockers.push('el loop de contingencia');
+  if (refs.autoFiller) blockers.push('el relleno automático del canal');
+  if (refs.activeSlate) blockers.push('el slate activo');
+  if (refs.scheduleOccurrences > 0) blockers.push(`${refs.scheduleOccurrences} ítem(s) en parrilla`);
+  if (blockers.length > 0) {
+    throw new Error(
+      `No se puede borrar la ficha: sigue referenciada en ${blockers.join(', ')}. Quita esas referencias primero.`
+    );
+  }
+
+  const remaining = state.sources
+    .filter((s) => s.id !== assetId)
+    .map(stripTransientAssetFields);
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), remaining);
+  cleanupUnreferencedAssetFiles(target, remaining);
+
+  const nextDurations = { ...state.vodDurations };
+  delete nextDurations[assetId];
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+
+  const nextCues = { ...state.cues };
+  delete nextCues[assetId];
+  writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), nextCues);
+
+  const nextOverrides = { ...state.vodMetaOverrides };
+  delete nextOverrides[assetId];
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), nextOverrides);
+
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+export async function scanRemoteMediaFolder(
+  folderUrl: string,
+  saveAsDefault = true
+): Promise<{ folderUrl: string; items: RemoteScanItem[] }> {
+  const urlCheck = validateSafeExternalHttpUrl(folderUrl);
+  if (!urlCheck.ok) {
+    throw new Error(urlCheck.reason);
+  }
+  const normalizedUrl = urlCheck.url.toString();
+  const state = getWorkspaceState();
+
+  if (saveAsDefault) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), {
+      ...state.metadataConfig,
+      remoteMediaLibraryUrl: normalizedUrl,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  const existingUrls = new Set(
+    state.sources.flatMap((s) => [s.externalMediaUrl, s.mediaUrl].filter((u): u is string => Boolean(u)))
+  );
+
+  // If the user pasted a direct .m3u8 manifest into the folder scanner, return it cleanly as a single item
+  if (isM3u8Url(normalizedUrl)) {
+    const probed = await probeRemoteHlsManifest(normalizedUrl);
+    const folderName = path.basename(path.dirname(urlCheck.url.pathname)) || 'hls-remoto';
+    return {
+      folderUrl: normalizedUrl,
+      items: [
+        {
+          title: folderName.replace(/[-_]+/g, ' '),
+          folderName,
+          manifestUrl: probed.resolvedUrl,
+          mediaType: 'hls',
+          durationSec: probed.durationSec,
+          segmentsCount: probed.segmentsCount,
+          segmentDurationSec: probed.segmentDurationSec,
+          alreadyInCatalog: existingUrls.has(probed.resolvedUrl) || existingUrls.has(normalizedUrl),
+        },
+      ],
+    };
+  }
+
+  const { text, finalUrl, contentType } = await fetchSafeExternalText(normalizedUrl, 8000);
+  if (text.includes('#EXTM3U')) {
+    const probed = await probeRemoteHlsManifest(finalUrl);
+    const folderName = path.basename(path.dirname(new URL(finalUrl).pathname)) || 'hls-remoto';
+    return {
+      folderUrl: finalUrl,
+      items: [
+        {
+          title: folderName.replace(/[-_]+/g, ' '),
+          folderName,
+          manifestUrl: probed.resolvedUrl,
+          mediaType: 'hls',
+          durationSec: probed.durationSec,
+          segmentsCount: probed.segmentsCount,
+          segmentDurationSec: probed.segmentDurationSec,
+          alreadyInCatalog: existingUrls.has(probed.resolvedUrl) || existingUrls.has(finalUrl),
+        },
+      ],
+    };
+  }
+
+  const baseForRelative = finalUrl.endsWith('/') ? finalUrl : `${finalUrl}/`;
+  const directFiles: Array<{ url: string; name: string; title?: string; mediaType: 'hls' | 'file' }> = [];
+  const subDirs: Array<{ url: string; name: string }> = [];
+
+  const trimmed = text.trim();
+  const looksJson = contentType.includes('application/json') || trimmed.startsWith('[') || trimmed.startsWith('{');
+  if (looksJson) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parsed = null;
+    }
+    const rawArr: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown[] }).items)
+        ? (parsed as { items: unknown[] }).items
+        : [];
+    for (const entry of rawArr) {
+      if (typeof entry === 'string') {
+        try {
+          const resolved = new URL(entry, baseForRelative).toString();
+          if (!validateSafeExternalHttpUrl(resolved).ok) continue;
+          const cleanName = path.basename(entry.replace(/\/+$/, '')) || entry;
+          if (entry.endsWith('/')) subDirs.push({ url: resolved, name: cleanName });
+          else if (isM3u8Url(resolved)) directFiles.push({ url: resolved, name: cleanName, mediaType: 'hls' });
+          else if (/\.(mp4|mov|webm|m4v|ts)$/i.test(resolved.split(/[?#]/)[0])) {
+            directFiles.push({ url: resolved, name: cleanName, mediaType: 'file' });
+          }
+        } catch { /* ignore */ }
+      } else if (entry && typeof entry === 'object') {
+        const obj = entry as { name?: unknown; title?: unknown; url?: unknown; manifestUrl?: unknown; type?: unknown };
+        const rawRef = String(obj.manifestUrl || obj.url || obj.name || '').trim();
+        if (!rawRef) continue;
+        try {
+          const resolved = new URL(rawRef, baseForRelative).toString();
+          if (!validateSafeExternalHttpUrl(resolved).ok) continue;
+          const label = String(obj.name || path.basename(rawRef.replace(/\/+$/, '')) || 'video');
+          const title = typeof obj.title === 'string' ? obj.title : undefined;
+          if (obj.type === 'directory' || rawRef.endsWith('/')) {
+            subDirs.push({ url: resolved.endsWith('/') ? resolved : `${resolved}/`, name: label });
+          } else if (isM3u8Url(resolved)) {
+            directFiles.push({ url: resolved, name: label, title, mediaType: 'hls' });
+          } else if (/\.(mp4|mov|webm|m4v|ts)$/i.test(resolved.split(/[?#]/)[0])) {
+            directFiles.push({ url: resolved, name: label, title, mediaType: 'file' });
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  } else {
+    const hrefMatches = text.matchAll(/href\s*=\s*["']([^"']+)["']/gi);
+    const seen = new Set<string>();
+    for (const m of hrefMatches) {
+      const rawHref = (m[1] || '').trim();
+      if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('?') || rawHref.startsWith('../') || rawHref === '..' || rawHref === './') {
+        continue;
+      }
+      let resolved: string;
+      try {
+        resolved = new URL(rawHref, baseForRelative).toString();
+      } catch {
+        continue;
+      }
+      if (resolved === baseForRelative || resolved === finalUrl) continue;
+      if (!validateSafeExternalHttpUrl(resolved).ok) continue;
+      // Ignore parent links pointing strictly above baseForRelative pathname
+      try {
+        const basePath = new URL(baseForRelative).pathname;
+        const relPath = new URL(resolved).pathname;
+        if (!relPath.startsWith(basePath) && basePath.length > 1) continue;
+      } catch { /* ignore */ }
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+
+      const cleanName = decodeURIComponent(path.basename(resolved.replace(/\/+$/, '')) || 'clip');
+      if (rawHref.endsWith('/') || resolved.endsWith('/')) {
+        subDirs.push({ url: resolved.endsWith('/') ? resolved : `${resolved}/`, name: cleanName });
+      } else if (isM3u8Url(resolved)) {
+        directFiles.push({ url: resolved, name: cleanName, mediaType: 'hls' });
+      } else if (/\.(mp4|mov|webm|m4v|ts)$/i.test(resolved.split(/[?#]/)[0])) {
+        directFiles.push({ url: resolved, name: cleanName, mediaType: 'file' });
+      }
+    }
+  }
+
+  const results: RemoteScanItem[] = [];
+
+  for (const df of directFiles.slice(0, 25)) {
+    if (df.mediaType === 'hls') {
+      try {
+        const probed = await probeRemoteHlsManifest(df.url);
+        const cleanTitle = (df.title || df.name.replace(/\.m3u8$/i, '')).replace(/[-_]+/g, ' ');
+        results.push({
+          title: cleanTitle,
+          folderName: df.name,
+          manifestUrl: probed.resolvedUrl,
+          mediaType: 'hls',
+          durationSec: probed.durationSec,
+          segmentsCount: probed.segmentsCount,
+          segmentDurationSec: probed.segmentDurationSec,
+          alreadyInCatalog: existingUrls.has(probed.resolvedUrl) || existingUrls.has(df.url),
+        });
+      } catch {
+        // skip unplayable/master-empty m3u8
+      }
+    } else {
+      const cleanTitle = (df.title || df.name.replace(/\.[^.]+$/, '')).replace(/[-_]+/g, ' ');
+      results.push({
+        title: cleanTitle,
+        folderName: df.name,
+        manifestUrl: df.url,
+        mediaType: 'file',
+        alreadyInCatalog: existingUrls.has(df.url),
+      });
+    }
+  }
+
+  const CANDIDATE_PLAYLISTS = ['index.m3u8', 'playlist.m3u8', 'master.m3u8'];
+  const limitedSubDirs = subDirs.slice(0, 25);
+  for (let i = 0; i < limitedSubDirs.length; i += 4) {
+    const batch = limitedSubDirs.slice(i, i + 4);
+    const settled = await Promise.all(
+      batch.map(async (dir): Promise<RemoteScanItem | null> => {
+        for (const candidate of CANDIDATE_PLAYLISTS) {
+          const candidateUrl = new URL(candidate, dir.url).toString();
+          try {
+            const probed = await probeRemoteHlsManifest(candidateUrl);
+            return {
+              title: dir.name.replace(/[-_]+/g, ' '),
+              folderName: dir.name,
+              manifestUrl: probed.resolvedUrl,
+              mediaType: 'hls',
+              durationSec: probed.durationSec,
+              segmentsCount: probed.segmentsCount,
+              segmentDurationSec: probed.segmentDurationSec,
+              alreadyInCatalog: existingUrls.has(probed.resolvedUrl) || existingUrls.has(candidateUrl),
+            };
+          } catch {
+            // try next candidate filename
+          }
+        }
+        return null;
+      })
+    );
+    for (const item of settled) {
+      if (item) results.push(item);
+    }
+  }
+
+  return {
+    folderUrl: finalUrl,
+    items: results,
+  };
+}
+
+export function renameAndUpdateAssetWithoutBreakingLinks(input: {
+  assetId: string;
+  title: string;
+  slug: string;
+  kind?: string;
+  category: string;
+  tags: string[];
+  rating: ContentRating;
+  durationSec?: number;
+  resolution?: string;
+  fps?: number;
+  frameRateMode?: FrameRateMode;
+  segmentDurationSec?: number;
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const existing = state.sources.find((s) => s.id === input.assetId);
+  if (!existing) throw new Error('Activo no encontrado.');
+
+  const allowedKinds: MediaAsset['kind'][] = ['program', 'long_vod', 'ad', 'promo', 'bumper', 'slate'];
+  if (input.kind && !allowedKinds.includes(input.kind as MediaAsset['kind'])) {
+    throw new Error('Tipo de activo inválido.');
+  }
+  const nextKind = (input.kind as MediaAsset['kind'] | undefined) ?? existing.kind;
+
+  const newSlug = assertSafeSlug(input.slug);
+  const duplicateSlug = state.sources.find((s) => s.id !== input.assetId && s.slug === newSlug);
+  if (duplicateSlug) {
+    throw new Error(`El slug "${newSlug}" ya está asignado a otro archivo.`);
+  }
+
+  const oldSlug = assertSafeSlug(existing.slug);
+  const now = new Date().toISOString();
+  const nextTitle = input.title.trim() || existing.title;
+  const nextDuration = input.durationSec ? Math.max(1, Math.round(input.durationSec)) : existing.durationSec;
+
+  // Rename vod-lab/<oldSlug> folder atomically if slug changed
+  if (oldSlug !== newSlug) {
+    const oldFolder = resolveConfinedPath(VOD_LAB_DIR, oldSlug);
+    const newFolder = resolveConfinedPath(VOD_LAB_DIR, newSlug);
+    if (fs.existsSync(oldFolder) && !fs.existsSync(newFolder)) {
+      fs.renameSync(oldFolder, newFolder);
+    }
+  }
+
+  const renamedToVodHls = oldSlug !== newSlug && existing.mediaUrl === `/api/vod-hls/${oldSlug}/index.m3u8`;
+  const updatedHlsPlaylistUrl =
+    existing.hlsPlaylistUrl || (parseVodHlsManifest(newSlug) ? `/api/vod-hls/${newSlug}/index.m3u8` : undefined);
+  const normalizedPlaylistUrl =
+    oldSlug !== newSlug && updatedHlsPlaylistUrl === `/api/vod-hls/${oldSlug}/index.m3u8`
+      ? `/api/vod-hls/${newSlug}/index.m3u8`
+      : updatedHlsPlaylistUrl;
+
+  const updatedAsset: MediaAsset = {
+    ...existing,
+    slug: newSlug,
+    title: nextTitle,
+    kind: nextKind,
+    category: input.category.trim() || existing.category,
+    tags: input.tags.map((t) => t.trim()).filter(Boolean),
+    rating: input.rating,
+    durationSec: nextDuration,
+    resolution: input.resolution?.trim() || existing.resolution,
+    fps: input.fps && Number.isFinite(input.fps) && input.fps > 0 ? input.fps : existing.fps,
+    frameRateMode:
+      input.frameRateMode === 'CFR' || input.frameRateMode === 'VFR'
+        ? input.frameRateMode
+        : existing.frameRateMode || 'CFR',
+    segmentDurationSec:
+      input.segmentDurationSec && Number.isFinite(input.segmentDurationSec) && input.segmentDurationSec > 0
+        ? Math.round(input.segmentDurationSec)
+        : existing.segmentDurationSec,
+    fileName: existing.hlsPresegmentedBy === 'imported' ? `${newSlug}.m3u8` : `${newSlug}.mp4`,
+    mediaUrl: renamedToVodHls ? `/api/vod-hls/${newSlug}/index.m3u8` : existing.mediaUrl,
+    hlsPlaylistUrl: normalizedPlaylistUrl,
+    filePath: renamedToVodHls
+      ? `/vod-lab/${newSlug}/hls/index.m3u8`
+      : existing.mediaUrl
+        ? existing.mediaUrl
+        : `/vod-lab/${newSlug}/master.mp4`,
+    updatedAt: now,
+  };
+
+  const nextSources = state.sources.map((s) => (s.id === input.assetId ? updatedAsset : s));
+  const nextDurations = { ...state.vodDurations, [input.assetId]: nextDuration };
+
+  // Propagate title updates into programs, pods, creatives, and loop items without breaking IDs
+  const nextPrograms = state.programs.map((p) =>
+    recalculateProgram(
+      {
+        ...p,
+        items: p.items.map((item) =>
+          item.assetId === input.assetId && item.itemType === 'asset'
+            ? { ...item, title: nextTitle, durationSec: item.segmentId ? item.durationSec : nextDuration }
+            : item
+        ),
+      },
+      state.metadataConfig.overflowPolicy,
+      {
+        assets: nextSources,
+        pods: state.ad.pods,
+        cues: state.cues,
+        metadataConfig: state.metadataConfig,
+      }
+    )
+  );
+
+  const nextCreatives = state.ad.creatives.map((c) =>
+    c.assetId === input.assetId ? { ...c, title: nextTitle, durationSec: nextDuration } : c
+  );
+
+  const nextPods = state.ad.pods.map((pod) =>
+    recalculateAdPod(
+      {
+        ...pod,
+        items: pod.items.map((pi) =>
+          pi.assetId === input.assetId && !pi.autoFiller ? { ...pi, title: nextTitle, durationSec: nextDuration } : pi
+        ),
+      },
+      nextSources
+    )
+  );
+
+  const nextLoop: LoopConfig = {
+    ...state.loop,
+    items: state.loop.items.map((li) =>
+      li.assetId === input.assetId ? { ...li, title: nextTitle, durationSec: nextDuration } : li
+    ),
+  };
+
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources.map(stripTransientAssetFields));
+  writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
+  writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), nextCreatives);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), nextPods);
+  writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), nextLoop);
+
+  syncVodSidecar(updatedAsset, state.cues[updatedAsset.id], state.vodMetaOverrides[updatedAsset.id]);
+
+  vodLibraryCache = null;
+  return recompileAndSaveSchedule();
+}
+
+export function normalizeAssetsToChannelProfile(assetIds?: string[]): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const targetRes = state.metadataConfig.targetResolution || '1280x720';
+  const targetFps = state.metadataConfig.targetFps || 30;
+  const targetRateMode = state.metadataConfig.targetFrameRateMode || 'CFR';
+  const targetSeg = state.metadataConfig.hlsSegmentDurationSec || 4;
+  const idSet = assetIds && assetIds.length > 0 ? new Set(assetIds) : null;
+  const now = new Date().toISOString();
+
+  const nextSources = state.sources.map((asset) => {
+    if (idSet && !idSet.has(asset.id)) return asset;
+    const updated: MediaAsset = {
+      ...asset,
+      resolution: targetRes,
+      fps: targetFps,
+      frameRateMode: targetRateMode,
+      segmentDurationSec: targetSeg,
+      updatedAt: now,
+    };
+    syncVodSidecar(updated, state.cues[updated.id], state.vodMetaOverrides[updated.id]);
+    return updated;
+  });
+
+  writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources.map(stripTransientAssetFields));
+  triggerAssetPresegmentation(assetIds, true);
+  return recompileAndSaveSchedule();
+}
+
+export function saveVodCues(
+  assetId: string,
+  segments: VirtualSegment[],
+  nodes: CueNode[],
+  hiddenRanges: HiddenRange[] = []
+): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const asset = state.sources.find((s) => s.id === assetId);
+  if (!asset) throw new Error('Activo maestro no encontrado.');
+
+  const sanitizedSegments = segments
+    .map((s) => ({
+      ...s,
+      inSec: roundSec(Math.max(0, Math.min(asset.durationSec - 0.04, Number(s.inSec) || 0))),
+      outSec: roundSec(Math.max(0.04, Math.min(asset.durationSec, Number(s.outSec) || 0))),
+    }))
+    .filter((s) => s.outSec - s.inSec >= 0.04)
+    .sort((a, b) => a.inSec - b.inSec);
+
+  const sanitizedNodes = nodes
+    .map((n) => ({
+      ...n,
+      atSec: roundSec(Math.max(0.04, Math.min(asset.durationSec - 0.04, Number(n.atSec) || 0))),
+      durationSec: Math.max(5, Math.round(n.durationSec)),
+    }))
+    .sort((a, b) => a.atSec - b.atSec);
+
+  const sanitizedHiddenRanges = hiddenRanges
+    .map((h) => ({
+      ...h,
+      startSec: roundSec(Math.max(0, Math.min(asset.durationSec - 0.04, Number(h.startSec) || 0))),
+      endSec: roundSec(Math.max(0.04, Math.min(asset.durationSec, Number(h.endSec) || 0))),
+    }))
+    .filter((h) => h.endSec - h.startSec >= 0.04)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const nextCues: VodCueMap = {
+    ...state.cues,
+    [assetId]: {
+      assetId,
+      segments: sanitizedSegments,
+      nodes: sanitizedNodes,
+      hiddenRanges: sanitizedHiddenRanges,
+      updatedAt: new Date().toISOString(),
+    },
+  };
+
+  writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), nextCues);
+  syncVodSidecar(asset, nextCues[assetId], state.vodMetaOverrides[assetId]);
+  clearHlsCache();
+  return recompileAndSaveSchedule();
+}
+
+/**
+ * Drop per-appearance node overrides whose node no longer exists on the clip.
+ * Runs at save time so lab/programs.json never accumulates orphan keys.
+ */
+function pruneProgramNodeStates(program: ProgramContainer, cues: VodCueMap): ProgramContainer {
+  let changed = false;
+  const items = (program.items ?? []).map((item) => {
+    if (!item.nodeStates) return item;
+    const validIds = new Set(
+      (item.assetId ? cues[item.assetId]?.nodes ?? [] : []).map((node) => node.id)
+    );
+    const next: Record<string, boolean> = {};
+    for (const [nodeId, enabled] of Object.entries(item.nodeStates)) {
+      if (validIds.has(nodeId)) next[nodeId] = enabled;
+    }
+    if (Object.keys(next).length === Object.keys(item.nodeStates).length) return item;
+    changed = true;
+    if (Object.keys(next).length === 0) {
+      const { nodeStates: _drop, ...rest } = item;
+      return rest;
+    }
+    return { ...item, nodeStates: next };
+  });
+  return changed ? { ...program, items } : program;
+}
+
+export function saveProgramContainer(programInput: ProgramContainer): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const mins = Number(programInput.targetMinutes);
+  if (!Number.isFinite(mins) || mins < 5 || mins > 720 || mins % 5 !== 0) {
+    throw new Error('El contenedor debe ser múltiplo exacto de 5 minutos (mínimo 5m, máximo 720m).');
+  }
+
+  const prevProg = state.programs.find((p) => p.id === programInput.id);
+  const prevTarget = prevProg?.targetMinutes ?? mins;
+
+  programInput = pruneProgramNodeStates(programInput, state.cues);
+
+  const missingPods = findMissingExplicitPods([programInput], state.ad.pods);
+  if (missingPods.length > 0) {
+    throw new Error(
+      `No se puede guardar el programa: ${formatMissingExplicitPods(missingPods)}. ` +
+        'Corrige o elimina el bloque de tanda antes de guardar.'
+    );
+  }
+
+  const normalized = recalculateProgram(
+    programInput,
+    state.metadataConfig.overflowPolicy,
+    {
+      assets: state.sources,
+      pods: state.ad.pods,
+      cues: state.cues,
+      metadataConfig: state.metadataConfig,
+    }
+  );
+  const exists = state.programs.some((p) => p.id === normalized.id);
+  const nextPrograms = exists
+    ? state.programs.map((p) => (p.id === normalized.id ? normalized : p))
+    : [normalized, ...state.programs];
+
+  // Keep grid slot titles/metadata synced while preserving any manual trims below prevTarget
+  const syncGridSlots = (slots: GridSlot[]): GridSlot[] => {
+    const sorted = [...slots].sort((a, b) => a.startMin - b.startMin);
+    return sorted.map((slot, idx) => {
+      if (slot.programId !== normalized.id) return slot;
+      const wasTrimmed = slot.durationMin > 0 && slot.durationMin < prevTarget;
+      const desiredDur = wasTrimmed
+        ? Math.min(slot.durationMin, normalized.targetMinutes)
+        : normalized.targetMinutes;
+      const nextNeighbor = sorted[idx + 1];
+      const maxAllowedEnd =
+        state.metadataConfig.preventOverlaps !== false && nextNeighbor && nextNeighbor.startMin > slot.startMin
+          ? Math.min(1440, nextNeighbor.startMin)
+          : 1440;
+      const endMin = Math.min(maxAllowedEnd, slot.startMin + desiredDur);
+      const durationMin = Math.max(1, endMin - slot.startMin);
+      return {
+        ...slot,
+        programTitle: normalized.title,
+        category: normalized.category,
+        rating: normalized.rating,
+        durationMin,
+        endMin: slot.startMin + durationMin,
+        endTime: formatMinClock(slot.startMin + durationMin),
+      };
+    });
+  };
+
+  const nextGrid = syncGridSlots(state.grid);
+  writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+  writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), nextGrid);
+
+  for (const [dateKey, dateGrid] of Object.entries(state.gridsByDate)) {
+    const updatedDateGrid = syncGridSlots(dateGrid);
+    writeJson(resolveConfinedPath(LAB_GRIDS_DIR, `${dateKey}.json`), {
+      date: dateKey,
+      updatedAt: new Date().toISOString(),
+      grid: updatedDateGrid,
+    });
+  }
+
+  return recompileAndSaveSchedule();
+}
+
+export function saveAdAvail(availInput: AdAvailTemplate): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const backupName = `ad-meta-${Date.now()}.json`;
+  writeJson(resolveConfinedPath(AD_META_BACKUPS_DIR, backupName), {
+    label: `Auto-backup previo a editar ventana avail ${availInput.name}`,
+    createdAt: new Date().toISOString(),
+    avails: state.avails,
+    triggers: state.scteTriggers,
+  });
+
+  const normalized = recalculateAdPod(availInput, state.sources);
+  const asAvail: AdAvailTemplate = {
+    ...normalized,
+    items: normalized.items.map((i) => ({
+      id: i.id,
+      role: i.role,
+      assetId: i.assetId,
+      creativeId: i.creativeId,
+      title: i.title,
+      durationSec: i.durationSec,
+      autoFiller: i.autoFiller,
+    })),
+  };
+
+  const exists = state.avails.some((p) => p.id === asAvail.id);
+  const nextAvails = exists
+    ? state.avails.map((p) => (p.id === asAvail.id ? asAvail : p))
+    : [asAvail, ...state.avails];
+
+  const nextPodsForRecalc: AdPod[] = state.ad.pods.map((pod) =>
+    pod.id === asAvail.id ? (asAvail as AdPod) : pod
+  );
+
+  const nextPrograms = state.programs.map((prog) =>
+    recalculateProgram(
+      {
+        ...prog,
+        items: prog.items.map((item) =>
+          item.itemType === 'ad_pod' && item.podId === asAvail.id
+            ? { ...item, title: asAvail.name, durationSec: asAvail.targetDurationSec }
+            : item
+        ),
+      },
+      state.metadataConfig.overflowPolicy,
+      {
+        assets: state.sources,
+        pods: nextPodsForRecalc,
+        cues: state.cues,
+        metadataConfig: state.metadataConfig,
+      }
+    )
+  );
+
+  const nextLastDelivery: LastDeliveryState = {
+    ...state.ad.lastDelivery,
+    lastUpdatedAt: new Date().toISOString(),
+    lastPodId: asAvail.id,
+    lastScteEventId: String(asAvail.scte35.spliceEventId),
+  };
+
+  writeJson(resolveConfinedPath(LAB_DIR, 'avails.json'), nextAvails);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), nextAvails);
+  writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), nextLastDelivery);
+  return recompileAndSaveSchedule();
+}
+
+export function saveAdPod(podInput: AdPod): LabWorkspaceState {
+  return saveAdAvail(podInput as AdAvailTemplate);
+}
+
+export function saveAdCampaignsAndTriggers(payload: {
+  campaigns?: AdCampaign[];
+  creatives?: AdCreative[];
+  triggers?: ScteTriggerRule[];
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const backupName = `ad-meta-${Date.now()}.json`;
+  writeJson(resolveConfinedPath(AD_META_BACKUPS_DIR, backupName), {
+    label: 'Respaldo de triggers SCTE-35 y metadatos ad',
+    createdAt: new Date().toISOString(),
+    campaigns: state.ad.campaigns,
+    creatives: state.ad.creatives,
+    avails: state.avails,
+    triggers: state.scteTriggers,
+  });
+
+  if (payload.campaigns) writeJson(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), payload.campaigns);
+  if (payload.creatives) writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), payload.creatives);
+  if (payload.triggers) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'scte-triggers.json'), payload.triggers);
+    writeJson(resolveConfinedPath(LAB_AD_DIR, 'triggers.json'), payload.triggers);
+  }
+  return getWorkspaceState();
+}
+
+export function saveAdConnectorConfig(payload: {
+  adConnector?: Partial<ExternalAdConnectorConfig>;
+  triggers?: ScteTriggerRule[];
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const now = new Date().toISOString();
+
+  if (payload.adConnector) {
+    const merged: ExternalAdConnectorConfig = {
+      ...state.adConnector,
+      ...payload.adConnector,
+      endpointUrl: String(payload.adConnector.endpointUrl ?? state.adConnector.endpointUrl ?? '').trim(),
+      timeoutMs: Math.max(250, Math.min(10000, Number(payload.adConnector.timeoutMs ?? state.adConnector.timeoutMs) || 1500)),
+      updatedAt: now,
+    };
+
+    if (merged.mode === 'external_api' && merged.endpointUrl) {
+      const check = validateSafeExternalHttpUrl(merged.endpointUrl);
+      if (!check.ok) {
+        throw new Error(`Endpoint externo rechazado: ${check.reason}`);
+      }
+    }
+    writeJson(resolveConfinedPath(LAB_DIR, 'ad-connector.json'), merged);
+  }
+
+  if (payload.triggers) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'scte-triggers.json'), payload.triggers);
+    writeJson(resolveConfinedPath(LAB_AD_DIR, 'triggers.json'), payload.triggers);
+  }
+
+  return recompileAndSaveSchedule();
+}
+
+export async function testExternalAdDecision(
+  availId: string,
+  overrideEndpointUrl?: string
+): Promise<{ state: LabWorkspaceState; result: ExternalAdDecisionResult }> {
+  const state = getWorkspaceState();
+  const avail = state.avails.find((a) => a.id === availId) ?? state.avails[0];
+  if (!avail) throw new Error('Ventana Avail no encontrada.');
+
+  const now = new Date().toISOString();
+  const sctePreview = [
+    `#EXT-X-DATERANGE:ID="scte-${avail.scte35.spliceEventId}",START-DATE="${now}",PLANNED-DURATION=${avail.targetDurationSec}.0,SCTE35-OUT=0xFC3025000000000000FFFF000000000000,UPID="${avail.scte35.upid}"`,
+    `#EXT-X-CUE-OUT:${avail.targetDurationSec}`,
+    '#EXT-X-CUE-IN',
+  ];
+
+  const appendAsRun = (record: AsRunRecord, status: ExternalAdConnectorConfig['lastTestStatus'], msg: string) => {
+    const nextAsRun = appendAsRunEntry(record);
+    writeJson(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), {
+      ...state.ad.lastDelivery,
+      lastUpdatedAt: now,
+      lastPodId: avail.id,
+      lastScteEventId: String(avail.scte35.spliceEventId),
+      asRunLog: nextAsRun,
+    });
+    writeJson(resolveConfinedPath(LAB_DIR, 'ad-connector.json'), {
+      ...state.adConnector,
+      lastTestedAt: now,
+      lastTestStatus: status,
+      lastTestMessage: msg,
+      updatedAt: now,
+    });
+  };
+
+  const targetEndpoint = (overrideEndpointUrl ?? state.adConnector.endpointUrl ?? '').trim();
+  if (state.adConnector.mode === 'ssai_passthrough' && !overrideEndpointUrl) {
+    const msg = `Señalización SSAI Passthrough OK (${avail.scte35.upid} · ${avail.targetDurationSec}s).`;
+    appendAsRun(
+      {
+        id: `ar-${Date.now()}`,
+        timestamp: now,
+        eventType: 'SCTE35_CUE_OUT',
+        title: `${avail.name} (SSAI Passthrough Local)`,
+        podId: avail.id,
+        scteEventId: String(avail.scte35.spliceEventId),
+        durationSec: avail.targetDurationSec,
+        status: 'AIRED',
+      },
+      'OK',
+      msg
+    );
+    return {
+      state: getWorkspaceState(),
+      result: {
+        ok: true,
+        latencyMs: 2,
+        usedFallback: false,
+        availId: avail.id,
+        requestedDurationSec: avail.targetDurationSec,
+        returnedDurationSec: avail.targetDurationSec,
+        message: msg,
+        spots: avail.items.map((i) => ({
+          spotId: i.id,
+          title: i.title,
+          mediaUrl: i.assetId,
+          durationSec: i.durationSec,
+          creativeUpid: avail.scte35.upid,
+        })),
+        scte35Preview: sctePreview,
+      },
+    };
+  }
+
+  if (!targetEndpoint) {
+    const msg = 'No hay Endpoint URL configurado; se activó respaldo local Slate.';
+    appendAsRun(
+      {
+        id: `ar-${Date.now()}`,
+        timestamp: now,
+        eventType: 'EXTERNAL_AD_FALLBACK',
+        title: `${avail.name} (Sin Endpoint -> Fallback Slate)`,
+        podId: avail.id,
+        scteEventId: String(avail.scte35.spliceEventId),
+        durationSec: avail.targetDurationSec,
+        status: 'FALLBACK',
+      },
+      'UNCONFIGURED',
+      msg
+    );
+    return {
+      state: getWorkspaceState(),
+      result: {
+        ok: false,
+        latencyMs: 1,
+        usedFallback: true,
+        availId: avail.id,
+        requestedDurationSec: avail.targetDurationSec,
+        returnedDurationSec: avail.targetDurationSec,
+        message: msg,
+        spots: [],
+        scte35Preview: sctePreview,
+      },
+    };
+  }
+
+  const urlCheck = validateSafeExternalHttpUrl(targetEndpoint);
+  if (!urlCheck.ok) {
+    throw new Error(`Endpoint externo rechazado: ${urlCheck.reason}`);
+  }
+
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(250, Math.min(10000, state.adConnector.timeoutMs || 1500));
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (state.adConnector.apiKeyHeader?.trim()) {
+      headers['Authorization'] = state.adConnector.apiKeyHeader.trim();
+    }
+    const resp = await fetch(urlCheck.url.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        channelSlug: state.metadataConfig.channelSlug,
+        availId: avail.id,
+        availName: avail.name,
+        scteEventId: String(avail.scte35.spliceEventId),
+        durationSec: avail.targetDurationSec,
+        rating: state.metadataConfig.defaultRating,
+        category: 'General',
+        scheduledAt: now,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as { spots?: ExternalAdSpotResponse[] };
+    const acceptedSpots: ExternalAdSpotResponse[] = [];
+    let sumSec = 0;
+    for (const s of Array.isArray(data.spots) ? data.spots : []) {
+      const dur = Math.max(1, Math.round(Number(s.durationSec) || 0));
+      if (sumSec + dur > avail.targetDurationSec) continue;
+      const safeMedia = s.mediaUrl ? validateSafeExternalHttpUrl(s.mediaUrl) : { ok: false as const };
+      if (!safeMedia.ok) continue;
+      acceptedSpots.push({
+        spotId: String(s.spotId || `ext-${acceptedSpots.length + 1}`),
+        title: String(s.title || 'Spot Externo'),
+        mediaUrl: safeMedia.url.toString(),
+        durationSec: dur,
+        creativeUpid: s.creativeUpid ? String(s.creativeUpid) : undefined,
+      });
+      sumSec += dur;
+    }
+
+    if (acceptedSpots.length === 0) {
+      const msg = `Ad Server respondió en ${latencyMs}ms sin spots válidos para ${avail.targetDurationSec}s; aplicado respaldo local.`;
+      appendAsRun(
+        {
+          id: `ar-${Date.now()}`,
+          timestamp: now,
+          eventType: 'EXTERNAL_AD_FALLBACK',
+          title: `${avail.name} (Sin spots -> Fallback local)`,
+          podId: avail.id,
+          scteEventId: String(avail.scte35.spliceEventId),
+          durationSec: avail.targetDurationSec,
+          status: 'FALLBACK',
+        },
+        'FALLBACK',
+        msg
+      );
+      return {
+        state: getWorkspaceState(),
+        result: {
+          ok: true,
+          latencyMs,
+          usedFallback: true,
+          availId: avail.id,
+          requestedDurationSec: avail.targetDurationSec,
+          returnedDurationSec: 0,
+          message: msg,
+          spots: [],
+          scte35Preview: sctePreview,
+        },
+      };
+    }
+
+    const msg = `Recibidos ${acceptedSpots.length} spot(s) (${sumSec}s / ${avail.targetDurationSec}s) en ${latencyMs}ms.`;
+    appendAsRun(
+      {
+        id: `ar-${Date.now()}`,
+        timestamp: now,
+        eventType: 'EXTERNAL_AD_SERVED',
+        title: `${avail.name} · ${acceptedSpots.map((s) => s.title).join(', ')}`,
+        podId: avail.id,
+        scteEventId: String(avail.scte35.spliceEventId),
+        durationSec: sumSec,
+        status: 'AIRED',
+      },
+      'OK',
+      msg
+    );
+    return {
+      state: getWorkspaceState(),
+      result: {
+        ok: true,
+        latencyMs,
+        usedFallback: false,
+        availId: avail.id,
+        requestedDurationSec: avail.targetDurationSec,
+        returnedDurationSec: sumSec,
+        message: msg,
+        spots: acceptedSpots,
+        scte35Preview: sctePreview,
+      },
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const msg = `Fallback local tras error/timeout (${(err as Error).message}) en ${latencyMs}ms.`;
+    appendAsRun(
+      {
+        id: `ar-${Date.now()}`,
+        timestamp: now,
+        eventType: 'EXTERNAL_AD_FALLBACK',
+        title: `${avail.name} (Fallback: ${(err as Error).message})`,
+        podId: avail.id,
+        scteEventId: String(avail.scte35.spliceEventId),
+        durationSec: avail.targetDurationSec,
+        status: 'FALLBACK',
+      },
+      'FALLBACK',
+      msg
+    );
+    return {
+      state: getWorkspaceState(),
+      result: {
+        ok: false,
+        latencyMs,
+        usedFallback: true,
+        availId: avail.id,
+        requestedDurationSec: avail.targetDurationSec,
+        returnedDurationSec: 0,
+        message: msg,
+        spots: [],
+        scte35Preview: sctePreview,
+      },
+    };
+  }
+}
+
+export function buildExternalAdBundle(): Record<string, unknown> {
+  const state = getWorkspaceState();
+  return {
+    schemaVersion: '1.0',
+    exportedAt: new Date().toISOString(),
+    sourceSystem: 'PUIG Playout Lab',
+    channel: {
+      channelName: state.metadataConfig.channelName,
+      channelSlug: state.metadataConfig.channelSlug,
+      timezone: state.metadataConfig.channelTimezone,
+    },
+    avails: state.avails,
+    scteTriggers: state.scteTriggers,
+    adConnector: state.adConnector,
+    campaigns: state.ad.campaigns,
+    creatives: state.ad.creatives,
+    cursors: state.ad.cursors,
+    connectorContract: {
+      method: 'POST',
+      path: '/ad-decision',
+      timeoutMs: state.adConnector.timeoutMs || 1500,
+    },
+  };
+}
+
+export function simulateAdRotationServe(podId: string): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const avail = state.avails.find((p) => p.id === podId) ?? state.avails[0];
+  if (!avail) throw new Error('Ventana Avail no encontrada.');
+
+  const now = new Date().toISOString();
+  const newAsRun: AsRunRecord = {
+    id: `ar-${Date.now()}`,
+    timestamp: now,
+    eventType: avail.scte35.enabled ? 'SCTE35_CUE_OUT' : 'AD_AVAIL',
+    title: `${avail.name} · Continuidad/SCTE-35`,
+    podId: avail.id,
+    scteEventId: avail.scte35.enabled ? String(avail.scte35.spliceEventId) : undefined,
+    durationSec: avail.targetDurationSec,
+    status: 'AIRED',
+  };
+
+  const nextAsRun = appendAsRunEntry(newAsRun);
+  writeJson(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), {
+    ...state.ad.lastDelivery,
+    lastUpdatedAt: now,
+    lastPodId: avail.id,
+    lastScteEventId: String(avail.scte35.spliceEventId),
+    asRunLog: nextAsRun,
+  });
+  return getWorkspaceState();
+}
+
+export function saveGridSlots(
+  slots: GridSlot[],
+  createBackupLabel?: string,
+  options?: {
+    date?: string;
+    gridSettings?: {
+      enforceFiveMinBoundaries?: boolean;
+      preventOverlaps?: boolean;
+      autoFillGapsWithSlate?: boolean;
+    };
+  }
+): LabWorkspaceState {
+  const initialState = getWorkspaceState();
+
+  if (options?.gridSettings) {
+    const nextMeta: MetadataConfig = {
+      ...initialState.metadataConfig,
+      enforceFiveMinBoundaries:
+        options.gridSettings.enforceFiveMinBoundaries ?? initialState.metadataConfig.enforceFiveMinBoundaries,
+      preventOverlaps: options.gridSettings.preventOverlaps ?? initialState.metadataConfig.preventOverlaps,
+      autoFillGapsWithSlate:
+        options.gridSettings.autoFillGapsWithSlate ?? initialState.metadataConfig.autoFillGapsWithSlate,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), nextMeta);
+  }
+
+  const state = options?.gridSettings ? getWorkspaceState() : initialState;
+  const todayIso = state.activeGridDate;
+  const targetDate = options?.date ? assertSafeDateStr(options.date) : todayIso;
+  const previousDateGrid = state.gridsByDate[targetDate] ?? (targetDate === todayIso ? state.grid : []);
+
+  const incomingProgramIds = new Set(slots.map((slot) => slot.programId));
+  const missingGridPods = findMissingExplicitPods(
+    state.programs.filter((program) => incomingProgramIds.has(program.id)),
+    state.ad.pods
+  );
+  if (missingGridPods.length > 0) {
+    throw new Error(
+      `No se puede guardar la parrilla: ${formatMissingExplicitPods(missingGridPods)}. ` +
+        'Corrige o elimina el bloque de tanda antes de programar ese programa.'
+    );
+  }
+
+  if (createBackupLabel) {
+    const backupFile = `grid-${Date.now()}.json`;
+    writeJson(resolveConfinedPath(GRID_BACKUPS_DIR, backupFile), {
+      label: createBackupLabel,
+      date: targetDate,
+      createdAt: new Date().toISOString(),
+      grid: previousDateGrid,
+    });
+  }
+
+  const normalized = [...slots]
+    .map((s) => {
+      const startMin = parseClockToMin(s.startTime);
+      const prog = state.programs.find((p) => p.id === s.programId);
+      const maxProgDur = prog ? prog.targetMinutes : 720;
+      const defaultDur = prog ? prog.targetMinutes : 30;
+      const requestedDur = s.durationMin > 0 ? Math.round(s.durationMin) : defaultDur;
+      const durMin = Math.max(1, Math.min(maxProgDur, requestedDur));
+      const endMin = Math.min(1440, startMin + durMin);
+      return {
+        ...s,
+        startMin,
+        endMin,
+        durationMin: endMin - startMin,
+        startTime: formatMinClock(startMin),
+        endTime: formatMinClock(endMin),
+        programTitle: prog?.title ?? s.programTitle,
+        category: prog?.category ?? s.category,
+        rating: prog?.rating ?? s.rating,
+      };
+    })
+    .filter((s) => s.endMin > s.startMin)
+    .sort((a, b) => a.startMin - b.startMin);
+
+  writeJson(resolveConfinedPath(LAB_GRIDS_DIR, `${targetDate}.json`), {
+    date: targetDate,
+    updatedAt: new Date().toISOString(),
+    grid: normalized,
+  });
+
+  if (targetDate === todayIso) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), normalized);
+
+    const gridMetaPath = resolveConfinedPath(LAB_DIR, 'grid-meta.json');
+    const gridMeta = readJson<{ activeDate?: string; autoLoopDate?: string; updatedAt?: string }>(
+      gridMetaPath,
+      {}
+    );
+    const loopPath = resolveConfinedPath(LAB_DIR, 'loop.json');
+    const currentLoop = readJson<LoopConfig>(loopPath, {
+      active: false,
+      activatedAt: null,
+      reason: '',
+      items: [],
+    });
+
+    // Saving a real grid releases the automatic contingency loop.
+    if (normalized.length > 0 && currentLoop.active && currentLoop.reason === AUTO_LOOP_REASON) {
+      writeJson(loopPath, { ...currentLoop, active: false, activatedAt: null, reason: '' });
+    }
+
+    writeJson(gridMetaPath, {
+      ...gridMeta,
+      activeDate: targetDate,
+      autoLoopDate: normalized.length > 0 ? undefined : gridMeta.autoLoopDate,
+      updatedAt: new Date().toISOString(),
+    });
+    return recompileAndSaveSchedule();
+  }
+
+  return getWorkspaceState();
+}
+
+export function saveLoopAndSlate(payload: { loop?: LoopConfig; slateInfo?: SlateInfo }): LabWorkspaceState {
+  const state = getWorkspaceState();
+  if (payload.loop) {
+    const wasActive = state.loop.active;
+    const nextLoop: LoopConfig = {
+      ...payload.loop,
+      activatedAt: payload.loop.active ? payload.loop.activatedAt ?? new Date().toISOString() : null,
+    };
+    writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), nextLoop);
+
+    // Respect an operator who explicitly turns loop off while the grid is empty:
+    // mark today as suppressed so getWorkspaceState does not auto-reactivate it.
+    const activeDate = getChannelClockParts(
+      state.metadataConfig.channelTimezone || detectSystemTimeZone()
+    ).dateIso;
+    const gridMetaPath = resolveConfinedPath(LAB_DIR, 'grid-meta.json');
+    const gridMeta = readJson<{ activeDate?: string; autoLoopDate?: string; updatedAt?: string }>(
+      gridMetaPath,
+      {}
+    );
+    writeJson(gridMetaPath, {
+      ...gridMeta,
+      activeDate,
+      autoLoopDate: nextLoop.active ? undefined : activeDate,
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (wasActive !== nextLoop.active) {
+      const asRunRecord: AsRunRecord = {
+        id: `ar-loop-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        eventType: 'LOOP_SWITCH',
+        title: nextLoop.active
+          ? `Activado Loop de Contingencia (${nextLoop.reason || 'Manual'})`
+          : 'Retorno a Parrilla Lineal Automática',
+        durationSec: 0,
+        status: 'AIRED',
+      };
+      const nextAsRun = appendAsRunEntry(asRunRecord);
+      writeJson(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), {
+        ...state.ad.lastDelivery,
+        lastUpdatedAt: new Date().toISOString(),
+        asRunLog: nextAsRun.slice(0, 60),
+      });
+    }
+  }
+  if (payload.slateInfo) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'slate-info.json'), {
+      ...payload.slateInfo,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  return recompileAndSaveSchedule();
+}
+
+export function saveEngineSettings(payload: {
+  metadataConfig?: MetadataConfig;
+  epgConfig?: EpgConfig;
+  vodMetaOverrides?: VodMetaOverridesMap;
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  let effectiveTimezone = state.metadataConfig.channelTimezone || detectSystemTimeZone();
+
+  if (payload.metadataConfig) {
+    const cleanName = String(payload.metadataConfig.channelName ?? '').trim().slice(0, 80);
+    if (!cleanName) {
+      throw new Error('El nombre del proyecto/canal es obligatorio.');
+    }
+    const cleanSlug = payload.metadataConfig.channelSlug?.trim()
+      ? assertSafeSlug(payload.metadataConfig.channelSlug)
+      : slugifyChannelName(cleanName);
+    const cleanBase =
+      String(payload.metadataConfig.internalBaseName ?? state.metadataConfig.internalBaseName ?? INTERNAL_PROJECT_BASE)
+        .trim()
+        .slice(0, 32) || INTERNAL_PROJECT_BASE;
+
+    if (payload.metadataConfig.channelTimezone) {
+      if (!isValidTimeZone(payload.metadataConfig.channelTimezone)) {
+        throw new Error(`Zona horaria inválida: ${payload.metadataConfig.channelTimezone}`);
+      }
+      effectiveTimezone = payload.metadataConfig.channelTimezone.trim();
+    }
+
+    const nextMeta: MetadataConfig = {
+      ...payload.metadataConfig,
+      channelName: cleanName,
+      channelSlug: cleanSlug,
+      internalBaseName: cleanBase,
+      channelTimezone: effectiveTimezone,
+      showServerClock: payload.metadataConfig.showServerClock ?? state.metadataConfig.showServerClock ?? true,
+      remoteMediaLibraryUrl:
+        payload.metadataConfig.remoteMediaLibraryUrl ?? state.metadataConfig.remoteMediaLibraryUrl,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const profileChanged =
+      nextMeta.targetResolution !== state.metadataConfig.targetResolution ||
+      nextMeta.targetFps !== state.metadataConfig.targetFps ||
+      nextMeta.targetFrameRateMode !== state.metadataConfig.targetFrameRateMode ||
+      nextMeta.hlsSegmentDurationSec !== state.metadataConfig.hlsSegmentDurationSec;
+    if (profileChanged) {
+      clearHlsCache();
+    }
+
+    writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), nextMeta);
+    const nextPrograms = state.programs.map((p) =>
+      recalculateProgram(p, nextMeta.overflowPolicy, {
+        assets: state.sources,
+        pods: state.ad.pods,
+        cues: state.cues,
+        metadataConfig: nextMeta,
+      })
+    );
+    writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+
+    if (!payload.epgConfig && state.epgConfig.timezone !== effectiveTimezone) {
+      writeJson(resolveConfinedPath(LAB_DIR, 'epg-config.json'), {
+        ...state.epgConfig,
+        timezone: effectiveTimezone,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+  if (payload.epgConfig) {
+    const tzToUse = isValidTimeZone(payload.epgConfig.timezone)
+      ? payload.epgConfig.timezone
+      : effectiveTimezone;
+    writeJson(resolveConfinedPath(LAB_DIR, 'epg-config.json'), {
+      ...payload.epgConfig,
+      timezone: tzToUse,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  if (payload.vodMetaOverrides) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), payload.vodMetaOverrides);
+    for (const asset of state.sources) {
+      if (payload.vodMetaOverrides[asset.id]) {
+        syncVodSidecar(asset, state.cues[asset.id], payload.vodMetaOverrides[asset.id]);
+      }
+    }
+  }
+  return recompileAndSaveSchedule();
+}
+
+export function renameProject(input: {
+  channelName: string;
+  channelSlug?: string;
+  internalBaseName?: string;
+  syncEpg?: boolean;
+  syncSlate?: boolean;
+}): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const cleanName = String(input.channelName ?? '').trim().slice(0, 80);
+  if (!cleanName) {
+    throw new Error('El nombre del proyecto/canal es obligatorio.');
+  }
+
+  const oldName = state.metadataConfig.channelName;
+  const nextSlug = input.channelSlug?.trim()
+    ? assertSafeSlug(input.channelSlug)
+    : slugifyChannelName(cleanName);
+  const nextBase =
+    String(input.internalBaseName ?? state.metadataConfig.internalBaseName ?? INTERNAL_PROJECT_BASE)
+      .trim()
+      .slice(0, 32) || INTERNAL_PROJECT_BASE;
+
+  const nextMeta: MetadataConfig = {
+    ...state.metadataConfig,
+    channelName: cleanName,
+    channelSlug: nextSlug,
+    internalBaseName: nextBase,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), nextMeta);
+
+  if (input.syncEpg ?? true) {
+    const prevDisplay = state.epgConfig.displayName;
+    const shouldUpdateDisplay =
+      input.syncEpg === true ||
+      prevDisplay === oldName ||
+      prevDisplay === `${oldName} HD` ||
+      prevDisplay === 'Margarita Channel HD' ||
+      prevDisplay === 'Margarita Channel';
+    writeJson(resolveConfinedPath(LAB_DIR, 'epg-config.json'), {
+      ...state.epgConfig,
+      displayName: shouldUpdateDisplay ? `${cleanName} HD` : prevDisplay,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  if (input.syncSlate ?? true) {
+    const oldTitle = state.slateInfo.title;
+    const nextTitle = oldTitle.includes(oldName)
+      ? oldTitle.replace(oldName, cleanName)
+      : oldTitle.includes('Margarita Channel')
+        ? oldTitle.replace('Margarita Channel', cleanName)
+        : `${cleanName} — Volvemos en instantes`;
+    writeJson(resolveConfinedPath(LAB_DIR, 'slate-info.json'), {
+      ...state.slateInfo,
+      title: nextTitle,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  return recompileAndSaveSchedule();
+}
+
+export function createCheckpoint(label: string): LabWorkspaceState {
+  const state = getWorkspaceState();
+  const id = `checkpoint-${Date.now()}`;
+  const filePath = resolveConfinedPath(CHECKPOINTS_DIR, `${id}.json`);
+  writeJson(filePath, {
+    id,
+    label: label.trim() || `Checkpoint ${new Date().toLocaleString('es-AR')}`,
+    createdAt: new Date().toISOString(),
+    snapshot: {
+      sources: state.sources,
+      vodDurations: state.vodDurations,
+      cues: state.cues,
+      programs: state.programs,
+      grid: state.grid,
+      loop: state.loop,
+      slateInfo: state.slateInfo,
+      metadataConfig: state.metadataConfig,
+      epgConfig: state.epgConfig,
+      vodMetaOverrides: state.vodMetaOverrides,
+      avails: state.avails,
+      scteTriggers: state.scteTriggers,
+      adConnector: state.adConnector,
+      asRunLog: state.asRunLog,
+      ad: state.ad,
+    },
+  });
+  return getWorkspaceState();
+}
+
+export function restoreBackupOrCheckpoint(backupId: string): LabWorkspaceState {
+  const [kind, fileName] = backupId.split(':');
+  if (!fileName || !fileName.endsWith('.json') || fileName.includes('/') || fileName.includes('\\')) {
+    throw new Error('Identificador de respaldo inválido.');
+  }
+
+  if (kind === 'grid-backup') {
+    const data = readJson<{ grid?: GridSlot[]; date?: string }>(resolveConfinedPath(GRID_BACKUPS_DIR, fileName), {});
+    if (!data.grid) throw new Error('Archivo de respaldo de parrilla inválido.');
+    const stateNow = getWorkspaceState();
+    const targetDate = data.date && DATE_ISO_REGEX.test(data.date) ? data.date : stateNow.activeGridDate;
+    writeJson(resolveConfinedPath(LAB_GRIDS_DIR, `${targetDate}.json`), {
+      date: targetDate,
+      updatedAt: new Date().toISOString(),
+      grid: data.grid,
+    });
+    if (targetDate === stateNow.activeGridDate) {
+      writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), data.grid);
+    }
+    return recompileAndSaveSchedule();
+  }
+
+  if (kind === 'ad-meta-backup') {
+    const data = readJson<{
+      campaigns?: AdCampaign[];
+      creatives?: AdCreative[];
+      pods?: AdPod[];
+      triggers?: ScteTriggerRule[];
+    }>(resolveConfinedPath(AD_META_BACKUPS_DIR, fileName), {});
+    if (data.campaigns) writeJson(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), data.campaigns);
+    if (data.creatives) writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), data.creatives);
+    if (data.pods) writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), data.pods);
+    if (data.triggers) writeJson(resolveConfinedPath(LAB_AD_DIR, 'triggers.json'), data.triggers);
+    return recompileAndSaveSchedule();
+  }
+
+  if (kind === 'checkpoint') {
+    const data = readJson<{ snapshot?: Record<string, unknown> }>(
+      resolveConfinedPath(CHECKPOINTS_DIR, fileName),
+      {}
+    );
+    if (!data.snapshot) throw new Error('Checkpoint inválido.');
+    const s = data.snapshot as Partial<LabWorkspaceState>;
+    if (s.sources) writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), s.sources);
+    if (s.vodDurations) writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), s.vodDurations);
+    if (s.cues) writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), s.cues);
+    if (s.programs) writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), s.programs);
+    if (s.grid) writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), s.grid);
+    if (s.loop) writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), s.loop);
+    if (s.slateInfo) writeJson(resolveConfinedPath(LAB_DIR, 'slate-info.json'), s.slateInfo);
+    if (s.metadataConfig) writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), s.metadataConfig);
+    if (s.epgConfig) writeJson(resolveConfinedPath(LAB_DIR, 'epg-config.json'), s.epgConfig);
+    if (s.vodMetaOverrides) writeJson(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), s.vodMetaOverrides);
+    if (s.avails) writeJson(resolveConfinedPath(LAB_DIR, 'avails.json'), s.avails);
+    if (s.scteTriggers) writeJson(resolveConfinedPath(LAB_DIR, 'scte-triggers.json'), s.scteTriggers);
+    if (s.adConnector) writeJson(resolveConfinedPath(LAB_DIR, 'ad-connector.json'), s.adConnector);
+    if (s.asRunLog) writeJson(resolveConfinedPath(LAB_DIR, 'as-run.json'), s.asRunLog);
+    if (s.ad) {
+      if (s.ad.campaigns) writeJson(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), s.ad.campaigns);
+      if (s.ad.creatives) writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), s.ad.creatives);
+      if (s.ad.pods) writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), s.ad.pods);
+      if (s.ad.triggers) writeJson(resolveConfinedPath(LAB_AD_DIR, 'triggers.json'), s.ad.triggers);
+      if (s.ad.cursors) writeJson(resolveConfinedPath(LAB_AD_DIR, 'cursors.json'), s.ad.cursors);
+      if (s.ad.lastDelivery) writeJson(resolveConfinedPath(LAB_AD_DIR, 'last-delivery.json'), s.ad.lastDelivery);
+    }
+    return recompileAndSaveSchedule();
+  }
+
+  throw new Error('Tipo de respaldo desconocido.');
+}
+
+export function readRawLabFile(relPath: string): { path: string; content: string } {
+  const cleanRel = relPath.replace(/^\/+/, '');
+  let base = LAB_DIR;
+  let sub = cleanRel;
+  if (cleanRel.startsWith('lab/')) {
+    base = LAB_DIR;
+    sub = cleanRel.slice(4);
+  } else if (cleanRel.startsWith('vod-lab/')) {
+    base = VOD_LAB_DIR;
+    sub = cleanRel.slice(8);
+  } else {
+    throw new Error('Solo se permite inspeccionar archivos dentro de lab/ o vod-lab/.');
+  }
+  const target = resolveConfinedPath(base, sub);
+  if (!fs.existsSync(target) || !target.endsWith('.json')) {
+    throw new Error('Archivo JSON no encontrado.');
+  }
+  return {
+    path: cleanRel,
+    content: fs.readFileSync(target, 'utf-8'),
+  };
+}
+
+export function buildEpgXml(state: LabWorkspaceState): string {
+  const tz = state.epgConfig.timezone || state.metadataConfig.channelTimezone;
+  const clock = getChannelClockParts(tz);
+  const todayIso = state.activeGridDate || clock.dateIso;
+  const offset = clock.xmltvOffset;
+  const baseName = state.metadataConfig.internalBaseName || INTERNAL_PROJECT_BASE;
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<tv generator-info-name="${escapeXml(state.metadataConfig.channelName)} (${escapeXml(baseName)}) Playout Lab">`,
+    `  <channel id="${escapeXml(state.epgConfig.channelId)}">`,
+    `    <display-name lang="${escapeXml(state.epgConfig.language)}">${escapeXml(state.epgConfig.displayName)}</display-name>`,
+    '  </channel>',
+  ];
+
+  const datedEntries: Array<{ dateIso: string; slots: GridSlot[] }> = [];
+  const allDates = new Set<string>([todayIso, ...Object.keys(state.gridsByDate || {})]);
+  for (const d of Array.from(allDates).sort()) {
+    if (d < todayIso) continue;
+    const slots = d === todayIso ? state.grid : (state.gridsByDate?.[d] ?? []);
+    if (slots.length > 0) {
+      datedEntries.push({ dateIso: d, slots });
+    }
+  }
+
+  for (const { dateIso, slots } of datedEntries) {
+    const compactDate = dateIso.replace(/-/g, '');
+    for (const slot of slots) {
+      const startCompact = `${compactDate}${slot.startTime.replace(':', '')}00 ${offset}`;
+      const endCompact = `${compactDate}${slot.endTime === '24:00' ? '235959' : slot.endTime.replace(':', '') + '00'} ${offset}`;
+      lines.push(`  <programme start="${startCompact}" stop="${endCompact}" channel="${escapeXml(state.epgConfig.channelId)}">`);
+      lines.push(`    <title lang="${escapeXml(state.epgConfig.language)}">${escapeXml(slot.programTitle)}</title>`);
+      lines.push(`    <category lang="${escapeXml(state.epgConfig.language)}">${escapeXml(slot.category)}</category>`);
+      if (state.epgConfig.includeRatings) {
+        lines.push(`    <rating><value>${escapeXml(slot.rating)}</value></rating>`);
+      }
+      lines.push('  </programme>');
+    }
+  }
+  lines.push('</tv>');
+  return lines.join('\n');
+}

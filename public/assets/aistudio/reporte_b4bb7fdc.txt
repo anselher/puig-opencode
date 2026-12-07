@@ -1,0 +1,65 @@
+Reporte de Entrega Técnica — PUIG Playout Lab
+Este documento resume el estado encontrado al recibir el proyecto, las mejoras implementadas con su justificación arquitectónica, los bugs diagnosticados y corregidos hasta la fecha, y las notas clave para continuar el desarrollo o desplegar en un servidor propio.
+1. Estado Inicial Encontrado
+Stack base: SPA en React 19 + TypeScript + Tailwind CSS v4 sobre Vite, servida desde Express (server.ts, puerto 3000) con persistencia en archivos JSON planos (lab/) y sidecars por activo (vod-lab/<slug>/meta.json, media-uploads/).
+Al iniciar la revisión se detectaron cuatro puntos estructurales importantes:
+Acoplamiento asimétrico con publicidad comercial (lab/ad/): Convivían campañas, creativos con pesos, cursores de rotación e impresiones dentro del mismo estado del playout lineal, aunque el compilador real (compileLinearSchedule) no ejecutaba esa rotación comercial y solo consumía ítems estáticos por duración.
+Salidas de emisión simuladas en Monitor (Paso 6): El manifiesto /api/hls/live.m3u8 generaba texto de demostración apuntando a rutas ficticias (/vod-lab/.../seg-N.ts sin codificador ni endpoint de segmentos), mientras el Monitor renderizaba miniaturas estáticas o <video> desconectado de la cola compilada.
+Visibilidad ambigua de la edición no destructiva: Al recortar tramos ocultos (hiddenRanges) o insertar nodos (ad_avail) en el Marcador (Paso 2), el compilador partía correctamente el clip en virtual_segments, pero en catálogos, selects y Paso 4 seguía mostrándose únicamente la duración bruta del master original.
+Dependencia implícita de la hora local del contenedor: Tanto el motor de emisión como la interfaz mezclaban new Date().getHours() en el navegador (hora del operador) y en Node.js (UTC en la nube), además de usar toISOString() para la fecha XMLTV en buildEpgXml.
+2. Mejoras Implementadas y sus Argumentos
+A. Desacoplamiento de Publicidad (Playout Puro + Contrato Externo)
+Archivos: src/types/playout.ts, server/playoutStore.ts, server.ts, src/components/ProgramsAndAdsSection.tsx, src/components/SystemAndBackupsSection.tsx (plan detallado en .aistudio/artifacts/brain/44653b5e-8729-4a18-b3a1-947e709f0bc6/implementation_plan.md).
+Qué cambió:
+Se reemplazó la gestión de campañas/creativos por Plantillas de Ventana (AdAvailTemplate en lab/avails.json), reglas SCTE-35 (lab/scte-triggers.json), conector externo (lab/ad-connector.json) y bitácora técnica pura (lab/as-run.json).
+Se añadieron dos modos de operación: SSAI Passthrough (señaliza #EXT-X-DATERANGE, #EXT-X-CUE-OUT, #EXT-X-CUE-IN y rellena con continuidad local bumper/promo/slate) y API Externa (POST /ad-decision con timeout configurable y fallback garantizado a slate).
+Se mantuvo compatibilidad de migración desde lab/ad/* y exportación de respaldo (GET /api/migration/ad-bundle).
+Argumento: El playout lineal exige determinismo estricto al segundo y alineación en fronteras :00 / :05, mientras que un Ad Server cambia por minuto. Separarlos evita que cambios comerciales rompan la parrilla de 24h y deja un contrato HTTP/SCTE-35 limpio para desarrollar el módulo comercial aparte.
+B. Streaming HLS Real con FFmpeg (Monitor + URL Externa .m3u8)
+Archivos: server/hlsEngine.ts (nuevo), server.ts, server/playoutStore.ts, src/components/GridAndAirSection.tsx, package.json (hls.js).
+Qué cambió:
+server/hlsEngine.ts genera segmentos reales .ts (H.264 Main yuv420p 30fps + AAC 48kHz stereo, normalizados a targetResolution y targetFps, con ptsOffset y -muxdelay 0 -muxpreload 0) cacheados en lab/hls-cache/ (límite de 160 archivos, máximo 2 procesos FFmpeg concurrentes y deduplicación inFlightEncodes).
+Los archivos subidos a media-uploads/ (/api/media/*) se recortan en el rango exacto [srcIn, srcIn + durationSec] saltando los hiddenRanges y empalmando cortinillas/avails con #EXT-X-DISCONTINUITY y etiquetas SCTE-35. Los activos semilla sin MP4 físico en disco renderizan tarjetas de continuidad consistentes vía drawtext al mismo perfil técnico.
+Se expuso GET /api/hls/segments/:segFile (con soporte HEAD, Content-Length y caché) y cabeceras CORS (Access-Control-Allow-Origin: *) en /api/hls/*.
+El Monitor (Paso 6) consume /api/hls/live.m3u8 con hls.js (y fallback nativo Safari) + refresco del manifest cada 4s.
+Argumento: Evita discrepancias entre la cola lineal compilada y lo que reproduce el player; además permite copiar la URL Master .m3u8 y abrirla directamente desde cualquier reproductor web externo viendo exactamente la copia virtual compilada.
+C. Visibilidad de la Copia Virtual Editada en Toda la UI
+Archivos: src/utils/formatters.ts, src/components/CatalogSection.tsx, src/components/ProgramsAndAdsSection.tsx.
+Qué cambió: Se añadió cálculo unificado de duración efectiva (effectivePlayable / Editado · Final: MM:SS (Xs)) en la tabla de Ingesta, Videoteca, selector de Paso 2 ([Editado] ...), marcador y Armador de Programas (Paso 4).
+Argumento: Aclara al operador por qué un clip de 56s pasa a durar menos (al restar hiddenRanges) o suma tiempo de pauta (ad_avail), y por qué la cola aplanada divide el archivo en fragmentos secuenciales alrededor de esos cortes.
+D. Zona Horaria Maestra del Canal + Inspector de Hora del Servidor
+Archivos: src/utils/channelClock.ts (nuevo), src/types/playout.ts, server/playoutStore.ts, server/hlsEngine.ts, server.ts, src/App.tsx, src/components/GridAndAirSection.tsx, src/components/SystemAndBackupsSection.tsx.
+Qué cambió:
+Se creó getChannelClockParts() (basado en Intl.DateTimeFormat, sin dependencias externas) compartido entre backend y frontend.
+MetadataConfig incorpora channelTimezone (sincronizado con epgConfig.timezone y XMLTV YYYYMMDDHHMMSS ±HHMM) y showServerClock.
+App.tsx autodetecta la zona del navegador en el primer arranque si channelTimezone no existe aún; actualmente está persistido en America/Los_Angeles (UTC-08:00).
+En Ajustes del Engine se añadió la sección Zona Horaria Maestra y Reloj del Servidor con selector IANA, botones rápidos (Usar Mi Zona / Usar Zona del Servidor), panel Ver Hora del Servidor y opción Fijar en Barra/Monitor, alimentado por serverInfo y GET /api/system/clock.
+Argumento: Garantiza que cabecera, parrilla, línea azul "Ahora", tabla PLAYING NOW, live-now.json, stream .m3u8 y EPG XMLTV corran al unísono, y facilita diagnosticar desfases cuando el operador instale la app en su propio servidor Linux/VPS.
+3. Bugs Encontrados y Soluciones Aplicadas
+#	Bug detectado	Causa raíz	Solución aplicada
+1	Pérdida aparente de ediciones en ANSELHER DEMOREEL 3 al recargar	lab/cues.json quedó desfasado respecto al último guardado mientras el sidecar vod-lab/anselher-demoreel-3/meta.json sí conservaba nonDestructiveCues más recientes; además el selector del Paso 2 volvía siempre al primer clip al cambiar de pestaña.	Se implementó reconcileCuesFromSidecars() en server/playoutStore.ts (prioriza el timestamp updatedAt más reciente entre cues.json y meta.json), persistencia de markerAssetId en sessionStorage, indicador Guardado ✓ / Cambios sin guardar y auto-guardado al pulsar Siguiente en CatalogSection.tsx.
+2	+ Nuevo Programa en Paso 4 volvía al primer programa (Especial Documental)	El <select> de contenedores en ProgramsAndAdsSection.tsx estaba vinculado a selectedProgramId; al crear un borrador nuevo (draftProgram sin existir aún en state.programs), el useEffect o fallback devolvía state.programs[0].	Se añadió la opción explícita __new__ cuando el borrador aún no se guarda en disco (!state.programs.some(...)), manteniendo activo el programa nuevo en edición hasta guardarlo.
+3	Monitor (Paso 6) no reproducía la copia virtual y mostraba tramos ocultos/estáticos	El <video> no consumía un stream HLS segmentado de la cola compilada sino una vista/reproducción desconectada de schedule.queue.	Se conectó el Monitor y /api/hls/live.m3u8 al motor real server/hlsEngine.ts + hls.js, asegurando que tanto el preview como el link público emitan exactamente los tramos visibles y cortes compilados.
+4	Player saltaba entre varios programas distintos dentro del mismo bloque horario	El navegador calculaba la tabla y reloj en hora local (-08:00, p. ej. 14:18), donde tocaba un bloque continuo de 26m, mientras hlsEngine.ts y computeLiveNowState usaban new Date().getHours() del contenedor (UTC, 22:18, 8h adelante), coincidiendo justo con el cambio de programa + bumper + spot + promo + slate.	Se centralizó todo cálculo horario en getChannelClockParts(metadataConfig.channelTimezone) tanto en backend (hlsEngine.ts, computeLiveNowState, buildEpgXml) como en frontend (App.tsx, GridAndAirSection.tsx, SystemAndBackupsSection.tsx), recargando el player si cambia la zona horaria.
+5	npm run lint (tsc --noEmit) fallaba con errores TS1490: File appears to be binary	TypeScript incluía por defecto **/*.ts, intentando compilar los segmentos de video MPEG-TS guardados en lab/hls-cache/*.ts.	Se agregaron "lab", "media-uploads" y "vod-lab" al arreglo "exclude" de tsconfig.json.
+4. Guía Rápida para el Próximo Desarrollador
+Estructura clave
+server.ts: Servidor Express + montaje de Vite (dev) o dist/ (prod). Rutas principales:
+/api/workspace, /api/system/clock, /api/compile
+/api/media/upload-chunk, /api/media/ingest, /api/media/rename, /api/media/:fileName (con soporte Range 206)
+/api/cues/:assetId, /api/programs, /api/avails, /api/grid, /api/contingency, /api/engine/settings, /api/project/rename
+/api/ad-connector/config, /api/ad-connector/test-decision, /api/migration/ad-bundle
+/api/hls/live.m3u8, /api/hls/segments/:segFile, /api/hls/epg.xml
+server/playoutStore.ts: Estado flat-file en lab/, compilación determinista de 24h (compileLinearSchedule), backups/checkpoints y generación XMLTV.
+server/hlsEngine.ts: Sliding window HLS en vivo, caché de segmentos en lab/hls-cache/, pre-warming de los próximos segmentos y transcodificación FFmpeg bajo demanda.
+src/utils/channelClock.ts: Utilidad única de zona horaria (Intl.DateTimeFormat) compartida por servidor y cliente.
+src/components/: CatalogSection.tsx (Pasos 1–2 y Videoteca), ProgramsAndAdsSection.tsx (Pasos 3–4 y Conector), GridAndAirSection.tsx (Pasos 5–6 y Contingencia), SystemAndBackupsSection.tsx (Ajustes, Backups/As-Run, Inspector JSON).
+Requisitos del entorno y verificación
+Binarios requeridos en el SO: ffmpeg y ffprobe disponibles en PATH (probado con FFmpeg 4.4.2 con libx264, aac y filtro drawtext).
+Scripts: npm run dev (tsx server.ts), npm run lint (tsc --noEmit), npm run build (vite build), npm start (node server.ts).
+Deuda técnica y próximos pasos recomendados
+Reemplazar lab/*.json por base de datos o locking si crece la concurrencia: Actualmente todas las escrituras son síncronas en archivos JSON; suficiente para un operador único, pero conviene mutex o SQLite/Postgres si hay múltiples operadores simultáneos.
+Pre-empaquetado / caché persistente de VODs largos: Hoy hlsEngine.ts genera segmentos de 4s bajo demanda con MAX_CACHED_SEGMENTS = 160 en lab/hls-cache/. Conviene añadir un worker de pre-transcodificación de masters largos para evitar latencia en el primer arranque de un bloque con mucho bitrate.
+Subida real para los activos semilla: Varios ítems demo en lab/sources.json apuntan a rutas /vod-lab/.../master.mp4 sin archivo en media-uploads/, por lo que FFmpeg genera placas informativas hasta que sean reemplazados por MP4 reales vía Ingesta.
+Control de ciclo de vida en hls-cache al cambiar perfil técnico: buildSegmentKey incluye resolución, FPS, duración, ptsOffset y ruta, evitando colisiones tras cambiar ajustes, pero conviene limpiar lab/hls-cache/ periódicamente si se cambia de perfil frecuentemente en producción.
+Integración del Ad Server externo: El contrato está listo (POST /ad-decision en ExternalAdConnectorConfig); falta conectar el servicio comercial definitivo y validar en enqueueAvailContinuity (actualmente probado en testExternalAdDecision) la inyección dinámica de spots externos en tiempo real por cada corte si se elige modo API en lugar de SSAI passthrough.

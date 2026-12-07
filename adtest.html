@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Prueba arranque anuncio</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; background:#0b1020; color:#e8eefc; margin:0; padding:16px; }
+  video { width: 480px; max-width: 100%; background:#000; }
+  pre { background:#111a33; padding:12px; border-radius:8px; white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<h3>Arranque del anuncio (hls.js)</h3>
+<video id="v" muted playsinline autoplay></video>
+<pre id="out">cargando…</pre>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+<script>
+const URL_AD = 'https://vod.mitv.stream/tandas/tanda-mwmhxfrc/master.m3u8';
+const t0 = performance.now();
+const out = document.getElementById('out');
+const v = document.getElementById('v');
+const lineas = [];
+function log(s) {
+  const ms = (performance.now() - t0).toFixed(0);
+  lineas.push(ms + ' ms  ' + s);
+  out.textContent = lineas.join('\n');
+  window.__adTest = lineas.slice();
+}
+log('inicio');
+const hls = new Hls({ startLevel: 0, capLevelToPlayerSize: true, maxBufferLength: 60, liveSyncDurationCount: 2 });
+hls.on(Hls.Events.MANIFEST_LOADED, () => log('manifest cargado'));
+hls.on(Hls.Events.MANIFEST_PARSED, () => { log('manifest parseado'); v.play().catch(e => log('play rechazado: ' + e.name)); });
+hls.on(Hls.Events.FRAG_LOADED, (e, d) => log('fragmento cargado sn=' + d.frag.sn));
+hls.on(Hls.Events.LEVEL_LOADED, () => log('nivel cargado'));
+hls.attachMedia(v);
+hls.loadSource(URL_AD);
+v.addEventListener('loadedmetadata', () => log('metadata (dur=' + v.duration.toFixed(1) + ')'));
+v.addEventListener('canplay', () => log('canplay'));
+v.addEventListener('playing', () => log('PLAYING t=' + v.currentTime.toFixed(2)));
+v.addEventListener('timeupdate', () => { if (v.currentTime > 0.15 && !window.__primerFrame) { window.__primerFrame = true; log('primer frame t=' + v.currentTime.toFixed(2)); } });
+</script>
+</body>
+</html>

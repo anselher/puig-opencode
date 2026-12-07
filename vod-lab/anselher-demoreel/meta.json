@@ -1,0 +1,39 @@
+{
+  "id": "asset-c729983d",
+  "slug": "anselher-demoreel",
+  "title": "ANSELHER DEMOREEL",
+  "kind": "program",
+  "category": "Variedades y Cultura",
+  "tags": [
+    "Cultura",
+    "Estreno"
+  ],
+  "rating": "TV-PG",
+  "durationSec": 56,
+  "fileName": "ANSELHER-DEMOREEL-3.mp4",
+  "filePath": "/api/media/anselher-demoreel-3-1796384103413.mp4",
+  "technical": {
+    "videoCodec": "H.264 High@L4.1",
+    "audioCodec": "AAC-LC 48kHz",
+    "resolution": "1280x720",
+    "fps": 30,
+    "frameRateMode": "CFR",
+    "segmentDurationSec": 4
+  },
+  "hls": {
+    "status": "ready",
+    "progressPct": 100,
+    "playlistUrl": "/api/vod-hls/anselher-demoreel/index.m3u8",
+    "segmentsCount": 14,
+    "presegmentedBy": "imported",
+    "masterBackupPath": "/media-masters/anselher-demoreel-3-1796384103413.mp4"
+  },
+  "overrides": null,
+  "nonDestructiveCues": {
+    "assetId": "asset-c729983d",
+    "segments": [],
+    "nodes": [],
+    "updatedAt": "2026-12-04T12:00:04.415Z"
+  },
+  "updatedAt": "2026-12-04T12:00:04.693Z"
+}

@@ -1,0 +1,17 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Artefactos de ejecución del laboratorio (se regeneran solos)
+lab/hls-cache/
+lab/**/.tmp-*
+lab/*.tmp
+*.tmp
+
+# Segmentos HLS generados por el presegmentador; se reconstruyen desde el master
+vod-lab/*/hls/*.ts

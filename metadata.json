@@ -1,0 +1,6 @@
+{
+  "name": "Margarita Channel Playout Lab",
+  "description": "Sistema operativo de playout lineal, programación FAST, marcador no destructivo de medios, tandas SCTE-35 y compilación HLS sobre persistencia JSON.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
