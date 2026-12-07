@@ -926,6 +926,38 @@ async function startServer(): Promise<void> {
     res.send(m3u8);
   });
 
+  // Precalentado por delante del borde vivo: cada 3 s se construye la ventana
+  // como si fuera 24 s más tarde y se generan los .ts que el reproductor pedirá
+  // en ~20 s. Sin esto, un spot cuya rejilla de origen no es de 4 s se
+  // transcodifica justo cuando el player lo pide (~4,5 s de CPU por 4 s de
+  // vídeo) y la imagen se queda congelada unos instantes al entrar la tanda.
+  const LIVE_WARM_INTERVAL_MS = 3000;
+  const LIVE_WARM_LOOKAHEAD_MS = 24000;
+  setInterval(() => {
+    const warmStartedAt = Date.now();
+    try {
+      const state = getWorkspaceState();
+      const stateMs = Date.now() - warmStartedAt;
+      buildHlsManifest(
+        state.schedule,
+        state.loop,
+        state.metadataConfig,
+        state.slateInfo,
+        state.sources,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true }
+      );
+      if (process.env.PUIG_DEBUG_ENC === '1') {
+        console.log(`[warm] state=${stateMs}ms total=${Date.now() - warmStartedAt}ms`);
+      }
+    } catch {
+      // El precalentado nunca debe tumbar el servidor.
+    }
+  }, LIVE_WARM_INTERVAL_MS).unref();
+
   app.head('/api/hls/segments/:segFile', async (req, res) => {
     try {
       const segWork = getOrEncodeHlsSegment(req.params.segFile);
@@ -944,6 +976,9 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/hls/segments/:segFile', async (req, res) => {
+    const debugEnc = process.env.PUIG_DEBUG_ENC === '1';
+    const reqAt = Date.now();
+    if (debugEnc) console.log(`[req] ${reqAt} ${req.params.segFile}`);
     try {
       const segWork = getOrEncodeHlsSegment(req.params.segFile);
       if (!segWork) {
@@ -951,10 +986,14 @@ async function startServer(): Promise<void> {
         return;
       }
       const buf = await segWork;
+      if (debugEnc) {
+        console.log(`[got] ${Date.now() - reqAt}ms ${req.params.segFile} ${buf.length}b`);
+      }
       res.setHeader('Content-Type', 'video/mp2t');
       res.setHeader('Content-Length', String(buf.length));
       res.setHeader('Cache-Control', 'public, max-age=300');
       res.send(buf);
+      if (debugEnc) console.log(`[sent] ${Date.now() - reqAt}ms ${req.params.segFile}`);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

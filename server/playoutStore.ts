@@ -921,7 +921,8 @@ export function buildHlsManifest(
     title: string;
     durationSec: number;
     unavailable: boolean;
-  }) => void
+  }) => void,
+  opts?: { nowMsOverride?: number; warmAhead?: boolean }
 ): string {
   const resolvedSources = (
     sources ?? readJson<MediaAsset[]>(resolveConfinedPath(LAB_DIR, 'sources.json'), [])
@@ -936,6 +937,8 @@ export function buildHlsManifest(
     adConnector,
     onItemAired,
     onLoopItemAired,
+    nowMsOverride: opts?.nowMsOverride,
+    warmAhead: opts?.warmAhead,
   });
 }
 

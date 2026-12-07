@@ -68,30 +68,46 @@ const remoteManifestCache = new Map<
 >();
 
 let activeFfmpegCount = 0;
-const ffmpegWaiters: Array<() => void> = [];
+interface FfmpegWaiter {
+  prio: number;
+  seq: number;
+  start: () => void;
+}
+const ffmpegWaiters: FfmpegWaiter[] = [];
+let ffmpegWaiterSeq = 0;
 
 function ensureCacheDirs(): void {
   if (!fs.existsSync(HLS_CACHE_DIR)) fs.mkdirSync(HLS_CACHE_DIR, { recursive: true });
   if (!fs.existsSync(HLS_SPECS_DIR)) fs.mkdirSync(HLS_SPECS_DIR, { recursive: true });
 }
 
-function acquireFfmpegSlot(): Promise<void> {
+/**
+ * Semáforo de ffmpeg con prioridad: 0 = lo que pide el reproductor, 1 = trabajo
+ * de precalentado. Sin esto, un precalentado en curso retrasaba 2-4 s el
+ * segmento que el player necesitaba justo en ese momento y se veía el tirón.
+ */
+function acquireFfmpegSlot(priority = 0): Promise<void> {
   if (activeFfmpegCount < MAX_CONCURRENT_FFMPEG) {
     activeFfmpegCount++;
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    ffmpegWaiters.push(() => {
-      activeFfmpegCount++;
-      resolve();
+    ffmpegWaiters.push({
+      prio: priority,
+      seq: ffmpegWaiterSeq++,
+      start: () => {
+        activeFfmpegCount++;
+        resolve();
+      },
     });
+    ffmpegWaiters.sort((a, b) => a.prio - b.prio || a.seq - b.seq);
   });
 }
 
 function releaseFfmpegSlot(): void {
   activeFfmpegCount = Math.max(0, activeFfmpegCount - 1);
   const next = ffmpegWaiters.shift();
-  if (next) next();
+  if (next) next.start();
 }
 
 export function clearHlsCache(): void {
@@ -170,6 +186,55 @@ function isVodLibraryUrl(rawUrl: string | null | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Deriva el slug de videoteca a partir de una URL del servidor VOD
+ * (http://host:9000/<slug>/index.m3u8 -> <slug>). Los spots se añaden al
+ * catálogo como URL externa sin slug; sin esto no se podían leer en sitio y
+ * cada segmento se re-codificaba en 720p (~4,5 s de CPU por 4 s de vídeo).
+ */
+function resolveVodLibrarySlug(rawUrl: string | null | undefined): string | null {
+  if (!isVodLibraryUrl(rawUrl)) return null;
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    const parts = parsed.pathname.split('/').filter(Boolean).map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    });
+    if (parts.length > 0 && /\.[A-Za-z0-9]+$/.test(parts[parts.length - 1])) parts.pop();
+    const slug = parts[parts.length - 1];
+    if (!slug) return null;
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,120}$/.test(slug) || slug.includes('..')) return null;
+    return slug;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Devuelve el slug de videoteca que REALMENTE existe en disco y su manifiesto.
+ * El catálogo puede guardar el slug con otra capitalización que la carpeta
+ * (`bumper_mitv_15s_720p` vs `Bumper_mitv_15s_720p`) y en Linux eso basta para
+ * que no se encuentre: el clip acabaría transcodificándose desde la URL. La URL
+ * de la videoteca respeta el nombre real, así que se prueba primero.
+ */
+function resolveLibraryHls(
+  assetSlug: string | null | undefined,
+  ...urls: Array<string | null | undefined>
+): { slug: string; parsed: ParsedVodHlsManifest } | null {
+  const urlSlug = urls.map((u) => resolveVodLibrarySlug(u)).find(Boolean) ?? null;
+  const seen = new Set<string>();
+  for (const candidate of [urlSlug, assetSlug ?? null]) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const parsed = parseVodHlsManifest(candidate);
+    if (parsed) return { slug: candidate, parsed };
+  }
+  return null;
 }
 
 const TRUSTED_MEDIA_ORIGINS = new Set(
@@ -735,6 +800,7 @@ function hasAudioStream(filePath: string): Promise<boolean> {
 }
 
 function runFfmpegToFile(args: string[], outPath: string, timeoutMs = 20000): Promise<void> {
+  const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
@@ -758,6 +824,10 @@ function runFfmpegToFile(args: string[], outPath: string, timeoutMs = 20000): Pr
 
     proc.on('close', (code) => {
       clearTimeout(timer);
+      if (process.env.PUIG_DEBUG_ENC === '1') {
+        const mode = args.includes('copy') ? 'copy' : 'trans';
+        console.log(`[ff] ${mode} ${Date.now() - startedAt}ms code=${code} out=${path.basename(outPath)}`);
+      }
       if (code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
         resolve();
       } else {
@@ -767,14 +837,19 @@ function runFfmpegToFile(args: string[], outPath: string, timeoutMs = 20000): Pr
   });
 }
 
-async function encodeSegmentBuffer(spec: SegmentEncodeSpec): Promise<Buffer> {
+async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promise<Buffer> {
   ensureCacheDirs();
   const cachedTsPath = path.join(HLS_CACHE_DIR, spec.segFile);
   if (fs.existsSync(cachedTsPath) && fs.statSync(cachedTsPath).size > 0) {
     return fs.readFileSync(cachedTsPath);
   }
 
-  await acquireFfmpegSlot();
+  const requestStartedAt = Date.now();
+  await acquireFfmpegSlot(priority);
+  const slotWaitMs = Date.now() - requestStartedAt;
+  if (process.env.PUIG_DEBUG_ENC === '1' && slotWaitMs > 120) {
+    console.log(`[slot] wait=${slotWaitMs}ms prio=${priority} ${spec.segFile}`);
+  }
   try {
     if (fs.existsSync(cachedTsPath) && fs.statSync(cachedTsPath).size > 0) {
       return fs.readFileSync(cachedTsPath);
@@ -787,7 +862,7 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec): Promise<Buffer> {
     const vsync = spec.rateMode === 'CFR' ? 'cfr' : 'vfr';
     const scaleChain = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,fps=${fps},setsar=1`;
 
-    const encodeCommonArgs = [
+    const makeEncodeCommonArgs = (outPath: string, offset: string) => [
       '-c:v', 'libx264',
       '-profile:v', 'main',
       '-level', '4.0',
@@ -804,10 +879,11 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec): Promise<Buffer> {
       '-ac', '2',
       '-muxdelay', '0',
       '-muxpreload', '0',
-      '-output_ts_offset', spec.ptsOffset.toFixed(3),
+      '-output_ts_offset', offset,
       '-f', 'mpegts',
-      tmpOut,
+      outPath,
     ];
+    const encodeCommonArgs = makeEncodeCommonArgs(tmpOut, spec.ptsOffset.toFixed(3));
 
     const mediaSource = spec.localFilePath || spec.externalMediaUrl;
     let encodedFromMedia = false;
@@ -990,27 +1066,92 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec): Promise<Buffer> {
         'setsar=1',
       ].join(',');
 
-      const slateArgsWithText = [
-        '-y',
-        '-hide_banner',
-        '-loglevel', 'error',
-        '-f', 'lavfi',
-        '-i', `color=c=#0F172A:s=${width}x${height}:r=${fps}:d=${spec.durationSec.toFixed(3)}`,
-        '-f', 'lavfi',
-        '-i', `anullsrc=channel_layout=stereo:sample_rate=48000`,
-        '-t', spec.durationSec.toFixed(3),
-        '-vf', drawVf,
-        '-map', '0:v:0',
-        '-map', '1:a:0',
-        ...encodeCommonArgs,
-      ];
+      // La tarjeta es idéntica para todos los buckets (solo cambia el PTS) y
+      // drawtext cuesta ~3 s por segmento de 4 s en este equipo. Se renderiza
+      // UNA vez y cada segmento se obtiene con una copia de flujo que reescribe
+      // el PTS (~0,05 s). Sin esto, un día en continuidad quema medio núcleo.
+      const graphicsDir = path.join(HLS_CACHE_DIR, 'graphics');
+      const graphicsKey = crypto
+        .createHash('sha1')
+        .update(
+          JSON.stringify([
+            spec.title,
+            spec.badge,
+            spec.channelName,
+            accentColor,
+            width,
+            height,
+            fps,
+            spec.durationSec.toFixed(3),
+            spec.inSecLabel,
+            spec.outSecLabel,
+          ])
+        )
+        .digest('hex')
+        .slice(0, 16);
+      const graphicsPath = path.join(graphicsDir, `card_${graphicsKey}.ts`);
 
-      try {
-        await runFfmpegToFile(slateArgsWithText, tmpOut);
-      } catch {
-        if (fs.existsSync(tmpOut)) {
-          try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+      const remuxCard = async (): Promise<boolean> => {
+        if (!fs.existsSync(graphicsPath) || fs.statSync(graphicsPath).size === 0) return false;
+        try {
+          await runFfmpegToFile(
+            [
+              '-y',
+              '-hide_banner',
+              '-loglevel', 'error',
+              '-copyts',
+              '-start_at_zero',
+              '-i', graphicsPath,
+              '-t', spec.durationSec.toFixed(3),
+              '-c', 'copy',
+              '-muxdelay', '0',
+              '-muxpreload', '0',
+              '-output_ts_offset', spec.ptsOffset.toFixed(3),
+              '-f', 'mpegts',
+              tmpOut,
+            ],
+            tmpOut,
+            10000
+          );
+          return true;
+        } catch {
+          if (fs.existsSync(tmpOut)) {
+            try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+          }
+          return false;
         }
+      };
+
+      let cardReady = await remuxCard();
+      if (!cardReady) {
+        if (!fs.existsSync(graphicsDir)) fs.mkdirSync(graphicsDir, { recursive: true });
+        const cardTmp = path.join(graphicsDir, `.card-${process.pid}-${Date.now()}.ts`);
+        const cardArgs = [
+          '-y',
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-f', 'lavfi',
+          '-i', `color=c=#0F172A:s=${width}x${height}:r=${fps}:d=${spec.durationSec.toFixed(3)}`,
+          '-f', 'lavfi',
+          '-i', `anullsrc=channel_layout=stereo:sample_rate=48000`,
+          '-t', spec.durationSec.toFixed(3),
+          '-vf', drawVf,
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+          ...makeEncodeCommonArgs(cardTmp, '0'),
+        ];
+        try {
+          await runFfmpegToFile(cardArgs, cardTmp, 30000);
+          fs.renameSync(cardTmp, graphicsPath);
+          cardReady = await remuxCard();
+        } catch {
+          if (fs.existsSync(cardTmp)) {
+            try { fs.unlinkSync(cardTmp); } catch { /* ignore */ }
+          }
+        }
+      }
+
+      if (!cardReady) {
         // Guaranteed fallback without drawtext in case fontconfig isn't present
         const safeArgs = [
           '-y',
@@ -1313,7 +1454,7 @@ function registerSegmentSpec(rawSpec: Omit<SegmentEncodeSpec, 'segFile'>): strin
   return segFile;
 }
 
-export function getOrEncodeHlsSegment(segFile: string): Promise<Buffer> | null {
+export function getOrEncodeHlsSegment(segFile: string, priority = 0): Promise<Buffer> | null {
   const cleanName = path.basename(segFile);
   if (!/^seg_[a-f0-9]{16,32}\.ts$/.test(cleanName)) {
     return null;
@@ -1341,22 +1482,35 @@ export function getOrEncodeHlsSegment(segFile: string): Promise<Buffer> | null {
   const existing = inFlightEncodes.get(cleanName);
   if (existing) return existing;
 
-  const work = encodeSegmentBuffer(spec).finally(() => {
+  const work = encodeSegmentBuffer(spec, priority).finally(() => {
     inFlightEncodes.delete(cleanName);
   });
   inFlightEncodes.set(cleanName, work);
+  if (process.env.PUIG_DEBUG_ENC === '1' && priority === 0) {
+    const startedAt = Date.now();
+    work
+      .then(() => console.log(`[live] total=${Date.now() - startedAt}ms ${cleanName}`))
+      .catch(() => {});
+  }
   return work;
 }
 
-function prewarmSegments(segFiles: string[]): void {
+function prewarmSegments(segFiles: string[], warmAhead = false): void {
   // Los últimos son los que el reproductor pedirá a continuación (el vivo
   // avanza hacia el final de la ventana). Precalentar los primeros solo
   // calentaba segmentos ya emitidos y el vivo seguía llegando en frío.
-  for (const segFile of segFiles.slice(-3)) {
+  // warmAhead: el llamador construyó la ventana con un reloj adelantado, así
+  // que solo interesan los segmentos cuyo PTS todavía no llegó (el resto ya se
+  // emitió y ocupa la caché sin necesidad).
+  const nowSec = Date.now() / 1000;
+  const targets = warmAhead
+    ? segFiles.filter((f) => (segmentSpecMemory.get(f)?.ptsOffset ?? 0) > nowSec + 1)
+    : segFiles.slice(-3);
+  for (const segFile of targets) {
     const cachedTsPath = path.join(HLS_CACHE_DIR, segFile);
     if (fs.existsSync(cachedTsPath)) continue;
     if (inFlightEncodes.has(segFile)) continue;
-    const p = getOrEncodeHlsSegment(segFile);
+    const p = getOrEncodeHlsSegment(segFile, warmAhead ? 1 : 0);
     if (p) p.catch(() => {});
   }
 }
@@ -1460,6 +1614,10 @@ export function buildLiveHlsManifest(params: {
     durationSec: number;
     unavailable: boolean;
   }) => void;
+  /** Construye la ventana como si fuera otra hora (precalentado por delante). */
+  nowMsOverride?: number;
+  /** Precalienta todos los segmentos futuros, no solo el borde. */
+  warmAhead?: boolean;
 }): string {
   const {
     schedule,
@@ -1479,7 +1637,7 @@ export function buildLiveHlsManifest(params: {
   const targetFps = metadataConfig.targetFps || 30;
   const rateMode: 'CFR' | 'VFR' = metadataConfig.targetFrameRateMode || 'CFR';
 
-  const nowDate = new Date();
+  const nowDate = new Date(params.nowMsOverride ?? Date.now());
   const clock = getChannelClockParts(metadataConfig.channelTimezone, nowDate);
   const absEpochSec = Math.floor(nowDate.getTime() / 1000);
   const currentBucket = Math.floor(absEpochSec / segDur);
@@ -1563,7 +1721,11 @@ export function buildLiveHlsManifest(params: {
           : isRemoteHttpUrl(asset?.mediaUrl)
             ? asset!.mediaUrl!
             : null;
-      const vodHls = asset && !assetUnavailable ? parseVodHlsManifest(asset.slug) : null;
+      const library = assetUnavailable
+        ? null
+        : resolveLibraryHls(asset?.slug, assetRemoteUrl);
+      const vodHls = library?.parsed ?? null;
+      const librarySlug = library?.slug ?? null;
       const useLocalVod = Boolean(vodHls && assetRemoteUrl && isVodLibraryUrl(assetRemoteUrl));
       const specExternalUrl = useLocalVod ? null : assetRemoteUrl;
       const localFile = assetUnavailable || specExternalUrl
@@ -1591,7 +1753,7 @@ export function buildLiveHlsManifest(params: {
         srcStartSec: itemOffset,
         localFilePath: specExternalUrl ? null : localFile,
         externalMediaUrl: specExternalUrl,
-        assetSlug: specExternalUrl ? null : (asset?.slug ?? null),
+        assetSlug: specExternalUrl ? null : (librarySlug ?? asset?.slug ?? null),
         hlsPresegmentedBy: specExternalUrl ? null : (asset?.hlsPresegmentedBy ?? (vodHls ? 'auto' : null)),
         inSecLabel: itemOffset,
         outSecLabel: itemOffset + segDuration,
@@ -1601,7 +1763,7 @@ export function buildLiveHlsManifest(params: {
       lines.push(`/api/hls/segments/${segFile}`);
     }
 
-    prewarmSegments(createdSegFiles);
+    prewarmSegments(createdSegFiles, params.warmAhead);
     return lines.join('\n');
   }
 
@@ -1629,7 +1791,7 @@ export function buildLiveHlsManifest(params: {
       lines.push(`#EXTINF:${segDur.toFixed(3)},${slateInfo.title}`);
       lines.push(`/api/hls/segments/${segFile}`);
     }
-    prewarmSegments(createdSegFiles);
+    prewarmSegments(createdSegFiles, params.warmAhead);
     return lines.join('\n');
   }
 
@@ -1789,7 +1951,12 @@ export function buildLiveHlsManifest(params: {
       // Imported videoteca assets keep their HLS link in the catalog, but the files
       // live on this same server. Read them in place so the segment can be stream-copied
       // (zero decode cost) instead of re-encoded in real time on a 2-core Celeron.
-      const vodHls = asset && !assetUnavailable ? parseVodHlsManifest(asset.slug) : null;
+      // Also derives the folder name for clips added as a bare :9000 URL (spots).
+      const library = assetUnavailable
+        ? null
+        : resolveLibraryHls(asset?.slug, externalUrl, assetRemoteUrl);
+      const vodHls = library?.parsed ?? null;
+      const librarySlug = library?.slug ?? null;
       const useLocalVod = Boolean(vodHls && externalUrl && isVodLibraryUrl(externalUrl));
       const specExternalUrl = useLocalVod ? null : externalUrl;
       const localFile =
@@ -1820,22 +1987,33 @@ export function buildLiveHlsManifest(params: {
       // ítem, imperceptible) y permite remuxear con -c copy.
       let srcStart = srcStartRaw;
       if (vodHls && !specExternalUrl && vodHls.segments.length > 0) {
-        // Solo si el HLS de origen usa la misma rejilla que el bucket (4 s).
-        // Si el origen segmenta a 6 s (spots), alinear por bucket haría saltar
-        // el contenido entre segmentos; en ese caso seguimos con transcode.
-        const sameGrid = Math.abs((vodHls.segmentDurationSec || 0) - segDur) <= 0.1;
+        // Alinear cuando la mayor parte del origen comparte la rejilla del bucket.
+        // El umbral no exige el 100 %: un spot con cola de 2,8 s o 3 s (peganga,
+        // bumper) sigue calificando. Los segmentos que no duran ≈segDur se
+        // descartan al buscar el corte, así que una rejilla fina (1,07 s) no
+        // repite contenido: simplemente no hay candidato y se transcodifica.
+        const alignedSegs = vodHls.segments.filter(
+          (sg) => Math.abs(sg.durationSec - segDur) <= 0.05
+        );
+        const sameGrid = alignedSegs.length / vodHls.segments.length >= 0.6;
         if (sameGrid) {
           let bestStart = -1;
           let bestDist = 2.5;
-          for (const sg of vodHls.segments) {
+          for (const sg of alignedSegs) {
             const d = Math.abs(sg.startSec - srcStartRaw);
             if (d < bestDist) {
               bestDist = d;
               bestStart = sg.startSec;
             }
           }
-          // Nunca adelantar el corte más allá del final del ítem.
-          if (bestStart >= 0 && bestStart < item.outSec - 0.04) {
+          // Nunca adelantar el corte más allá del final del ítem: si la ventana
+          // alineada no cabe completa, el .ts saldría más corto que su EXTINF y
+          // dejaría un hueco. Transcodificar ese único bucket es más seguro.
+          if (
+            bestStart >= 0 &&
+            bestStart < item.outSec - 0.04 &&
+            bestStart + segDuration <= item.outSec + 0.001
+          ) {
             srcStart = Math.round(bestStart * 1000) / 1000;
           }
         }
@@ -1855,7 +2033,7 @@ export function buildLiveHlsManifest(params: {
         srcStartSec: srcStart,
         localFilePath: specExternalUrl ? null : localFile,
         externalMediaUrl: specExternalUrl,
-        assetSlug: specExternalUrl ? null : (asset?.slug ?? null),
+        assetSlug: specExternalUrl ? null : (librarySlug ?? asset?.slug ?? null),
         hlsPresegmentedBy: specExternalUrl ? null : (asset?.hlsPresegmentedBy ?? (vodHls ? 'auto' : null)),
         inSecLabel: srcStart,
         outSecLabel: srcOut,
@@ -1879,6 +2057,6 @@ export function buildLiveHlsManifest(params: {
     }
   }
 
-  prewarmSegments(createdSegFiles);
+  prewarmSegments(createdSegFiles, params.warmAhead);
   return lines.join('\n');
 }
