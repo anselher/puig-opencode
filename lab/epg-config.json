@@ -1,0 +1,10 @@
+{
+  "channelId": "margarita.fast.tv",
+  "displayName": "Margarita Channel HD",
+  "language": "es",
+  "timezone": "America/Caracas",
+  "lookaheadHours": 24,
+  "includeRatings": true,
+  "epgOutputUrl": "/api/hls/epg.xml",
+  "updatedAt": "2026-12-02T10:56:15.820Z"
+}

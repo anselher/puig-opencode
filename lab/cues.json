@@ -1,0 +1,84 @@
+{
+  "asset-doc-patagonia": {
+    "assetId": "asset-doc-patagonia",
+    "segments": [
+      {
+        "id": "seg-pat-1",
+        "label": "Acto I — Fiordos y Glaciares",
+        "inSec": 0,
+        "outSec": 840,
+        "kind": "episode_part",
+        "notes": "Apertura sin corte duro"
+      },
+      {
+        "id": "seg-pat-2",
+        "label": "Acto II — Ruta de Pescadores",
+        "inSec": 840,
+        "outSec": 1740,
+        "kind": "episode_part",
+        "notes": "Bloque central"
+      },
+      {
+        "id": "seg-pat-3",
+        "label": "Acto III — Epílogo Austral",
+        "inSec": 1740,
+        "outSec": 2700,
+        "kind": "epilogue"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "node-pat-1",
+        "atSec": 840,
+        "type": "ad_break",
+        "podId": "pod-prime-90",
+        "durationSec": 90,
+        "scte35EventId": "4101",
+        "note": "Corte comercial acto I -> II"
+      },
+      {
+        "id": "node-pat-2",
+        "atSec": 1740,
+        "type": "ad_break",
+        "podId": "pod-express-60",
+        "durationSec": 60,
+        "scte35EventId": "4102",
+        "note": "Corte comercial acto II -> III"
+      }
+    ],
+    "hiddenRanges": [],
+    "updatedAt": "2026-12-04T12:34:59.850Z"
+  },
+  "asset-mag-cafe-musica": {
+    "assetId": "asset-mag-cafe-musica",
+    "segments": [
+      {
+        "id": "seg-mag-1",
+        "label": "Set Acústico Parte A",
+        "inSec": 0,
+        "outSec": 810,
+        "kind": "episode_part"
+      },
+      {
+        "id": "seg-mag-2",
+        "label": "Entrevista y Tema Final",
+        "inSec": 810,
+        "outSec": 1620,
+        "kind": "episode_part"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "node-mag-1",
+        "atSec": 810,
+        "type": "ad_break",
+        "podId": "pod-express-60",
+        "durationSec": 60,
+        "scte35EventId": "4201",
+        "note": "Pausa intermedia en estudio"
+      }
+    ],
+    "hiddenRanges": [],
+    "updatedAt": "2026-12-04T00:02:41.491Z"
+  }
+}

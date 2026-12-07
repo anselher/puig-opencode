@@ -1,0 +1,19 @@
+{
+  "channelName": "Margarita Channel",
+  "channelSlug": "margarita-channel",
+  "enforceFiveMinBoundaries": true,
+  "overflowPolicy": "trim",
+  "defaultRating": "ATP",
+  "autoFillerAssetId": "asset-slate-margarita",
+  "hlsSegmentDurationSec": 4,
+  "hlsWindowSegments": 12,
+  "targetResolution": "1280x720",
+  "targetFps": 30,
+  "targetFrameRateMode": "CFR",
+  "strictProfileValidation": true,
+  "scte35Enabled": true,
+  "scte35DefaultPreRollSec": 2,
+  "updatedAt": "2026-12-02T11:25:00.000Z",
+  "internalBaseName": "PUIG",
+  "channelTimezone": "America/Caracas"
+}

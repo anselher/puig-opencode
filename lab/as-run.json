@@ -1,0 +1,40 @@
+[
+  {
+    "id": "ar-1796344256946",
+    "timestamp": "2026-12-04T00:30:56.946Z",
+    "eventType": "SCTE35_CUE_OUT",
+    "title": "Ventana Avail Express 60s (SSAI Passthrough Local)",
+    "podId": "pod-express-60",
+    "scteEventId": "4201",
+    "durationSec": 60,
+    "status": "AIRED"
+  },
+  {
+    "id": "ar-101",
+    "timestamp": "2026-12-04T00:02:41.491Z",
+    "eventType": "PROGRAM",
+    "title": "Patagonia Costa Sur — Bloque Estelar",
+    "assetId": "asset-doc-patagonia",
+    "durationSec": 3600,
+    "status": "AIRED"
+  },
+  {
+    "id": "ar-102",
+    "timestamp": "2026-12-04T00:02:41.491Z",
+    "eventType": "SCTE35_CUE_OUT",
+    "title": "Tanda Prime 90s (CUE-OUT)",
+    "podId": "pod-prime-90",
+    "scteEventId": "4101",
+    "durationSec": 90,
+    "status": "AIRED"
+  },
+  {
+    "id": "ar-103",
+    "timestamp": "2026-12-04T00:02:41.491Z",
+    "eventType": "SLATE_FILL",
+    "title": "Slate Continuidad Margarita Channel",
+    "assetId": "asset-slate-margarita",
+    "durationSec": 15,
+    "status": "AIRED"
+  }
+]

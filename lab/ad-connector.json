@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "mode": "ssai_passthrough",
+  "endpointUrl": "",
+  "apiKeyHeader": "",
+  "timeoutMs": 1500,
+  "fallbackPolicy": "local_slate",
+  "ssaiProviderName": "SSAI Passthrough (SCTE-35 In-Band)",
+  "lastTestedAt": "2026-12-04T00:30:56.946Z",
+  "lastTestStatus": "OK",
+  "lastTestMessage": "Señalización SSAI Passthrough OK (MARG-POD-60-01 · 60s).",
+  "updatedAt": "2026-12-04T00:30:56.946Z"
+}
