@@ -2012,6 +2012,15 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
               <div
                 data-pod-track
                 className="relative flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
+                style={{
+                  // Rejilla de la timeline: línea fina cada 4 s (bucket) y más
+                  // marcada cada 30 s, para ver qué cae dentro o fuera de límites.
+                  backgroundImage: `repeating-linear-gradient(to right, rgba(100,116,139,0.5) 0 1px, transparent 1px ${
+                    (30 / podWorkspaceSec) * 100
+                  }%), repeating-linear-gradient(to right, rgba(100,116,139,0.22) 0 1px, transparent 1px ${
+                    (4 / podWorkspaceSec) * 100
+                  }%)`,
+                }}
               >
                 {draftPod.items.map((item) => {
                   const asset = state.sources.find((a) => a.id === item.assetId);
