@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
 import {
   AlignCenter,
   AlignLeft,
@@ -6,6 +7,8 @@ import {
   Image as ImageIcon,
   Loader2,
   MonitorPlay,
+  Pencil,
+  Play,
   Plus,
   RefreshCw,
   Timer,
@@ -119,9 +122,36 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
   const [error, setError] = useState<string | null>(null);
   const [previewSec, setPreviewSec] = useState(0);
   const [bgObjectUrl, setBgObjectUrl] = useState<string | null>(null);
+  // null = modo edición; slug = modo player reproduciendo ese slate.
+  const [playerSlug, setPlayerSlug] = useState<string | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const playerRef = useRef<HTMLVideoElement | null>(null);
+
+  // Player HLS del slate generado (mismo origen: /api/planta/hls/<slug>).
+  useEffect(() => {
+    const video = playerRef.current;
+    if (!playerSlug || !video) return;
+    const src = `/api/planta/hls/${playerSlug}/index.m3u8`;
+    if (Hls.isSupported()) {
+      const hls = new Hls({ enableWorker: true });
+      hls.loadSource(src);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        video.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (data.fatal) setError(data.details || 'Error reproduciendo el slate.');
+      });
+      return () => hls.destroy();
+    }
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = src;
+      video.play().catch(() => {});
+    }
+    return undefined;
+  }, [playerSlug]);
 
   const loadSlates = async () => {
     try {
@@ -221,6 +251,8 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
     try {
       const result = await playoutApi.renderPlantaSlate(draft);
       onNotify?.(`Slate generado: ${result.slug} (${result.segmentCount} segmentos)`);
+      setPlayerSlug(result.slug);
+      setPreviewSec(0);
       await loadSlates();
     } catch (err) {
       setError((err as Error).message);
@@ -577,11 +609,36 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
 
         {/* Tarjeta 3: mesa de trabajo (superior derecha) */}
         <div className={cardCls}>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className={labelCls}>Mesa de trabajo · {CANVAS_W}×{CANVAS_H} · arrastra para mover</span>
-            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-              {draft.elements.length} elementos · {draft.durationSec}s
-            </span>
+            <div className="flex items-center gap-1">
+              <span className="mr-2 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                {draft.elements.length} elementos · {draft.durationSec}s
+              </span>
+              <button
+                type="button"
+                onClick={() => setPlayerSlug(null)}
+                className={`inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[10px] font-semibold ${
+                  playerSlug === null
+                    ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                    : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                }`}
+              >
+                <Pencil className="h-3 w-3" /> Editar
+              </button>
+              <button
+                type="button"
+                disabled={!playerSlug && slates.length === 0}
+                onClick={() => setPlayerSlug((prev) => prev ?? slates[0]?.slug ?? null)}
+                className={`inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[10px] font-semibold disabled:opacity-50 ${
+                  playerSlug !== null
+                    ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                    : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                }`}
+              >
+                <Play className="h-3 w-3" /> Player
+              </button>
+            </div>
           </div>
           <div
             ref={canvasRef}
@@ -597,6 +654,15 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
               dragRef.current = null;
             }}
           >
+            {playerSlug && (
+              <video
+                ref={playerRef}
+                controls
+                autoPlay
+                playsInline
+                className="absolute inset-0 z-10 h-full w-full bg-black"
+              />
+            )}
             {draft.background.kind === 'video' && bgObjectUrl && (
               <video
                 src={bgObjectUrl}
@@ -720,6 +786,13 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
                 {s.slug} · {s.durationSec}s · {s.segmentCount} segs
               </div>
               <div className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">{s.playlistUrl}</div>
+              <button
+                type="button"
+                onClick={() => setPlayerSlug(s.slug)}
+                className="mt-1 inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+              >
+                <Play className="h-3 w-3" /> Ver
+              </button>
             </div>
           ))}
           {slates.length === 0 && (

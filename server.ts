@@ -54,7 +54,7 @@ import {
   getVodHlsDir,
   probeMediaTechnicalMeta,
 } from './server/hlsEngine.ts';
-import { listPlantaSlates, renderPlantaSlate, PLANTA_BG_DIR } from './server/plantaSlates.ts';
+import { listPlantaSlates, renderPlantaSlate, PLANTA_BG_DIR, PLANTA_CONT_DIR } from './server/plantaSlates.ts';
 import type { ServerSystemStats } from './src/types/playout.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1072,6 +1072,27 @@ async function startServer(): Promise<void> {
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
+  });
+
+  // Sirve el HLS de un slate para el player de la UI (mismo origen, sin CORS).
+  app.get('/api/planta/hls/:slug/:fileName', (req, res) => {
+    const slug = path.basename(req.params.slug);
+    const fileName = path.basename(req.params.fileName);
+    if (!/^[a-z0-9-]+$/.test(slug) || !/^(index\.m3u8|seg_\d+\.ts)$/.test(fileName)) {
+      res.status(404).end();
+      return;
+    }
+    const full = path.join(PLANTA_CONT_DIR, slug, fileName);
+    if (!full.startsWith(PLANTA_CONT_DIR + path.sep) || !fs.existsSync(full)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader(
+      'Content-Type',
+      fileName.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp2t'
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    fs.createReadStream(full).pipe(res);
   });
 
   app.use('/api/vod-hls', (req, res, next) => {
