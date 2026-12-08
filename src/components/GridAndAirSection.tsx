@@ -418,6 +418,9 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   // === MONITOR & LIVE CLOCK (Screen 06) ===
   const [nowTick, setNowTick] = useState(() => new Date());
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  // Qué feed se ve en el reproductor del monitor: el normal (con comerciales) o
+  // el limpio que reciben los proveedores (slate en vez de spots).
+  const [feedMode, setFeedMode] = useState<'normal' | 'clean'>('normal');
   const [vuLevel, setVuLevel] = useState(14);
   const hlsVideoRef = useRef<HTMLVideoElement | null>(null);
   const hlsInstanceRef = useRef<Hls | null>(null);
@@ -469,8 +472,8 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
     const videoEl = hlsVideoRef.current;
     if (!videoEl) return;
 
-    const streamUrl = `/api/hls/live.m3u8?v=${encodeURIComponent(
-      `${state.schedule.compiledAt}-${state.loop.active ? 'loop' : 'lin'}-${state.metadataConfig.channelTimezone || ''}-${hlsRetryNonce}`
+    const streamUrl = `${feedMode === 'clean' ? '/api/hls/live-clean.m3u8' : '/api/hls/live.m3u8'}?v=${encodeURIComponent(
+      `${feedMode}-${state.schedule.compiledAt}-${state.loop.active ? 'loop' : 'lin'}-${state.metadataConfig.channelTimezone || ''}-${hlsRetryNonce}`
     )}`;
 
     if (hlsInstanceRef.current) {
@@ -536,6 +539,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
     return undefined;
   }, [
     subTab,
+    feedMode,
     state.schedule.compiledAt,
     state.loop.active,
     state.metadataConfig.channelTimezone,
@@ -2425,6 +2429,36 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                 </button>
               </div>
 
+              {/* Selector de feed: normal (con comerciales) o proveedores (sin comerciales) */}
+              <div className="shrink-0 flex flex-wrap items-center gap-1 border-b border-slate-300 dark:border-[#232D3E] bg-[#E8EDF4] dark:bg-[#121822] px-3 py-1.5 text-[10px] font-semibold">
+                <span className="mr-1 uppercase tracking-wider text-slate-500 dark:text-slate-400">Feed:</span>
+                <button
+                  type="button"
+                  onClick={() => setFeedMode('normal')}
+                  className={`rounded-[3px] border px-2 py-0.5 ${
+                    feedMode === 'normal'
+                      ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  Con comerciales
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedMode('clean')}
+                  className={`rounded-[3px] border px-2 py-0.5 ${
+                    feedMode === 'clean'
+                      ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  Proveedores (sin comerciales)
+                </button>
+                <span className="ml-auto font-mono text-[9px] text-slate-500 dark:text-slate-400">
+                  {feedMode === 'clean' ? '/api/hls/live-clean.m3u8' : '/api/hls/live.m3u8'}
+                </span>
+              </div>
+
               <div className="p-3 space-y-2.5 flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden text-xs">
                 {/* Video Preview + ON AIR + VU Meter */}
                 <div className="shrink-0 space-y-1.5">
@@ -2439,7 +2473,11 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                     />
                     <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-1.5 rounded bg-red-700/90 px-2 py-0.5 font-mono text-[10px] font-bold text-white">
                       <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
-                      {state.loop.active ? 'SLATE / LOOP HLS' : 'HLS LIVE · MPEG-TS'}
+                      {state.loop.active
+                        ? 'SLATE / LOOP HLS'
+                        : feedMode === 'clean'
+                          ? 'HLS PROVEEDORES · SIN ADS'
+                          : 'HLS LIVE · MPEG-TS'}
                     </div>
                     <div className="pointer-events-none absolute right-2.5 top-2.5 flex items-center gap-1.5">
                       <span
