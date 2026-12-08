@@ -557,7 +557,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const seekFromRulerEvent = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    seekPodTo(frac * draftPod.targetDurationSec);
+    seekPodTo(frac * podWorkspaceSec);
   };
 
   // Guarda en orden de posición y recortado al objetivo: lo que quede más allá
