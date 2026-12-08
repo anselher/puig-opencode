@@ -424,6 +424,29 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   const [hlsStatus, setHlsStatus] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
   const [hlsError, setHlsError] = useState<string | null>(null);
   const [hlsRetryNonce, setHlsRetryNonce] = useState(0);
+  // El manifiesto vivo avanza cada segDur: se pide aparte del workspace para que
+  // el fragmento .m3u8 se refresque solo aunque no haya ninguna accion del usuario.
+  const [manifestPreview, setManifestPreview] = useState<string>(state.hlsManifestPreview);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadPreview = async () => {
+      try {
+        const res = await fetch('/api/hls/live.m3u8', { cache: 'no-store' });
+        if (!res.ok) return;
+        const text = await res.text();
+        if (!cancelled) setManifestPreview(text);
+      } catch {
+        // sin red: se conserva el ultimo fragmento
+      }
+    };
+    void loadPreview();
+    const timer = window.setInterval(loadPreview, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     const t = window.setInterval(() => {
@@ -2474,7 +2497,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                     Fragmento Manifest .m3u8 en Vivo (Auto-Refresh):
                   </div>
                   <pre className="flex-1 min-h-0 overflow-auto rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-white dark:bg-[#080B10] p-2.5 font-mono text-[10px] leading-relaxed text-slate-900 dark:text-slate-100">
-                    {state.hlsManifestPreview}
+                    {manifestPreview}
                   </pre>
                 </div>
               </div>
