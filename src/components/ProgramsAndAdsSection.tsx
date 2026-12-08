@@ -1358,17 +1358,22 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 onChange={(e) => setDraftPod((p) => ({ ...p, name: e.target.value }))}
                 className="rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 text-xs font-medium text-slate-900 dark:text-slate-100"
               />
-              <select
+              <input
+                type="number"
+                min={4}
+                max={3600}
+                step={1}
                 value={draftPod.targetDurationSec}
-                onChange={(e) => setDraftPod((p) => ({ ...p, targetDurationSec: Number(e.target.value) }))}
-                className="rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums"
-              >
-                {[30, 60, 90, 120, 180].map((sec) => (
-                  <option key={sec} value={sec}>
-                    {formatDuration(sec)} ({sec}s)
-                  </option>
-                ))}
-              </select>
+                onChange={(e) =>
+                  setDraftPod((p) => ({
+                    ...p,
+                    targetDurationSec: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                  }))
+                }
+                title="Duracion objetivo de la tanda en segundos"
+                className="w-20 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums"
+              />
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">seg</span>
             </div>
             <div className="flex items-center gap-2">
               <button
