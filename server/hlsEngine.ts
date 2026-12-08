@@ -48,6 +48,13 @@ export interface SegmentEncodeSpec {
   hlsPresegmentedBy?: 'auto' | 'imported' | null;
   inSecLabel: number;
   outSecLabel: number;
+  /**
+   * El segmento se sirve tal cual desde el HLS origen (localFilePath), sin
+   * ffmpeg. Solo se usa cuando el bucket completo coincide con un segmento
+   * entero del clip; el PTS es el del origen y el manifiesto lleva
+   * EXT-X-PROGRAM-DATE-TIME por segmento para anclarlo al reloj del canal.
+   */
+  serveDirect?: boolean;
 }
 
 interface ExternalAdCacheEntry {
@@ -1204,6 +1211,7 @@ function buildSegmentKey(spec: Omit<SegmentEncodeSpec, 'segFile'>): string {
         spec.hlsPresegmentedBy || '',
         spec.localFilePath || '',
         spec.externalMediaUrl || '',
+        spec.serveDirect ? 'direct' : '',
         spec.localFilePath ? '' : spec.title,
         spec.localFilePath ? '' : spec.badge,
       ])
@@ -1489,6 +1497,16 @@ export function getOrEncodeHlsSegment(segFile: string, priority = 0): Promise<Bu
   }
   if (!spec) return null;
 
+  // Pase directo: el bucket es un segmento entero del HLS origen. Se entrega el
+  // archivo tal cual (sin ffmpeg, sin caché): cero CPU y cero espera.
+  if (spec.serveDirect && spec.localFilePath) {
+    try {
+      return Promise.resolve(fs.readFileSync(spec.localFilePath));
+    } catch {
+      return null;
+    }
+  }
+
   const existing = inFlightEncodes.get(cleanName);
   if (existing) return existing;
 
@@ -1517,6 +1535,7 @@ function prewarmSegments(segFiles: string[], warmAhead = false): void {
     ? segFiles.filter((f) => (segmentSpecMemory.get(f)?.ptsOffset ?? 0) > nowSec + 1)
     : segFiles.slice(-3);
   for (const segFile of targets) {
+    if (segmentSpecMemory.get(segFile)?.serveDirect) continue;
     const cachedTsPath = path.join(HLS_CACHE_DIR, segFile);
     if (fs.existsSync(cachedTsPath)) continue;
     if (inFlightEncodes.has(segFile)) continue;
@@ -1830,6 +1849,62 @@ export function buildLiveHlsManifest(params: {
   let prevQueueId: string | null = null;
   let openCueEventId: string | null = null;
 
+  // === Pase directo (opcional, PUIG_LIVE_PASSTHROUGH=1) ===
+  // Cuando un ítem completo se compone de segmentos enteros del HLS origen, se
+  // sirve el .ts tal cual: sin proceso ffmpeg por segmento. Se decide por ítem
+  // entero para no mezclar dentro del mismo ítem segmentos con PTS del origen y
+  // segmentos rebasados al bucket (eso rompería la continuidad del reproductor).
+  const passThroughEnabled = process.env.PUIG_LIVE_PASSTHROUGH === '1';
+  const passThroughByItem = new Map<string, Map<number, ParsedVodHlsSegment> | null>();
+  const getPassThroughMap = (
+    it: PlayoutQueueItem,
+    gridStart: number,
+    gridEnd: number,
+    vod: ParsedVodHlsManifest | null
+  ): Map<number, ParsedVodHlsSegment> | null => {
+    if (!passThroughEnabled || !vod) return null;
+    const cached = passThroughByItem.get(it.id);
+    if (cached !== undefined) return cached;
+    const firstBucket = Math.ceil((gridStart - 1e-6) / segDur);
+    const lastBucket = Math.floor((gridEnd + 1e-6) / segDur) - 1;
+    let result: Map<number, ParsedVodHlsSegment> | null = new Map();
+    if (lastBucket < firstBucket || lastBucket - firstBucket > 3600) result = null;
+    for (let b = firstBucket; result && b <= lastBucket; b++) {
+      const bucketStart = b * segDur;
+      // La cola parcial del último ítem no puede ser directa (habría que cortar):
+      // se deja al camino con ffmpeg; el salto de PTS queda al final del ítem.
+      if (gridEnd - bucketStart < segDur - 0.001 && b === lastBucket) continue;
+      // Misma posición que usa el motor: inSec + offset dentro del ítem, alineada
+      // al segmento más cercano del origen (tolerancia 2,5 s, igual que el corte).
+      const rawPos = it.inSec + (bucketStart - gridStart);
+      let best: ParsedVodHlsSegment | null = null;
+      let bestDist = 2.5;
+      for (const sg of vod.segments) {
+        const d = Math.abs(sg.startSec - rawPos);
+        if (d < bestDist) {
+          bestDist = d;
+          best = sg;
+        }
+      }
+      if (
+        !best ||
+        Math.abs(best.durationSec - segDur) > 0.05 ||
+        best.startSec >= it.outSec - 0.04 ||
+        best.startSec + segDur > it.outSec + 0.001
+      ) {
+        // Un fallo en el borde es tolerable: ese bucket se queda con ffmpeg y el
+        // salto de PTS queda junto a la discontinuidad del cambio de ítem. Se
+        // tolera el primero y los dos últimos (cola del clip / segmento corto).
+        if (b === firstBucket || b >= lastBucket - 1) continue;
+        result = null;
+        break;
+      }
+      result.set(Math.round((bucketStart - gridStart) / segDur), best);
+    }
+    passThroughByItem.set(it.id, result);
+    return result;
+  };
+
   for (let s = 0; s < windowSegCount; s++) {
     const bucket = mediaSequence + s;
     // El contenido de cada segmento se ancla al mismo reloj absoluto que su PTS y su
@@ -2029,6 +2104,55 @@ export function buildLiveHlsManifest(params: {
         }
       }
       const srcOut = Math.round(Math.min(item.outSec, srcStart + segDuration) * 1000) / 1000;
+
+      // Pase directo: el bucket es exactamente un segmento entero del clip y el
+      // ítem entero es pasable, así que se sirve el .ts del origen sin ffmpeg.
+      const ptMap = getPassThroughMap(item, itemGridStart, itemGridEnd, specExternalUrl ? null : vodHls);
+      const directSeg = ptMap?.get(Math.round(itemOffset / segDur)) ?? null;
+      const canGoDirect = Boolean(
+        directSeg &&
+        !specExternalUrl &&
+        Math.abs(segDuration - segDur) < 0.001 &&
+        Math.abs(srcStart - directSeg.startSec) < 0.002
+      );
+
+      if (directSeg && canGoDirect) {
+        const segFile = registerSegmentSpec({
+          title: activeTitle,
+          badge,
+          accentHex: item.itemType === 'ad_creative' ? '#F59E0B' : '#3B82F6',
+          channelName: metadataConfig.channelName,
+          targetResolution: targetRes,
+          targetFps,
+          rateMode,
+          durationSec: directSeg.durationSec,
+          ptsOffset: Math.round((bucket * segDur + cursorOffsetInWin) * 1000) / 1000,
+          srcStartSec: directSeg.startSec,
+          localFilePath: directSeg.fullPath,
+          externalMediaUrl: null,
+          assetSlug: librarySlug ?? asset?.slug ?? null,
+          hlsPresegmentedBy: asset?.hlsPresegmentedBy ?? 'auto',
+          inSecLabel: directSeg.startSec,
+          outSecLabel: directSeg.endSec,
+          serveDirect: true,
+        });
+        createdSegFiles.push(segFile);
+        // El PTS del segmento es el del origen; el PDT lo ancla al reloj del canal.
+        lines.push(`#EXT-X-PROGRAM-DATE-TIME:${new Date(bucket * segDur * 1000).toISOString()}`);
+        lines.push(
+          `#EXTINF:${directSeg.durationSec.toFixed(3)},[${item.startClock}] ${activeTitle} (directo in=${directSeg.startSec}s)`
+        );
+        lines.push(`/api/hls/segments/${segFile}`);
+        if (item.scte35?.signal === 'CUE-IN' && itemOffset + segDuration >= item.durationSec - 0.03) {
+          lines.push('#EXT-X-CUE-IN');
+          openCueEventId = null;
+        }
+        cursorOffsetInWin = Math.round((cursorOffsetInWin + segDuration) * 1000) / 1000;
+        if (segDur - cursorOffsetInWin >= 0.04 && itemGridEnd <= winStartSecOfDay) {
+          break;
+        }
+        continue;
+      }
 
       const segFile = registerSegmentSpec({
         title: activeTitle,
