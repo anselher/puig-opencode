@@ -9,6 +9,7 @@ import {
   History,
   Layers,
   Menu,
+  MonitorPlay,
   Moon,
   Pencil,
   Radio,
@@ -45,6 +46,7 @@ import { CatalogSection } from './components/CatalogSection';
 import { ProgramsAndAdsSection } from './components/ProgramsAndAdsSection';
 import { GridAndAirSection } from './components/GridAndAirSection';
 import { SystemAndBackupsSection } from './components/SystemAndBackupsSection';
+import SlateEditorSection from './components/SlateEditorSection';
 
 type ScreenId =
   | 'ingest'
@@ -58,7 +60,8 @@ type ScreenId =
   | 'contingency'
   | 'engine'
   | 'backups'
-  | 'inspector';
+  | 'inspector'
+  | 'slates';
 
 // Semáforo para los indicadores de CPU/RAM del panel lateral.
 function severityClass(pct: number | undefined): string {
@@ -81,6 +84,7 @@ const SCREEN_TITLES: Record<ScreenId, string> = {
   engine: 'AJUSTES DEL ENGINE Y RELOJ MAESTRO',
   backups: 'CHECKPOINTS, RESPALDOS Y BITÁCORA AS-RUN',
   inspector: 'EXPLORADOR DE ARCHIVOS JSON (lab/)',
+  slates: 'EDITOR DE SLATES (IMAGEN DE PLANTA)',
 };
 
 export default function App() {
@@ -563,7 +567,11 @@ export default function App() {
       ],
     },
     {
-      groupLabel: '4. Sistema y Respaldos',
+      groupLabel: '4. Imagen de Planta',
+      items: [{ id: 'slates', label: 'Editor de Slates', icon: MonitorPlay }],
+    },
+    {
+      groupLabel: '5. Sistema y Respaldos',
       items: [
         { id: 'engine', label: 'Ajustes del Engine', icon: Sliders },
         { id: 'backups', label: 'Checkpoints y As-Run', icon: History },
@@ -1005,6 +1013,8 @@ export default function App() {
                   busy={busy}
                 />
               )}
+
+              {activeScreen === 'slates' && <SlateEditorSection onNotify={notify} />}
             </div>
           )}
         </main>

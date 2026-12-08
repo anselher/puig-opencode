@@ -1,0 +1,292 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+const WORKSPACE_ROOT = path.resolve(process.cwd());
+const VOD_LIBRARY_DIR = process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
+// Material de imagen de planta del canal, aparte del material programático.
+export const PLANTA_CONT_DIR = path.join(VOD_LIBRARY_DIR, 'planta', 'cont');
+const FONTS_DIR = path.join(WORKSPACE_ROOT, 'vod-lab', 'fonts');
+
+const SLATE_W = 1280;
+const SLATE_H = 720;
+const SLATE_FPS = 30;
+const SEG_DUR = 4;
+
+export interface SlateElement {
+  id: string;
+  kind: 'text' | 'countdown';
+  /** Texto fijo, o prefijo de la cuenta atrás (p. ej. "vuelve en "). */
+  text: string;
+  /** Sufijo de la cuenta atrás (p. ej. "s"). */
+  suffix?: string;
+  font: string;
+  sizePx: number;
+  color: string;
+  /** Centro del elemento, en porcentaje del ancho/alto del lienzo. */
+  xPct: number;
+  yPct: number;
+}
+
+export interface SlateDraft {
+  name: string;
+  durationSec: number;
+  background: string;
+  elements: SlateElement[];
+}
+
+export interface SlateSummary {
+  slug: string;
+  name: string;
+  durationSec: number;
+  segmentCount: number;
+  playlistUrl: string;
+  updatedAt: string;
+}
+
+export function slugifySlateName(raw: string): string {
+  const slug = String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+  return slug || `slate-${Date.now()}`;
+}
+
+function isHexColor(v: unknown): v is string {
+  return typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v);
+}
+
+function sanitizeFamily(raw: string): string {
+  return String(raw || '')
+    .replace(/[^A-Za-z0-9 ]/g, '')
+    .trim()
+    .slice(0, 48);
+}
+
+function validateDraft(input: unknown): SlateDraft {
+  const d = (input ?? {}) as Partial<SlateDraft>;
+  const name = String(d.name || '').trim();
+  if (!name) throw new Error('Falta el nombre del slate.');
+  const durationSec = Math.round(Number(d.durationSec) || 0);
+  if (durationSec < SEG_DUR || durationSec > 900) {
+    throw new Error(`Duración inválida: ${durationSec}s (entre ${SEG_DUR} y 900).`);
+  }
+  const background = isHexColor(d.background) ? d.background : '#0F172A';
+  const elements = Array.isArray(d.elements) ? d.elements.slice(0, 12) : [];
+  if (elements.length === 0) throw new Error('El slate no tiene textos ni cronómetro.');
+  const clean: SlateElement[] = elements.map((raw, i) => {
+    const el = raw as Partial<SlateElement>;
+    const kind = el.kind === 'countdown' ? 'countdown' : 'text';
+    const font = sanitizeFamily(el.font || 'Inter') || 'Inter';
+    const text = String(el.text ?? '').slice(0, 120);
+    if (kind === 'text' && !text.trim()) throw new Error(`El texto ${i + 1} está vacío.`);
+    return {
+      id: String(el.id || `el-${i}`),
+      kind,
+      text,
+      suffix: String(el.suffix ?? '').slice(0, 12),
+      font,
+      sizePx: Math.max(8, Math.min(220, Math.round(Number(el.sizePx) || 48))),
+      color: isHexColor(el.color) ? el.color : '#FFFFFF',
+      xPct: Math.max(0, Math.min(100, Number(el.xPct) || 0)),
+      yPct: Math.max(0, Math.min(100, Number(el.yPct) || 0)),
+    };
+  });
+  return { name, durationSec, background, elements: clean };
+}
+
+const fontUrlCache = new Map<string, string>();
+
+async function resolveFontTtfUrl(family: string): Promise<string> {
+  const cached = fontUrlCache.get(family);
+  if (cached) return cached;
+  // La API vieja de Google Fonts devuelve .ttf si el User-Agent no es un navegador
+  // moderno; la nueva (css2) solo da woff2, que freetype no sabe leer.
+  const url = `https://fonts.googleapis.com/css?family=${encodeURIComponent(family).replace(/%20/g, '+')}`;
+  const resp = await fetch(url, { headers: { 'User-Agent': 'Wget/1.12' } });
+  if (!resp.ok) throw new Error(`Google Fonts respondió ${resp.status} para "${family}".`);
+  const css = await resp.text();
+  const m = /src:\s*url\((https:\/\/[^)]+\.ttf)\)/.exec(css);
+  if (!m) throw new Error(`No se encontró un .ttf para la fuente "${family}".`);
+  fontUrlCache.set(family, m[1]);
+  return m[1];
+}
+
+async function ensureFontFile(family: string): Promise<string> {
+  if (!fs.existsSync(FONTS_DIR)) fs.mkdirSync(FONTS_DIR, { recursive: true });
+  const safe = family.replace(/[^A-Za-z0-9]+/g, '_');
+  const file = path.join(FONTS_DIR, `${safe}.ttf`);
+  if (fs.existsSync(file) && fs.statSync(file).size > 1024) return file;
+  const ttfUrl = await resolveFontTtfUrl(family);
+  const resp = await fetch(ttfUrl);
+  if (!resp.ok) throw new Error(`No se pudo descargar la fuente "${family}" (${resp.status}).`);
+  const buf = Buffer.from(await resp.arrayBuffer());
+  fs.writeFileSync(file, buf);
+  return file;
+}
+
+function escapeDrawtext(raw: string): string {
+  return String(raw)
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, '')
+    .replace(/,/g, '\\,')
+    .replace(/%/g, '\\%')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+}
+
+function buildDrawtext(el: SlateElement, fontFile: string, durationSec: number): string {
+  const x = `w*${(el.xPct / 100).toFixed(4)}-text_w/2`;
+  const y = `h*${(el.yPct / 100).toFixed(4)}-text_h/2`;
+  let text: string;
+  if (el.kind === 'countdown') {
+    // Expresión de ffmpeg: segundos restantes, evaluada por frame.
+    text = `${escapeDrawtext(el.text)}%{eif\\:max(0\\,${durationSec}-t)\\:d}${escapeDrawtext(el.suffix ?? '')}`;
+  } else {
+    text = escapeDrawtext(el.text);
+  }
+  return [
+    `drawtext=fontfile='${fontFile.replace(/'/g, '')}'`,
+    `text='${text}'`,
+    `fontsize=${el.sizePx}`,
+    `fontcolor=${el.color}`,
+    `x=${x}`,
+    `y=${y}`,
+  ].join(':');
+}
+
+let renderBusy = false;
+
+export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & { dir: string }> {
+  const draft = validateDraft(input);
+  if (renderBusy) throw new Error('Ya hay un slate en proceso de render; espera a que termine.');
+  renderBusy = true;
+  try {
+    const slug = slugifySlateName(draft.name);
+    const dir = path.join(PLANTA_CONT_DIR, slug);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const fonts = new Map<string, string>();
+    for (const el of draft.elements) {
+      if (!fonts.has(el.font)) fonts.set(el.font, await ensureFontFile(el.font));
+    }
+
+    const filters = draft.elements.map((el) => buildDrawtext(el, fonts.get(el.font)!, draft.durationSec));
+    const tmpPlaylist = path.join(dir, `.tmp-${Date.now()}.m3u8`);
+    const args = [
+      '-y',
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-f', 'lavfi',
+      '-i', `color=c=${draft.background}:s=${SLATE_W}x${SLATE_H}:r=${SLATE_FPS}:d=${draft.durationSec}`,
+      '-f', 'lavfi',
+      '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-t', String(draft.durationSec),
+      '-vf', filters.join(','),
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'libx264',
+      '-profile:v', 'main',
+      '-level', '4.0',
+      '-pix_fmt', 'yuv420p',
+      '-preset', 'ultrafast',
+      '-crf', '22',
+      '-g', String(SLATE_FPS),
+      '-keyint_min', String(SLATE_FPS),
+      '-sc_threshold', '0',
+      '-force_key_frames', 'expr:gte(t,n_forced*1)',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-ar', '48000',
+      '-ac', '2',
+      '-f', 'hls',
+      '-hls_time', String(SEG_DUR),
+      '-hls_playlist_type', 'vod',
+      '-hls_flags', 'independent_segments',
+      '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'),
+      tmpPlaylist,
+    ];
+
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      const timer = setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+        reject(new Error('Tiempo agotado generando el slate.'));
+      }, 10 * 60 * 1000);
+      proc.stderr.on('data', (c: Buffer) => { if (stderr.length < 8192) stderr += c.toString('utf-8'); });
+      proc.on('error', (err) => { clearTimeout(timer); reject(err); });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0 && fs.existsSync(tmpPlaylist)) resolve();
+        else reject(new Error(`ffmpeg salió con código ${code}: ${stderr.slice(-400)}`));
+      });
+    });
+
+    // Reemplazo atómico de la playlist y limpieza de los segmentos que la nueva
+    // playlist ya no referencia (los de un render anterior más largo).
+    fs.writeFileSync(path.join(dir, 'index.m3u8'), fs.readFileSync(tmpPlaylist));
+    fs.rmSync(tmpPlaylist, { force: true });
+    const newPlaylist = fs.readFileSync(path.join(dir, 'index.m3u8'), 'utf-8');
+    const referenced = new Set(
+      newPlaylist
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#') && l.endsWith('.ts'))
+    );
+    for (const entry of fs.readdirSync(dir)) {
+      if (/^seg_\d+\.ts$/.test(entry) && !referenced.has(entry)) {
+        fs.rmSync(path.join(dir, entry), { force: true });
+      }
+    }
+    fs.writeFileSync(path.join(dir, 'slate.json'), JSON.stringify(draft, null, 2), 'utf-8');
+
+    const playlist = newPlaylist;
+    const segmentCount = (playlist.match(/^#EXTINF/gm) || []).length;
+    return {
+      slug,
+      name: draft.name,
+      durationSec: draft.durationSec,
+      segmentCount,
+      playlistUrl: `/planta/cont/${slug}/index.m3u8`,
+      updatedAt: new Date().toISOString(),
+      dir,
+    };
+  } finally {
+    renderBusy = false;
+  }
+}
+
+export function listPlantaSlates(): SlateSummary[] {
+  if (!fs.existsSync(PLANTA_CONT_DIR)) return [];
+  const out: SlateSummary[] = [];
+  for (const entry of fs.readdirSync(PLANTA_CONT_DIR)) {
+    const dir = path.join(PLANTA_CONT_DIR, entry);
+    const playlistPath = path.join(dir, 'index.m3u8');
+    if (!fs.statSync(dir).isDirectory() || !fs.existsSync(playlistPath)) continue;
+    const playlist = fs.readFileSync(playlistPath, 'utf-8');
+    const segmentCount = (playlist.match(/^#EXTINF/gm) || []).length;
+    let name = entry;
+    let durationSec = 0;
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(dir, 'slate.json'), 'utf-8')) as SlateDraft;
+      name = meta.name || entry;
+      durationSec = meta.durationSec || 0;
+    } catch {
+      // sin metadata: se usa el nombre de la carpeta
+    }
+    out.push({
+      slug: entry,
+      name,
+      durationSec,
+      segmentCount,
+      playlistUrl: `/planta/cont/${entry}/index.m3u8`,
+      updatedAt: fs.statSync(playlistPath).mtime.toISOString(),
+    });
+  }
+  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}

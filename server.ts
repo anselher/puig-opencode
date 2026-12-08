@@ -54,6 +54,7 @@ import {
   getVodHlsDir,
   probeMediaTechnicalMeta,
 } from './server/hlsEngine.ts';
+import { listPlantaSlates, renderPlantaSlate } from './server/plantaSlates.ts';
 import type { ServerSystemStats } from './src/types/playout.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1017,6 +1018,20 @@ async function startServer(): Promise<void> {
     const xml = buildEpgXml(state);
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.send(xml);
+  });
+
+  // === Editor de Slates: material de planta (vod/planta/cont) ===
+  app.get('/api/planta/slates', (_req, res) => {
+    res.json({ slates: listPlantaSlates() });
+  });
+
+  app.post('/api/planta/slates', async (req, res) => {
+    try {
+      const result = await renderPlantaSlate(req.body);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.use('/api/vod-hls', (req, res, next) => {

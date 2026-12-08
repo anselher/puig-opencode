@@ -607,3 +607,35 @@ export interface LabWorkspaceState {
   hlsManifestPreview: string;
   profileAudit: TechnicalProfileIssue[];
 }
+
+// === Editor de Slates (material de planta: vod/planta/cont) ===
+export interface PlantaSlateElement {
+  id: string;
+  kind: 'text' | 'countdown';
+  /** Texto fijo, o prefijo de la cuenta atrás (p. ej. "vuelve en "). */
+  text: string;
+  /** Sufijo de la cuenta atrás (p. ej. "s"). */
+  suffix?: string;
+  font: string;
+  sizePx: number;
+  color: string;
+  /** Centro del elemento en % del lienzo. */
+  xPct: number;
+  yPct: number;
+}
+
+export interface PlantaSlateDraft {
+  name: string;
+  durationSec: number;
+  background: string;
+  elements: PlantaSlateElement[];
+}
+
+export interface PlantaSlateSummary {
+  slug: string;
+  name: string;
+  durationSec: number;
+  segmentCount: number;
+  playlistUrl: string;
+  updatedAt: string;
+}

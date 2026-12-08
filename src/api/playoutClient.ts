@@ -14,6 +14,8 @@ import type {
   LoopConfig,
   MediaKind,
   MetadataConfig,
+  PlantaSlateDraft,
+  PlantaSlateSummary,
   ProgramContainer,
   RemoteScanItem,
   ScteTriggerRule,
@@ -139,6 +141,18 @@ export const playoutApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ assetIds, force }),
     }).then((r) => handleJson<LabWorkspaceState>(r));
+  },
+
+  listPlantaSlates(): Promise<{ slates: PlantaSlateSummary[] }> {
+    return fetch('/api/planta/slates').then((r) => handleJson<{ slates: PlantaSlateSummary[] }>(r));
+  },
+
+  renderPlantaSlate(draft: PlantaSlateDraft): Promise<PlantaSlateSummary> {
+    return fetch('/api/planta/slates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(draft),
+    }).then((r) => handleJson<PlantaSlateSummary>(r));
   },
 
   async ingestHlsPackageFiles(payload: {
