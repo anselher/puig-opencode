@@ -1871,11 +1871,37 @@ export function buildLiveHlsManifest(params: {
 
   const totalDaySec = 86400;
   let prevQueueId: string | null = null;
+  let prevItemIndex = -1;
+  let prevItemType: string | null = null;
   let openCueEventId: string | null = null;
   let prevServeDirect: boolean | null = null;
   // Posición máxima ya emitida por ítem en esta ventana: evita repetir contenido
   // cuando la alineación a la rejilla del origen quisiera retroceder.
   const srcHighWater = new Map<string, number>();
+  // Ítems que forman parte de una tanda (delimitada por CUE-OUT/CUE-IN del pod).
+  const adBlockIdx = new Set<number>();
+  {
+    let inBlock = false;
+    schedule.queue.forEach((q, qi) => {
+      if (q.scte35?.signal === 'CUE-OUT') inBlock = true;
+      if (inBlock) adBlockIdx.add(qi);
+      if (q.scte35?.signal === 'CUE-IN') inBlock = false;
+    });
+    if (adBlockIdx.size === 0) {
+      let run: number[] = [];
+      const flush = () => {
+        if (run.some((k) => schedule.queue[k].itemType === 'ad_creative')) {
+          run.forEach((k) => adBlockIdx.add(k));
+        }
+        run = [];
+      };
+      schedule.queue.forEach((q, qi) => {
+        if (q.itemType === 'ad_creative' || q.itemType === 'bumper' || q.itemType === 'slate_filler') run.push(qi);
+        else flush();
+      });
+      flush();
+    }
+  }
 
   // === Pase directo (opcional, PUIG_LIVE_PASSTHROUGH=1) ===
   // EXPERIMENTAL, APAGADO POR DEFECTO. Probado el 2026-12-07 en el canal real y
@@ -1956,37 +1982,15 @@ export function buildLiveHlsManifest(params: {
     // window starts at a source-segment boundary. This is what allows the encoder
     // to stream-copy videoteca HLS instead of transcoding 720p on this CPU.
     const snapToSegGrid = (sec: number): number => Math.floor(sec / segDur + 1e-6) * segDur;
-    // Dentro de una tanda NO se ajusta a la rejilla: los spots son una secuencia
-    // contigua con duraciones arbitrarias; ajustar cada inicio al bucket de 4 s
-    // desplaza el contenido en cada frontera (microcortes, y al final del bloque
-    // sobra tiempo que se rellena con la tarjeta de slate).
-    const adBlockIdx = new Set<number>();
-    {
-      let inBlock = false;
-      schedule.queue.forEach((q, qi) => {
-        if (q.scte35?.signal === 'CUE-OUT') inBlock = true;
-        if (inBlock) adBlockIdx.add(qi);
-        if (q.scte35?.signal === 'CUE-IN') inBlock = false;
-      });
-      if (adBlockIdx.size === 0) {
-        // sin marcadores SCTE: tramos contiguos de ítems publicitarios
-        let run: number[] = [];
-        const flush = () => {
-          if (run.some((k) => schedule.queue[k].itemType === 'ad_creative')) {
-            run.forEach((k) => adBlockIdx.add(k));
-          }
-          run = [];
-        };
-        schedule.queue.forEach((q, qi) => {
-          if (q.itemType === 'ad_creative' || q.itemType === 'bumper' || q.itemType === 'slate_filler') run.push(qi);
-          else flush();
-        });
-        flush();
-      }
-    }
-    const snappedStarts = schedule.queue.map((q, qi) =>
-      adBlockIdx.has(qi) ? q.startSecOfDay : snapToSegGrid(q.startSecOfDay)
-    );
+    const snappedStarts = schedule.queue.map((q, qi) => {
+      if (adBlockIdx.has(qi)) return q.startSecOfDay;
+      const snapped = snapToSegGrid(q.startSecOfDay);
+      // Nunca solapar con el ítem anterior: si el bloque previo terminó fuera de
+      // rejilla (una tanda), el siguiente empieza en su hora real y no se come
+      // los últimos segundos del clip anterior.
+      const prevEnd = qi > 0 ? schedule.queue[qi - 1].endSecOfDay : 0;
+      return Math.max(snapped, prevEnd);
+    });
 
     while (segDur - cursorOffsetInWin >= 0.04 && guard < 8) {
       guard++;
@@ -2075,13 +2079,17 @@ export function buildLiveHlsManifest(params: {
       }
 
       const isNewItem = prevQueueId !== null && prevQueueId !== item.id;
+      // Entre dos spots seguidos de la misma tanda no se marca discontinuidad:
+      // el PTS es continuo y cada reset del reproductor se ve como microcorte.
+      const suppressDisc = item.itemType === 'ad_creative' && prevItemType === 'ad_creative';
       if (isNewItem) {
         if (openCueEventId && (!item.scte35 || item.scte35.signal === 'CUE-IN')) {
           lines.push('#EXT-X-CUE-IN');
           openCueEventId = null;
         }
-        lines.push('#EXT-X-DISCONTINUITY');
+        if (!suppressDisc) lines.push('#EXT-X-DISCONTINUITY');
       }
+      prevItemType = item.itemType;
 
       // Variante limpia para proveedores externos: en vez de los spots se emite
       // el slate de planta configurado (o una tarjeta con cuenta atrás si no hay).
@@ -2266,6 +2274,10 @@ export function buildLiveHlsManifest(params: {
           if (bestStart >= 0 && bestStart < item.outSec - 0.04) {
             // Nunca retroceder por debajo de lo ya emitido de este ítem.
             if (bestStart < (srcHighWater.get(item.id) ?? 0) - 0.001) {
+              bestStart = -1;
+            } else if (adBlockIdx.has(itemIndex) && bestStart > srcStartRaw + 0.12) {
+              // En tanda no se salta contenido: si alinear obliga a saltar hacia
+              // adelante, se corta exacto (transcode de ese único bucket).
               bestStart = -1;
             } else {
               srcStart = Math.round(bestStart * 1000) / 1000;
