@@ -511,8 +511,28 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     startX: number;
     startDur: number;
     startIn: number;
+    startPos: number;
     trackWidth: number;
   } | null>(null);
+
+  // Borde más cercano de otro clip (para no solapar al mover o recortar).
+  const neighborEdges = (selfId: string, selfPos: number) => {
+    let prevEnd = 0;
+    let nextStart = podWorkspaceSec;
+    for (const other of draftPod.items) {
+      if (other.id === selfId) continue;
+      const op = podPositions[other.id] ?? 0;
+      const oe = op + other.durationSec;
+      if (oe <= selfPos + 0.001) prevEnd = Math.max(prevEnd, oe);
+      else if (op >= selfPos - 0.001) nextStart = Math.min(nextStart, op);
+      else {
+        // solapa la posición actual: se acota por ambos lados
+        prevEnd = Math.max(prevEnd, oe);
+        nextStart = Math.min(nextStart, op);
+      }
+    }
+    return { prevEnd, nextStart };
+  };
 
   const podLibraryItems = useMemo(() => {
     const q = podLibSearch.trim().toLowerCase();
@@ -1919,6 +1939,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           }
                         }
                         if (bestEdge !== null) next = bestEdge;
+                        // Nunca solapar otro clip: se acota entre sus bordes.
+                        const { prevEnd, nextStart } = neighborEdges(item.id, next);
+                        next = Math.max(prevEnd, Math.min(nextStart - item.durationSec, next));
                         setPodPositions((p) => ({ ...p, [item.id]: Math.round(next * 10) / 10 }));
                       }}
                       onPointerUp={() => {
@@ -1966,6 +1989,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             startX: e.clientX,
                             startDur: item.durationSec,
                             startIn: item.inSec ?? 0,
+                            startPos: podPositions[item.id] ?? 0,
                             trackWidth: track ? track.getBoundingClientRect().width : 1,
                           };
                           try {
@@ -1978,15 +2002,24 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           const tr = trimRef.current;
                           if (!tr || tr.id !== item.id || tr.edge !== 'left' || e.buttons !== 1) return;
                           const deltaSec =
-                            ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * draftPod.targetDurationSec;
+                            ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * podWorkspaceSec;
                           const maxIn = tr.startIn + tr.startDur - 0.5;
-                          const nextIn = Math.max(0, Math.min(maxIn, Math.round((tr.startIn + deltaSec) * 10) / 10));
+                          const { prevEnd } = neighborEdges(item.id, tr.startPos);
+                          const minIn = Math.max(0, tr.startIn - (tr.startPos - prevEnd));
+                          const nextIn = Math.max(minIn, Math.min(maxIn, Math.round((tr.startIn + deltaSec) * 10) / 10));
                           const nextDur = Math.max(0.5, Math.round((tr.startDur - (nextIn - tr.startIn)) * 10) / 10);
                           setDraftPod((p) => ({
                             ...p,
                             items: p.items.map((i) =>
                               i.id === item.id ? { ...i, inSec: nextIn, durationSec: nextDur } : i
                             ),
+                          }));
+                          // El borde izquierdo se mueve con el mouse: el clip se desplaza
+                          // a la derecha y deja hueco, su extremo derecho queda fijo.
+                          const deltaIn = Math.round((nextIn - tr.startIn) * 10) / 10;
+                          setPodPositions((p) => ({
+                            ...p,
+                            [item.id]: Math.max(0, Math.round((tr.startPos + deltaIn) * 10) / 10),
                           }));
                         }}
                         onPointerUp={() => {
@@ -2006,6 +2039,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             startX: e.clientX,
                             startDur: item.durationSec,
                             startIn: item.inSec ?? 0,
+                            startPos: podPositions[item.id] ?? 0,
                             trackWidth: track ? track.getBoundingClientRect().width : 1,
                           };
                           try {
@@ -2018,8 +2052,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           const tr = trimRef.current;
                           if (!tr || tr.id !== item.id || tr.edge !== 'right' || e.buttons !== 1) return;
                           const deltaSec =
-                            ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * draftPod.targetDurationSec;
-                          const maxDur = Math.max(0.5, (asset?.durationSec ?? 3600) - tr.startIn);
+                            ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * podWorkspaceSec;
+                          const { nextStart } = neighborEdges(item.id, tr.startPos);
+                          const maxBySpace = Math.max(0.5, nextStart - tr.startPos);
+                          const maxDur = Math.max(
+                            0.5,
+                            Math.min((asset?.durationSec ?? 3600) - tr.startIn, maxBySpace)
+                          );
                           const next = Math.max(0.5, Math.min(maxDur, Math.round((tr.startDur + deltaSec) * 10) / 10));
                           setDraftPod((p) => ({
                             ...p,
