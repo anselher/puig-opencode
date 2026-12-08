@@ -1848,6 +1848,7 @@ export function buildLiveHlsManifest(params: {
   const totalDaySec = 86400;
   let prevQueueId: string | null = null;
   let openCueEventId: string | null = null;
+  let prevServeDirect: boolean | null = null;
 
   // === Pase directo (opcional, PUIG_LIVE_PASSTHROUGH=1) ===
   // Cuando un ítem completo se compone de segmentos enteros del HLS origen, se
@@ -2138,6 +2139,11 @@ export function buildLiveHlsManifest(params: {
         });
         createdSegFiles.push(segFile);
         // El PTS del segmento es el del origen; el PDT lo ancla al reloj del canal.
+        // Si venimos de un segmento rebasado dentro del mismo ítem (cola del clip),
+        // hay un salto de PTS: se marca como discontinuidad para que el player
+        // reinicie su línea de tiempo en vez de quedarse esperando continuidad.
+        if (prevServeDirect === false && !isNewItem) lines.push('#EXT-X-DISCONTINUITY');
+        prevServeDirect = true;
         lines.push(`#EXT-X-PROGRAM-DATE-TIME:${new Date(bucket * segDur * 1000).toISOString()}`);
         lines.push(
           `#EXTINF:${directSeg.durationSec.toFixed(3)},[${item.startClock}] ${activeTitle} (directo in=${directSeg.startSec}s)`
@@ -2174,6 +2180,8 @@ export function buildLiveHlsManifest(params: {
       });
 
       createdSegFiles.push(segFile);
+      if (prevServeDirect === true && !isNewItem) lines.push('#EXT-X-DISCONTINUITY');
+      prevServeDirect = false;
       lines.push(
         `#EXTINF:${segDuration.toFixed(3)},[${item.startClock}] ${activeTitle} (in=${srcStart}s out=${srcOut}s)`
       );
