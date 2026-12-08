@@ -1851,6 +1851,13 @@ export function buildLiveHlsManifest(params: {
   let prevServeDirect: boolean | null = null;
 
   // === Pase directo (opcional, PUIG_LIVE_PASSTHROUGH=1) ===
+  // EXPERIMENTAL, APAGADO POR DEFECTO. Probado el 2026-12-07 en el canal real y
+  // descartado por ahora: con el pase activo la imagen se congeló y el audio
+  // siguió. El audio AAC del origen arranca ~53 ms antes que el vídeo, así que
+  // el reproductor acaba con un hueco de PTS en la pista de vídeo dentro de un
+  // mismo tramo continuo (la discontinuidad en el cambio de modo no lo cubre).
+  // Para retomarlo habría que remuxear en Node para reescribir el PTS, o exigir
+  // clips con audio y vídeo perfectamente alineados.
   // Cuando un ítem completo se compone de segmentos enteros del HLS origen, se
   // sirve el .ts tal cual: sin proceso ffmpeg por segmento. Se decide por ítem
   // entero para no mezclar dentro del mismo ítem segmentos con PTS del origen y
