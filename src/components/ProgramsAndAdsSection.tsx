@@ -337,6 +337,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   }%), repeating-linear-gradient(to right, rgba(148,163,184,0.3) 0 1px, transparent 1px ${
     (4 / podWorkspaceSec) * 100
   }%)`;
+  // Encima de los clips se usa blanco con mezcla "difference": se invierte contra
+  // el color del bloque, así se ve igual sobre clips claros y oscuros.
+  const podGridOverlayBg = `repeating-linear-gradient(to right, rgba(255,255,255,0.9) 0 1px, transparent 1px ${
+    (30 / podWorkspaceSec) * 100
+  }%), repeating-linear-gradient(to right, rgba(255,255,255,0.45) 0 1px, transparent 1px ${
+    (4 / podWorkspaceSec) * 100
+  }%)`;
   const selectedPodIndex = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
   const selectedPodStartSec = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
   // Clip bajo la aguja (si no hay, la aguja está en un hueco: se ve negro).
@@ -2247,8 +2254,11 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   style={{ left: `${(draftPod.targetDurationSec / podWorkspaceSec) * 100}%` }}
                 />
 
-                {/* Rejilla por encima de los clips (4 s / 30 s) */}
-                <div className="pointer-events-none absolute inset-0 z-[5]" style={{ backgroundImage: podGridBg }} />
+                {/* Rejilla por encima de los clips (4 s / 30 s) con mezcla difference */}
+                <div
+                  className="pointer-events-none absolute inset-0 z-[5] mix-blend-difference"
+                  style={{ backgroundImage: podGridOverlayBg }}
+                />
 
                 {/* Aguja de reproduccion: solo la linea (el nodo vive en el reglo) */}
                 <div
