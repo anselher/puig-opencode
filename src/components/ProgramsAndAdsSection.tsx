@@ -281,6 +281,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const podAutoPlayRef = useRef(false);
   const [podPlayheadSec, setPodPlayheadSec] = useState(0);
   const [podPlaying, setPodPlaying] = useState(false);
+  // Zoom horizontal de la timeline (1x = toda la tanda visible).
+  const [podZoom, setPodZoom] = useState(1);
   const [podLibFilter, setPodLibFilter] = useState<'ads_promos' | 'bumpers' | 'all'>('ads_promos');
 
   useEffect(() => {
@@ -418,9 +420,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
 
   // La aguja se agarra desde el nodo del reglo de números.
   const seekFromRulerEvent = (e: React.PointerEvent<HTMLDivElement>) => {
-    const parent = e.currentTarget.parentElement;
-    if (!parent) return;
-    const rect = parent.getBoundingClientRect();
+    const rect = e.currentTarget.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     seekPodTo(frac * draftPod.targetDurationSec);
   };
@@ -1727,35 +1727,48 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     Cierre Exacto {formatDuration(draftPod.targetDurationSec)} ({draftPod.targetDurationSec}s)
                   </span>
                 )}
+                <label className="flex items-center gap-1.5 font-sans font-normal normal-case">
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">Zoom</span>
+                  <input
+                    type="range"
+                    min={1}
+                    max={8}
+                    step={0.5}
+                    value={podZoom}
+                    onChange={(e) => setPodZoom(Number(e.target.value))}
+                    className="w-24 accent-[#2F6FED]"
+                    title="Zoom de la timeline"
+                  />
+                  <span className="font-mono text-[10px] tabular-nums">{podZoom.toFixed(1)}x</span>
+                </label>
               </div>
             </div>
 
             <div className="bg-[#E8EDF4] dark:bg-[#0B0F16] p-3 space-y-2">
-              {/* Ruler: unico sitio donde se agarra la aguja */}
-              <div className="relative flex justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]">
+              <div className="overflow-x-auto">
+                <div className="space-y-2" style={{ width: `${podZoom * 100}%`, minWidth: '100%' }}>
+              {/* Ruler: superficie de la aguja (clic o arrastre en cualquier punto) */}
+              <div
+                className="relative flex cursor-pointer touch-none justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  seekFromRulerEvent(e);
+                  try {
+                    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                  } catch {
+                    // sin captura el arrastre sigue funcionando dentro del reglo
+                  }
+                }}
+                onPointerMove={(e) => {
+                  if (e.buttons === 1) seekFromRulerEvent(e);
+                }}
+              >
                 {[0, 0.167, 0.333, 0.5, 0.667, 0.833, 1].map((frac, idx) => (
                   <span key={idx}>{formatDuration(Math.round(draftPod.targetDurationSec * frac))}</span>
                 ))}
                 <div
-                  role="slider"
-                  aria-label="Posición de reproducción"
-                  aria-valuemin={0}
-                  aria-valuemax={draftPod.targetDurationSec}
-                  aria-valuenow={Math.round(podPlayheadSec)}
-                  title="Arrastra para mover la reproducción"
-                  onPointerDown={(e) => {
-                    e.preventDefault();
-                    seekFromRulerEvent(e);
-                    try {
-                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                    } catch {
-                      // sin captura el arrastre sigue funcionando dentro del reglo
-                    }
-                  }}
-                  onPointerMove={(e) => {
-                    if (e.buttons === 1) seekFromRulerEvent(e);
-                  }}
-                  className="absolute -bottom-2 z-20 h-4 w-4 -translate-x-1/2 cursor-pointer rounded-full border-2 border-white bg-red-500 shadow-md active:cursor-grabbing"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -bottom-2 z-20 h-4 w-4 -translate-x-1/2 rounded-full border-2 border-white bg-red-500 shadow-md"
                   style={{
                     left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, draftPod.targetDurationSec)) * 100))}%`,
                   }}
@@ -1862,14 +1875,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   </div>
                 )}
 
-                {/* Aguja de reproduccion: nodo sobre la escala de la timeline */}
+                {/* Aguja de reproduccion: solo la linea (el nodo vive en el reglo) */}
                 <div
                   className="pointer-events-none absolute inset-y-0 z-10 w-[2px] bg-red-500"
                   style={{
                     left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, draftPod.targetDurationSec)) * 100))}%`,
                   }}
-                >
-                  <div className="absolute -top-0.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border border-white bg-red-500 shadow" />
+                />
+              </div>
                 </div>
               </div>
             </div>
