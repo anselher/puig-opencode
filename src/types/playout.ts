@@ -237,6 +237,8 @@ export interface AdPodItem {
   assetId: string;
   title: string;
   durationSec: number;
+  /** Punto de entrada dentro del medio (recorte por la izquierda). */
+  inSec?: number;
   autoFiller?: boolean;
 }
 

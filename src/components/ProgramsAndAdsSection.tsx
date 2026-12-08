@@ -425,7 +425,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     seekPodTo(frac * draftPod.targetDurationSec);
   };
 
-  const trimRef = useRef<{ id: string; startX: number; startDur: number; trackWidth: number } | null>(null);
+  const trimRef = useRef<{
+    id: string;
+    edge: 'left' | 'right';
+    startX: number;
+    startDur: number;
+    startIn: number;
+    trackWidth: number;
+  } | null>(null);
 
   const podLibraryItems = useMemo(() => {
     const q = podLibSearch.trim().toLowerCase();
@@ -1798,7 +1805,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     >
                       <div className="flex items-start justify-between gap-1">
                         <span className="truncate">
-                          [{item.title}: {formatDuration(item.durationSec)}]
+                          [{item.title}: {formatDuration(item.durationSec)}
+                          {(item.inSec ?? 0) > 0 ? ` @${formatDuration(item.inSec ?? 0)}` : ''}]
                         </span>
                         <button
                           type="button"
@@ -1822,18 +1830,20 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         />
                         <Lock className="h-3 w-3 opacity-80 shrink-0" />
                       </div>
-                      {/* Asa de recorte: arrastra el borde derecho para acortar el clip */}
+                      {/* Asas de recorte: borde izquierdo (entrada) y derecho (salida) */}
                       <div
-                        className="absolute right-0 top-0 bottom-0 z-10 w-1.5 cursor-ew-resize bg-white/0 hover:bg-white/40"
-                        title="Arrastra para recortar la duración de este clip"
+                        className="absolute left-0 top-0 bottom-0 z-10 w-1.5 cursor-ew-resize bg-white/0 hover:bg-white/40"
+                        title="Arrastra para recortar el inicio de este clip"
                         onPointerDown={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
                           const track = (e.currentTarget as HTMLElement).closest('[data-pod-track]') as HTMLElement | null;
                           trimRef.current = {
                             id: item.id,
+                            edge: 'left',
                             startX: e.clientX,
                             startDur: item.durationSec,
+                            startIn: item.inSec ?? 0,
                             trackWidth: track ? track.getBoundingClientRect().width : 1,
                           };
                           try {
@@ -1844,10 +1854,50 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         }}
                         onPointerMove={(e) => {
                           const tr = trimRef.current;
-                          if (!tr || tr.id !== item.id || e.buttons !== 1) return;
+                          if (!tr || tr.id !== item.id || tr.edge !== 'left' || e.buttons !== 1) return;
                           const deltaSec =
                             ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * draftPod.targetDurationSec;
-                          const maxDur = Math.max(1, asset?.durationSec ?? 3600);
+                          const maxIn = tr.startIn + tr.startDur - 0.5;
+                          const nextIn = Math.max(0, Math.min(maxIn, Math.round((tr.startIn + deltaSec) * 10) / 10));
+                          const nextDur = Math.max(0.5, Math.round((tr.startDur - (nextIn - tr.startIn)) * 10) / 10);
+                          setDraftPod((p) => ({
+                            ...p,
+                            items: p.items.map((i) =>
+                              i.id === item.id ? { ...i, inSec: nextIn, durationSec: nextDur } : i
+                            ),
+                          }));
+                        }}
+                        onPointerUp={() => {
+                          trimRef.current = null;
+                        }}
+                      />
+                      <div
+                        className="absolute right-0 top-0 bottom-0 z-10 w-1.5 cursor-ew-resize bg-white/0 hover:bg-white/40"
+                        title="Arrastra para recortar el final de este clip"
+                        onPointerDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const track = (e.currentTarget as HTMLElement).closest('[data-pod-track]') as HTMLElement | null;
+                          trimRef.current = {
+                            id: item.id,
+                            edge: 'right',
+                            startX: e.clientX,
+                            startDur: item.durationSec,
+                            startIn: item.inSec ?? 0,
+                            trackWidth: track ? track.getBoundingClientRect().width : 1,
+                          };
+                          try {
+                            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                          } catch {
+                            // sin captura el recorte sigue funcionando dentro del asa
+                          }
+                        }}
+                        onPointerMove={(e) => {
+                          const tr = trimRef.current;
+                          if (!tr || tr.id !== item.id || tr.edge !== 'right' || e.buttons !== 1) return;
+                          const deltaSec =
+                            ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * draftPod.targetDurationSec;
+                          const maxDur = Math.max(0.5, (asset?.durationSec ?? 3600) - tr.startIn);
                           const next = Math.max(0.5, Math.min(maxDur, Math.round((tr.startDur + deltaSec) * 10) / 10));
                           setDraftPod((p) => ({
                             ...p,
@@ -2034,7 +2084,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             {item.title}
                           </div>
                           <div className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
-                            {item.role} · {formatDuration(item.durationSec)}
+                            {item.role} ·{' '}
+                            {(item.inSec ?? 0) > 0
+                              ? `${formatDuration(item.inSec ?? 0)}→${formatDuration((item.inSec ?? 0) + item.durationSec)}`
+                              : formatDuration(item.durationSec)}
                           </div>
                         </div>
                         <button
