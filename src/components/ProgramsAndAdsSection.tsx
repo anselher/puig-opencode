@@ -314,6 +314,45 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const selectedPodStartSec = draftPod.items
     .slice(0, Math.max(0, selectedPodIndex))
     .reduce((sum, i) => sum + i.durationSec, 0);
+  const selectedPodInSec = selectedPodItem?.inSec ?? 0;
+  const selectedPodContentDur = selectedPodItem?.durationSec ?? 0;
+  const podAdvanceGuardRef = useRef(false);
+
+  // El monitor reproduce el tramo [inSec, inSec+duración]: al elegir un clip
+  // recortado se arranca en su punto de entrada, no en el frame 0.
+  useEffect(() => {
+    const vid = podVideoRef.current;
+    if (!vid) return;
+    if (podPendingSeekRef.current === null) podPendingSeekRef.current = selectedPodInSec;
+    if (vid.readyState >= 1 && podPendingSeekRef.current !== null) {
+      const pending = podPendingSeekRef.current;
+      podPendingSeekRef.current = null;
+      try {
+        vid.currentTime = pending;
+      } catch {
+        // si el medio no permite seek todavía, lo aplica loadedmetadata
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPodItemId]);
+
+  // Pasa al siguiente clip de la tanda (o para si era el último).
+  const advancePod = () => {
+    if (podAdvanceGuardRef.current) return;
+    podAdvanceGuardRef.current = true;
+    window.setTimeout(() => {
+      podAdvanceGuardRef.current = false;
+    }, 1200);
+    const idx = draftPod.items.findIndex((i) => i.id === selectedPodItemId);
+    const next = draftPod.items[idx + 1];
+    if (!next) {
+      setPodPlaying(false);
+      return;
+    }
+    podAutoPlayRef.current = true;
+    podPendingSeekRef.current = next.inSec ?? 0;
+    setSelectedPodItemId(next.id);
+  };
 
   // Fuente del monitor de la tanda (mp4 directo o HLS del medio).
   useEffect(() => {
@@ -342,7 +381,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   useEffect(() => {
     const vid = podVideoRef.current;
     if (!vid) return undefined;
-    const onTime = () => setPodPlayheadSec(selectedPodStartSec + vid.currentTime);
+    const onTime = () => {
+      setPodPlayheadSec(selectedPodStartSec + Math.max(0, vid.currentTime - selectedPodInSec));
+      // El tramo recortado puede acabar antes que el medio: pasar al siguiente.
+      if (
+        !vid.paused &&
+        selectedPodContentDur > 0 &&
+        vid.currentTime >= selectedPodInSec + selectedPodContentDur - 0.05
+      ) {
+        advancePod();
+      }
+    };
     const onPlay = () => setPodPlaying(true);
     const onPause = () => setPodPlaying(false);
     const onLoaded = () => {
@@ -357,17 +406,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       }
     };
     // Al terminar un clip sigue con el siguiente: el play corre toda la tanda.
-    const onEnded = () => {
-      const idx = draftPod.items.findIndex((i) => i.id === selectedPodItemId);
-      const next = draftPod.items[idx + 1];
-      if (!next) {
-        setPodPlaying(false);
-        return;
-      }
-      podAutoPlayRef.current = true;
-      podPendingSeekRef.current = 0;
-      setSelectedPodItemId(next.id);
-    };
+    const onEnded = () => advancePod();
     vid.addEventListener('timeupdate', onTime);
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
@@ -397,6 +436,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
 
   const seekPodTo = (sec: number) => {
     const target = Math.max(0, Math.min(draftPod.targetDurationSec, sec));
+    const totalItemsSec = draftPod.items.reduce((sum, i) => sum + i.durationSec, 0);
+    // Zona de trabajo sin clip (más allá del último): solo mueve la aguja.
+    if (draftPod.items.length > 0 && target >= totalItemsSec - 0.001) {
+      setPodPlayheadSec(Math.min(target, totalItemsSec));
+      const vid = podVideoRef.current;
+      if (vid && !vid.paused) vid.pause();
+      return;
+    }
     let acc = 0;
     let idx = draftPod.items.length - 1;
     for (let k = 0; k < draftPod.items.length; k++) {
@@ -408,13 +455,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }
     const item = draftPod.items[idx];
     if (!item) return;
+    const itemIn = item.inSec ?? 0;
     setPodPlayheadSec(target);
     if (item.id !== selectedPodItemId) {
-      podPendingSeekRef.current = Math.max(0, target - acc);
+      podPendingSeekRef.current = itemIn + Math.max(0, target - acc);
       setSelectedPodItemId(item.id);
     } else {
       const vid = podVideoRef.current;
-      if (vid) vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, target - acc));
+      if (vid) {
+        const srcTime = itemIn + Math.max(0, target - acc);
+        vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, srcTime));
+      }
     }
   };
 
@@ -1756,7 +1807,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 <div className="space-y-2" style={{ width: `${podZoom * 100}%`, minWidth: '100%' }}>
               {/* Ruler: superficie de la aguja (clic o arrastre en cualquier punto) */}
               <div
-                className="relative flex cursor-pointer touch-none justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]"
+                className="relative mr-[50px] flex cursor-pointer touch-none justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]"
                 onPointerDown={(e) => {
                   e.preventDefault();
                   seekFromRulerEvent(e);
@@ -1785,7 +1836,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
               {/* Timeline proporcional de la tanda */}
               <div
                 data-pod-track
-                className="relative flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
+                className="relative mr-[50px] flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
               >
                 {draftPod.items.map((item) => {
                   const pct = (item.durationSec / Math.max(1, draftPod.targetDurationSec)) * 100;
