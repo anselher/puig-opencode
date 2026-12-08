@@ -54,7 +54,7 @@ import {
   getVodHlsDir,
   probeMediaTechnicalMeta,
 } from './server/hlsEngine.ts';
-import { listPlantaSlates, renderPlantaSlate } from './server/plantaSlates.ts';
+import { listPlantaSlates, renderPlantaSlate, PLANTA_BG_DIR } from './server/plantaSlates.ts';
 import type { ServerSystemStats } from './src/types/playout.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1021,6 +1021,46 @@ async function startServer(): Promise<void> {
   });
 
   // === Editor de Slates: material de planta (vod/planta/cont) ===
+  const plantaBgUpload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        fs.mkdirSync(PLANTA_BG_DIR, { recursive: true });
+        cb(null, PLANTA_BG_DIR);
+      },
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname).toLowerCase();
+        const allowed = ['.mp4', '.webm', '.mov', '.m4v', '.png', '.jpg', '.jpeg'];
+        const safeExt = allowed.includes(ext) ? ext : '.mp4';
+        const base = path
+          .basename(file.originalname, ext)
+          .toLowerCase()
+          .replace(/[^a-z0-9-_]+/g, '-')
+          .slice(0, 40);
+        cb(null, `${base || 'fondo'}-${Date.now()}${safeExt}`);
+      },
+    }),
+    limits: { fileSize: 200 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (!['.mp4', '.webm', '.mov', '.m4v', '.png', '.jpg', '.jpeg'].includes(ext)) {
+        cb(new Error('Formato no soportado. Usa vídeo (.mp4/.webm/.mov/.m4v) o imagen (.png/.jpg).'));
+        return;
+      }
+      cb(null, true);
+    },
+  });
+
+  app.post('/api/planta/background', plantaBgUpload.single('file'), (req, res) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Falta el archivo de fondo.' });
+      return;
+    }
+    const ext = path.extname(file.filename).toLowerCase();
+    const kind = ['.png', '.jpg', '.jpeg'].includes(ext) ? 'image' : 'video';
+    res.json({ kind, fileName: file.filename });
+  });
+
   app.get('/api/planta/slates', (_req, res) => {
     res.json({ slates: listPlantaSlates() });
   });

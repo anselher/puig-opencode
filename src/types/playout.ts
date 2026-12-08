@@ -619,15 +619,26 @@ export interface PlantaSlateElement {
   font: string;
   sizePx: number;
   color: string;
-  /** Centro del elemento en % del lienzo. */
+  /** Punto de anclaje horizontal del elemento, en % del lienzo. */
   xPct: number;
+  /** Punto de anclaje vertical del elemento, en % del lienzo. */
   yPct: number;
+  /** Alineación del texto respecto al punto de anclaje. */
+  align?: 'left' | 'center' | 'right';
+  /** Cronómetro: cifra desde la que cuenta hacia 0 (por defecto, la duración). */
+  fromSec?: number;
 }
+
+export type PlantaSlateBackground =
+  | { kind: 'color'; color: string }
+  | { kind: 'template'; templateId: string }
+  | { kind: 'image'; fileName: string }
+  | { kind: 'video'; fileName: string };
 
 export interface PlantaSlateDraft {
   name: string;
   durationSec: number;
-  background: string;
+  background: PlantaSlateBackground;
   elements: PlantaSlateElement[];
 }
 

@@ -147,6 +147,14 @@ export const playoutApi = {
     return fetch('/api/planta/slates').then((r) => handleJson<{ slates: PlantaSlateSummary[] }>(r));
   },
 
+  uploadPlantaBackground(file: File): Promise<{ kind: 'image' | 'video'; fileName: string }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    return fetch('/api/planta/background', { method: 'POST', body: fd }).then((r) =>
+      handleJson<{ kind: 'image' | 'video'; fileName: string }>(r)
+    );
+  },
+
   renderPlantaSlate(draft: PlantaSlateDraft): Promise<PlantaSlateSummary> {
     return fetch('/api/planta/slates', {
       method: 'POST',

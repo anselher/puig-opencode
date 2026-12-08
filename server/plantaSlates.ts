@@ -6,6 +6,8 @@ const WORKSPACE_ROOT = path.resolve(process.cwd());
 const VOD_LIBRARY_DIR = process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
 // Material de imagen de planta del canal, aparte del material programático.
 export const PLANTA_CONT_DIR = path.join(VOD_LIBRARY_DIR, 'planta', 'cont');
+// Fondos subidos por el operador (imagen o vídeo).
+export const PLANTA_BG_DIR = path.join(WORKSPACE_ROOT, 'vod-lab', 'planta-bg');
 const FONTS_DIR = path.join(WORKSPACE_ROOT, 'vod-lab', 'fonts');
 
 const SLATE_W = 1280;
@@ -23,15 +25,24 @@ export interface SlateElement {
   font: string;
   sizePx: number;
   color: string;
-  /** Centro del elemento, en porcentaje del ancho/alto del lienzo. */
+  /** Punto de anclaje del elemento, en porcentaje del lienzo. */
   xPct: number;
   yPct: number;
+  align?: 'left' | 'center' | 'right';
+  /** Cronómetro: cifra desde la que cuenta hacia 0. */
+  fromSec?: number;
 }
+
+export type SlateBackground =
+  | { kind: 'color'; color: string }
+  | { kind: 'template'; templateId: string }
+  | { kind: 'image'; fileName: string }
+  | { kind: 'video'; fileName: string };
 
 export interface SlateDraft {
   name: string;
   durationSec: number;
-  background: string;
+  background: SlateBackground;
   elements: SlateElement[];
 }
 
@@ -43,6 +54,14 @@ export interface SlateSummary {
   playlistUrl: string;
   updatedAt: string;
 }
+
+// Fondo animado generado por ffmpeg (sin ficheros): id -> fuente lavfi.
+export const BG_TEMPLATES: Record<string, string> = {
+  degradado: 'gradients=s=1280x720:c0=0x0F172A:c1=0x1E3A8A:speed=0.03',
+  aurora: 'gradients=s=1280x720:c0=0x052E2B:c1=0x1E3A8A:speed=0.02,hue=h=t*18',
+  pulso: 'gradients=s=1280x720:c0=0x0F172A:c1=0x2F6FED:speed=0.06,hue=h=20*sin(2*PI*t/8)',
+  grano: 'color=c=0x0F172A:s=1280x720:r=30,noise=alls=8:allf=t',
+};
 
 export function slugifySlateName(raw: string): string {
   const slug = String(raw || '')
@@ -66,6 +85,26 @@ function sanitizeFamily(raw: string): string {
     .slice(0, 48);
 }
 
+function validateBackground(input: unknown): SlateBackground {
+  const b = (input ?? {}) as Partial<SlateBackground> & { color?: string; templateId?: string; fileName?: string };
+  // Compatibilidad con el primer formato (solo color como string no aplica aquí).
+  if (b.kind === 'template') {
+    const templateId = String(b.templateId || '');
+    if (!BG_TEMPLATES[templateId]) throw new Error(`Plantilla de fondo desconocida: ${templateId}`);
+    return { kind: 'template', templateId };
+  }
+  if (b.kind === 'image' || b.kind === 'video') {
+    const fileName = path.basename(String(b.fileName || ''));
+    if (!fileName || !/^[A-Za-z0-9._-]+$/.test(fileName)) throw new Error('Archivo de fondo inválido.');
+    const full = path.join(PLANTA_BG_DIR, fileName);
+    if (!full.startsWith(PLANTA_BG_DIR + path.sep) || !fs.existsSync(full)) {
+      throw new Error(`No se encontró el fondo subido: ${fileName}`);
+    }
+    return { kind: b.kind, fileName };
+  }
+  return { kind: 'color', color: isHexColor(b.color) ? b.color : '#0F172A' };
+}
+
 function validateDraft(input: unknown): SlateDraft {
   const d = (input ?? {}) as Partial<SlateDraft>;
   const name = String(d.name || '').trim();
@@ -74,7 +113,7 @@ function validateDraft(input: unknown): SlateDraft {
   if (durationSec < SEG_DUR || durationSec > 900) {
     throw new Error(`Duración inválida: ${durationSec}s (entre ${SEG_DUR} y 900).`);
   }
-  const background = isHexColor(d.background) ? d.background : '#0F172A';
+  const background = validateBackground(d.background);
   const elements = Array.isArray(d.elements) ? d.elements.slice(0, 12) : [];
   if (elements.length === 0) throw new Error('El slate no tiene textos ni cronómetro.');
   const clean: SlateElement[] = elements.map((raw, i) => {
@@ -83,6 +122,7 @@ function validateDraft(input: unknown): SlateDraft {
     const font = sanitizeFamily(el.font || 'Inter') || 'Inter';
     const text = String(el.text ?? '').slice(0, 120);
     if (kind === 'text' && !text.trim()) throw new Error(`El texto ${i + 1} está vacío.`);
+    const fromSec = Math.max(0, Math.min(3600, Math.round(Number(el.fromSec ?? durationSec) || 0)));
     return {
       id: String(el.id || `el-${i}`),
       kind,
@@ -93,6 +133,8 @@ function validateDraft(input: unknown): SlateDraft {
       color: isHexColor(el.color) ? el.color : '#FFFFFF',
       xPct: Math.max(0, Math.min(100, Number(el.xPct) || 0)),
       yPct: Math.max(0, Math.min(100, Number(el.yPct) || 0)),
+      align: el.align === 'left' || el.align === 'right' ? el.align : 'center',
+      fromSec: kind === 'countdown' ? fromSec : undefined,
     };
   });
   return { name, durationSec, background, elements: clean };
@@ -140,12 +182,15 @@ function escapeDrawtext(raw: string): string {
 }
 
 function buildDrawtext(el: SlateElement, fontFile: string, durationSec: number): string {
-  const x = `w*${(el.xPct / 100).toFixed(4)}-text_w/2`;
+  const anchorX = `w*${(el.xPct / 100).toFixed(4)}`;
+  const x =
+    el.align === 'left' ? anchorX : el.align === 'right' ? `${anchorX}-text_w` : `${anchorX}-text_w/2`;
   const y = `h*${(el.yPct / 100).toFixed(4)}-text_h/2`;
   let text: string;
   if (el.kind === 'countdown') {
-    // Expresión de ffmpeg: segundos restantes, evaluada por frame.
-    text = `${escapeDrawtext(el.text)}%{eif\\:max(0\\,${durationSec}-t)\\:d}${escapeDrawtext(el.suffix ?? '')}`;
+    const from = Math.max(0, Math.round(el.fromSec ?? durationSec));
+    // Expresión de ffmpeg: cifra restante, evaluada por frame.
+    text = `${escapeDrawtext(el.text)}%{eif\\:max(0\\,${from}-t)\\:d}${escapeDrawtext(el.suffix ?? '')}`;
   } else {
     text = escapeDrawtext(el.text);
   }
@@ -175,18 +220,39 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
       if (!fonts.has(el.font)) fonts.set(el.font, await ensureFontFile(el.font));
     }
 
-    const filters = draft.elements.map((el) => buildDrawtext(el, fonts.get(el.font)!, draft.durationSec));
+    const drawtexts = draft.elements.map((el) =>
+      buildDrawtext(el, fonts.get(el.font)!, draft.durationSec)
+    );
+
+    let videoInput: string[];
+    let vfPrefix = '';
+    const bg = draft.background;
+    if (bg.kind === 'template') {
+      videoInput = ['-f', 'lavfi', '-i', BG_TEMPLATES[bg.templateId]];
+    } else if (bg.kind === 'image' || bg.kind === 'video') {
+      const full = path.join(PLANTA_BG_DIR, bg.fileName);
+      videoInput =
+        bg.kind === 'image'
+          ? ['-loop', '1', '-i', full]
+          : ['-stream_loop', '-1', '-i', full];
+      vfPrefix =
+        `scale=${SLATE_W}:${SLATE_H}:force_original_aspect_ratio=increase,` +
+        `crop=${SLATE_W}:${SLATE_H},fps=${SLATE_FPS},setsar=1`;
+    } else {
+      videoInput = ['-f', 'lavfi', '-i', `color=c=${bg.color}:s=${SLATE_W}x${SLATE_H}:r=${SLATE_FPS}`];
+    }
+
+    const filters = [...(vfPrefix ? [vfPrefix] : []), ...drawtexts].join(',');
     const tmpPlaylist = path.join(dir, `.tmp-${Date.now()}.m3u8`);
     const args = [
       '-y',
       '-hide_banner',
       '-loglevel', 'error',
-      '-f', 'lavfi',
-      '-i', `color=c=${draft.background}:s=${SLATE_W}x${SLATE_H}:r=${SLATE_FPS}:d=${draft.durationSec}`,
+      ...videoInput,
       '-f', 'lavfi',
       '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
       '-t', String(draft.durationSec),
-      '-vf', filters.join(','),
+      '-vf', filters,
       '-map', '0:v:0',
       '-map', '1:a:0',
       '-c:v', 'libx264',
@@ -245,8 +311,7 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
     }
     fs.writeFileSync(path.join(dir, 'slate.json'), JSON.stringify(draft, null, 2), 'utf-8');
 
-    const playlist = newPlaylist;
-    const segmentCount = (playlist.match(/^#EXTINF/gm) || []).length;
+    const segmentCount = (newPlaylist.match(/^#EXTINF/gm) || []).length;
     return {
       slug,
       name: draft.name,
