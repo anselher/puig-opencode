@@ -417,7 +417,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
 
   // === MONITOR & LIVE CLOCK (Screen 06) ===
   const [nowTick, setNowTick] = useState(() => new Date());
-  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [vuLevel, setVuLevel] = useState(14);
   const hlsVideoRef = useRef<HTMLVideoElement | null>(null);
   const hlsInstanceRef = useRef<Hls | null>(null);
@@ -1193,11 +1193,31 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
 
   const nextBoundaryMin = Math.ceil((liveMinOfDay + 0.1) / 30) * 30;
   const fullHlsUrl = `${window.location.origin}/api/hls/live.m3u8`;
+  const fullEpgUrl = `${window.location.origin}/api/hls/epg.xml`;
 
-  const copyHlsUrl = () => {
-    navigator.clipboard?.writeText(fullHlsUrl);
-    setCopiedUrl(true);
-    window.setTimeout(() => setCopiedUrl(false), 1800);
+  // navigator.clipboard solo existe en contextos seguros (https o localhost) y la
+  // UI se sirve por http en la LAN: sin este respaldo el boton no copiaba nada.
+  const copyToClipboard = async (text: string, key: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (!ok) return;
+      }
+      setCopiedUrl(key);
+      window.setTimeout(() => setCopiedUrl(null), 1800);
+    } catch {
+      // sin permiso de portapapeles: el texto se puede copiar del input a mano
+    }
   };
 
   const liveGridIssues = useMemo(
@@ -2470,25 +2490,31 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                   </div>
                 </div>
 
-                {/* Master .m3u8 URL */}
+                {/* URLs para players: HLS en vivo + guía EPG */}
                 <div className="shrink-0 space-y-1">
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">URL Master .m3u8 de Emisión:</div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      readOnly
-                      value={fullHlsUrl}
-                      className="flex-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-white dark:bg-[#0B0F16] px-2.5 py-1 font-mono text-[11px] text-slate-900 dark:text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      onClick={copyHlsUrl}
-                      className="inline-flex items-center gap-1 rounded-[3px] bg-[#2F6FED] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 shrink-0"
-                    >
-                      <Copy className="h-3 w-3" />
-                      {copiedUrl ? 'Copiado' : 'Copiar URL'}
-                    </button>
-                  </div>
+                  <div className="font-semibold text-slate-800 dark:text-slate-200">URLs para Players (HLS y EPG):</div>
+                  {[
+                    { key: 'hls', label: 'HLS en vivo (.m3u8)', value: fullHlsUrl },
+                    { key: 'epg', label: 'Guía EPG (XML)', value: fullEpgUrl },
+                  ].map((row) => (
+                    <div key={row.key} className="flex items-center gap-1.5">
+                      <span className="w-36 shrink-0 text-[11px] font-semibold text-slate-600 dark:text-slate-400">{row.label}</span>
+                      <input
+                        type="text"
+                        readOnly
+                        value={row.value}
+                        className="flex-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-white dark:bg-[#0B0F16] px-2.5 py-1 font-mono text-[11px] text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void copyToClipboard(row.value, row.key)}
+                        className="inline-flex items-center gap-1 rounded-[3px] bg-[#2F6FED] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 shrink-0"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedUrl === row.key ? 'Copiado' : 'Copiar URL'}
+                      </button>
+                    </div>
+                  ))}
                 </div>
 
                 {/* Manifest Snippet */}
