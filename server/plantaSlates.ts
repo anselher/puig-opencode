@@ -236,6 +236,9 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
     for (const el of draft.elements) {
       if (!fonts.has(el.font)) fonts.set(el.font, await ensureFontFile(el.font));
     }
+    // El diseño se guarda ANTES de renderizar: si el render falla o se corta,
+    // el slate queda listado con su diseño para poder reintentarlo.
+    fs.writeFileSync(path.join(dir, 'slate.json'), JSON.stringify(draft, null, 2), 'utf-8');
 
     const drawtexts = draft.elements.map((el) =>
       buildDrawtext(el, fonts.get(el.font)!, draft.durationSec)
@@ -297,10 +300,13 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
     await new Promise<void>((resolve, reject) => {
       const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
       let stderr = '';
+      // Un slate largo con preset lento puede tardar varios minutos: el límite
+      // se escala con la duración (6x por segundo, mínimo 10 min).
+      const timeoutMs = Math.max(10, draft.durationSec * 6) * 60 * 1000;
       const timer = setTimeout(() => {
         try { proc.kill('SIGKILL'); } catch { /* ignore */ }
         reject(new Error('Tiempo agotado generando el slate.'));
-      }, 10 * 60 * 1000);
+      }, timeoutMs);
       proc.stderr.on('data', (c: Buffer) => { if (stderr.length < 8192) stderr += c.toString('utf-8'); });
       proc.on('error', (err) => { clearTimeout(timer); reject(err); });
       proc.on('close', (code) => {
@@ -308,6 +314,15 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
         if (code === 0 && fs.existsSync(tmpPlaylist)) resolve();
         else reject(new Error(`ffmpeg salió con código ${code}: ${stderr.slice(-400)}`));
       });
+    }).catch((err) => {
+      // Render fallido: no dejar segmentos a medias ni playlist temporal.
+      fs.rmSync(tmpPlaylist, { force: true });
+      if (!fs.existsSync(path.join(dir, 'index.m3u8'))) {
+        for (const entry of fs.readdirSync(dir)) {
+          if (/^seg_\d+\.ts$/.test(entry)) fs.rmSync(path.join(dir, entry), { force: true });
+        }
+      }
+      throw err;
     });
 
     // Reemplazo atómico de la playlist y limpieza de los segmentos que la nueva
@@ -386,13 +401,18 @@ export function listPlantaSlates(): SlateSummary[] {  if (!fs.existsSync(PLANTA_
   for (const entry of fs.readdirSync(PLANTA_CONT_DIR)) {
     const dir = path.join(PLANTA_CONT_DIR, entry);
     const playlistPath = path.join(dir, 'index.m3u8');
-    if (!fs.statSync(dir).isDirectory() || !fs.existsSync(playlistPath)) continue;
-    const playlist = fs.readFileSync(playlistPath, 'utf-8');
-    const segmentCount = (playlist.match(/^#EXTINF/gm) || []).length;
+    const metaPath = path.join(dir, 'slate.json');
+    if (!fs.statSync(dir).isDirectory()) continue;
+    // Se listan también los que quedaron sin render (solo slate.json): así el
+    // diseño no desaparece de la vista aunque ffmpeg haya fallado.
+    if (!fs.existsSync(playlistPath) && !fs.existsSync(metaPath)) continue;
+    const segmentCount = fs.existsSync(playlistPath)
+      ? (fs.readFileSync(playlistPath, 'utf-8').match(/^#EXTINF/gm) || []).length
+      : 0;
     let name = entry;
     let durationSec = 0;
     try {
-      const meta = JSON.parse(fs.readFileSync(path.join(dir, 'slate.json'), 'utf-8')) as SlateDraft;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as SlateDraft;
       name = meta.name || entry;
       durationSec = meta.durationSec || 0;
     } catch {
@@ -404,7 +424,7 @@ export function listPlantaSlates(): SlateSummary[] {  if (!fs.existsSync(PLANTA_
       durationSec,
       segmentCount,
       playlistUrl: `/planta/cont/${entry}/index.m3u8`,
-      updatedAt: fs.statSync(playlistPath).mtime.toISOString(),
+      updatedAt: fs.statSync(fs.existsSync(playlistPath) ? playlistPath : metaPath).mtime.toISOString(),
     });
   }
   return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

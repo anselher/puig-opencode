@@ -825,10 +825,11 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
               <div className="mt-1 flex items-center gap-1">
                 <button
                   type="button"
+                  disabled={s.segmentCount === 0}
                   onClick={() => setPlayerSlug(s.slug)}
-                  className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+                  className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A] disabled:opacity-40"
                 >
-                  <Play className="h-3 w-3" /> Ver
+                  <Play className="h-3 w-3" /> {s.segmentCount === 0 ? 'Sin render' : 'Ver'}
                 </button>
                 <button
                   type="button"
