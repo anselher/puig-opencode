@@ -357,6 +357,25 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
           />
           <span className="text-[10px] text-slate-500 dark:text-slate-400">seg</span>
         </label>
+        <label className="flex items-center gap-1.5">
+          <span className={labelCls}>Calidad</span>
+          <select
+            value={draft.renderPreset ?? 'equilibrado'}
+            onChange={(e) =>
+              setDraft((d) => ({
+                ...d,
+                renderPreset: e.target.value as PlantaSlateDraft['renderPreset'],
+              }))
+            }
+            title="El render se hace una sola vez: más calidad = más CPU durante la creación"
+            className={`${fieldCls} w-28`}
+          >
+            <option value="rapido">Rápido</option>
+            <option value="equilibrado">Equilibrado</option>
+            <option value="calidad">Calidad</option>
+            <option value="maxima">Máxima</option>
+          </select>
+        </label>
         <button
           type="button"
           disabled={busy || uploading}

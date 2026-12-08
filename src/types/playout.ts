@@ -640,6 +640,8 @@ export interface PlantaSlateDraft {
   durationSec: number;
   background: PlantaSlateBackground;
   elements: PlantaSlateElement[];
+  /** Calidad del render (se hace una sola vez; más lento = mejor compresión). */
+  renderPreset?: 'rapido' | 'equilibrado' | 'calidad' | 'maxima';
 }
 
 export interface PlantaSlateSummary {

@@ -44,7 +44,18 @@ export interface SlateDraft {
   durationSec: number;
   background: SlateBackground;
   elements: SlateElement[];
+  renderPreset?: 'rapido' | 'equilibrado' | 'calidad' | 'maxima';
 }
+
+// El render es único (luego solo se copia): se puede pagar calidad a cambio de
+// CPU. El equipo comparte núcleos con el canal en vivo, así que no se usa la
+// más lenta por defecto.
+const RENDER_PRESETS: Record<string, string> = {
+  rapido: 'ultrafast',
+  equilibrado: 'veryfast',
+  calidad: 'medium',
+  maxima: 'slow',
+};
 
 export interface SlateSummary {
   slug: string;
@@ -137,7 +148,13 @@ function validateDraft(input: unknown): SlateDraft {
       fromSec: kind === 'countdown' ? fromSec : undefined,
     };
   });
-  return { name, durationSec, background, elements: clean };
+  return {
+    name,
+    durationSec,
+    background,
+    elements: clean,
+    renderPreset: d.renderPreset && RENDER_PRESETS[d.renderPreset] ? d.renderPreset : 'equilibrado',
+  };
 }
 
 const fontUrlCache = new Map<string, string>();
@@ -259,7 +276,7 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
       '-profile:v', 'main',
       '-level', '4.0',
       '-pix_fmt', 'yuv420p',
-      '-preset', 'ultrafast',
+      '-preset', RENDER_PRESETS[draft.renderPreset ?? 'equilibrado'] ?? 'veryfast',
       '-crf', '22',
       '-g', String(SLATE_FPS),
       '-keyint_min', String(SLATE_FPS),
