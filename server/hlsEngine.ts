@@ -1873,6 +1873,9 @@ export function buildLiveHlsManifest(params: {
   let prevQueueId: string | null = null;
   let openCueEventId: string | null = null;
   let prevServeDirect: boolean | null = null;
+  // Posición máxima ya emitida por ítem en esta ventana: evita repetir contenido
+  // cuando la alineación a la rejilla del origen quisiera retroceder.
+  const srcHighWater = new Map<string, number>();
 
   // === Pase directo (opcional, PUIG_LIVE_PASSTHROUGH=1) ===
   // EXPERIMENTAL, APAGADO POR DEFECTO. Probado el 2026-12-07 en el canal real y
@@ -1953,7 +1956,37 @@ export function buildLiveHlsManifest(params: {
     // window starts at a source-segment boundary. This is what allows the encoder
     // to stream-copy videoteca HLS instead of transcoding 720p on this CPU.
     const snapToSegGrid = (sec: number): number => Math.floor(sec / segDur + 1e-6) * segDur;
-    const snappedStarts = schedule.queue.map((q) => snapToSegGrid(q.startSecOfDay));
+    // Dentro de una tanda NO se ajusta a la rejilla: los spots son una secuencia
+    // contigua con duraciones arbitrarias; ajustar cada inicio al bucket de 4 s
+    // desplaza el contenido en cada frontera (microcortes, y al final del bloque
+    // sobra tiempo que se rellena con la tarjeta de slate).
+    const adBlockIdx = new Set<number>();
+    {
+      let inBlock = false;
+      schedule.queue.forEach((q, qi) => {
+        if (q.scte35?.signal === 'CUE-OUT') inBlock = true;
+        if (inBlock) adBlockIdx.add(qi);
+        if (q.scte35?.signal === 'CUE-IN') inBlock = false;
+      });
+      if (adBlockIdx.size === 0) {
+        // sin marcadores SCTE: tramos contiguos de ítems publicitarios
+        let run: number[] = [];
+        const flush = () => {
+          if (run.some((k) => schedule.queue[k].itemType === 'ad_creative')) {
+            run.forEach((k) => adBlockIdx.add(k));
+          }
+          run = [];
+        };
+        schedule.queue.forEach((q, qi) => {
+          if (q.itemType === 'ad_creative' || q.itemType === 'bumper' || q.itemType === 'slate_filler') run.push(qi);
+          else flush();
+        });
+        flush();
+      }
+    }
+    const snappedStarts = schedule.queue.map((q, qi) =>
+      adBlockIdx.has(qi) ? q.startSecOfDay : snapToSegGrid(q.startSecOfDay)
+    );
 
     while (segDur - cursorOffsetInWin >= 0.04 && guard < 8) {
       guard++;
@@ -1987,9 +2020,13 @@ export function buildLiveHlsManifest(params: {
         ? Math.max(0, Math.round((targetSecOfDay - itemGridStart) * 1000) / 1000)
         : 0;
       // El ítem puede haberse acabado aunque su slot de rejilla siga (outSec no
-      // llega a gridEnd): ese resto se rellena con slate, no con un segmento
-      // fantasma que el reproductor esperaría en vano.
-      const itemExhausted = Boolean(item && item.inSec + itemOffset >= item.outSec - 0.001);
+      // llega a gridEnd, o ya emitimos todo su contenido): ese resto se rellena
+      // con slate, no con un segmento fantasma que el reproductor esperaría en vano.
+      const itemExhausted = Boolean(
+        item &&
+          (item.inSec + itemOffset >= item.outSec - 0.001 ||
+            (srcHighWater.get(item.id) ?? 0) >= item.outSec - 0.001)
+      );
       if (!item || itemExhausted) {
         if (prevQueueId !== null && prevQueueId !== '__slate_gap__') {
           if (openCueEventId) {
@@ -2207,9 +2244,7 @@ export function buildLiveHlsManifest(params: {
       if (vodHls && !specExternalUrl && vodHls.segments.length > 0) {
         // Alinear cuando la mayor parte del origen comparte la rejilla del bucket.
         // El umbral no exige el 100 %: un spot con cola de 2,8 s o 3 s (peganga,
-        // bumper) sigue calificando. Los segmentos que no duran ≈segDur se
-        // descartan al buscar el corte, así que una rejilla fina (1,07 s) no
-        // repite contenido: simplemente no hay candidato y se transcodifica.
+        // bumper) sigue calificando.
         const alignedSegs = vodHls.segments.filter(
           (sg) => Math.abs(sg.durationSec - segDur) <= 0.05
         );
@@ -2217,22 +2252,24 @@ export function buildLiveHlsManifest(params: {
         if (sameGrid) {
           let bestStart = -1;
           let bestDist = 2.5;
-          for (const sg of alignedSegs) {
+          // Candidatos: TODOS los inicios, no solo los de 4 s. Si el más cercano
+          // es una cola corta, se usa igual: el corte se declara con su duración
+          // real y el resto del bucket lo llena el siguiente ítem. Retroceder a
+          // un segmento anterior repetiría contenido (se veía un tramo dos veces).
+          for (const sg of vodHls.segments) {
             const d = Math.abs(sg.startSec - srcStartRaw);
             if (d < bestDist) {
               bestDist = d;
               bestStart = sg.startSec;
             }
           }
-          // Nunca adelantar el corte más allá del final del ítem: si la ventana
-          // alineada no cabe completa, el .ts saldría más corto que su EXTINF y
-          // dejaría un hueco. Transcodificar ese único bucket es más seguro.
-          if (
-            bestStart >= 0 &&
-            bestStart < item.outSec - 0.04 &&
-            bestStart + segDuration <= item.outSec + 0.001
-          ) {
-            srcStart = Math.round(bestStart * 1000) / 1000;
+          if (bestStart >= 0 && bestStart < item.outSec - 0.04) {
+            // Nunca retroceder por debajo de lo ya emitido de este ítem.
+            if (bestStart < (srcHighWater.get(item.id) ?? 0) - 0.001) {
+              bestStart = -1;
+            } else {
+              srcStart = Math.round(bestStart * 1000) / 1000;
+            }
           }
         }
       }
@@ -2277,6 +2314,7 @@ export function buildLiveHlsManifest(params: {
           serveDirect: true,
         });
         createdSegFiles.push(segFile);
+        srcHighWater.set(item.id, Math.max(srcHighWater.get(item.id) ?? 0, directSeg.endSec));
         // El PTS del segmento es el del origen; el PDT lo ancla al reloj del canal.
         // Si venimos de un segmento rebasado dentro del mismo ítem (cola del clip),
         // hay un salto de PTS: se marca como discontinuidad para que el player
@@ -2319,6 +2357,7 @@ export function buildLiveHlsManifest(params: {
       });
 
       createdSegFiles.push(segFile);
+      srcHighWater.set(item.id, Math.max(srcHighWater.get(item.id) ?? 0, srcOut));
       if (prevServeDirect === true && !isNewItem) lines.push('#EXT-X-DISCONTINUITY');
       prevServeDirect = false;
       lines.push(
