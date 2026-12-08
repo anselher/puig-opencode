@@ -912,6 +912,16 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
             covering.length === 1
               ? covering[0].fullPath
               : `concat:${covering.slice(0, 2).map((s) => s.fullPath).join('|')}`;
+          // Si el bucket ES el segmento completo del origen, no cortar con -t: el
+          // audio AAC arranca ~53 ms antes que el vídeo, así que un corte a 4,000
+          // incluye el frame que cruza el límite y el siguiente bucket arranca
+          // 33 ms después → un micro-hueco de un frame por segmento. Copiando el
+          // segmento entero, vídeo y audio quedan continuos entre buckets.
+          const coversWholeSegment =
+            covering.length === 1 &&
+            offsetInFirst < 0.12 &&
+            winEnd >= covering[0].endSec - 0.001 &&
+            spec.durationSec >= covering[0].durationSec - 0.001;
 
           if (canStreamCopy) {
             try {
@@ -925,7 +935,7 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
                 '-copyts',
                 '-start_at_zero',
                 '-i', inputArg,
-                '-t', spec.durationSec.toFixed(3),
+                ...(coversWholeSegment ? [] : ['-t', spec.durationSec.toFixed(3)]),
                 '-c', 'copy',
                 '-muxdelay', '0',
                 '-muxpreload', '0',
