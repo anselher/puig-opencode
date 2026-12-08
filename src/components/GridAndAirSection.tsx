@@ -1193,6 +1193,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
 
   const nextBoundaryMin = Math.ceil((liveMinOfDay + 0.1) / 30) * 30;
   const fullHlsUrl = `${window.location.origin}/api/hls/live.m3u8`;
+  const fullCleanUrl = `${window.location.origin}/api/hls/live-clean.m3u8`;
   const fullEpgUrl = `${window.location.origin}/api/hls/epg.xml`;
 
   // navigator.clipboard solo existe en contextos seguros (https o localhost) y la
@@ -2495,10 +2496,11 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                   <div className="font-semibold text-slate-800 dark:text-slate-200">URLs para Players (HLS y EPG):</div>
                   {[
                     { key: 'hls', label: 'HLS en vivo (.m3u8)', value: fullHlsUrl },
+                    { key: 'clean', label: 'HLS sin SCTE-35 (proveedores)', value: fullCleanUrl },
                     { key: 'epg', label: 'Guía EPG (XML)', value: fullEpgUrl },
                   ].map((row) => (
                     <div key={row.key} className="flex items-center gap-1.5">
-                      <span className="w-36 shrink-0 text-[11px] font-semibold text-slate-600 dark:text-slate-400">{row.label}</span>
+                      <span className="w-44 shrink-0 text-[11px] font-semibold text-slate-600 dark:text-slate-400">{row.label}</span>
                       <input
                         type="text"
                         readOnly

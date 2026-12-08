@@ -922,7 +922,7 @@ export function buildHlsManifest(
     durationSec: number;
     unavailable: boolean;
   }) => void,
-  opts?: { nowMsOverride?: number; warmAhead?: boolean }
+  opts?: { nowMsOverride?: number; warmAhead?: boolean; replaceAdsWithSlate?: boolean }
 ): string {
   const resolvedSources = (
     sources ?? readJson<MediaAsset[]>(resolveConfinedPath(LAB_DIR, 'sources.json'), [])
@@ -939,6 +939,7 @@ export function buildHlsManifest(
     onLoopItemAired,
     nowMsOverride: opts?.nowMsOverride,
     warmAhead: opts?.warmAhead,
+    replaceAdsWithSlate: opts?.replaceAdsWithSlate,
   });
 }
 

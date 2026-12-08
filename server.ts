@@ -908,9 +908,12 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.get('/api/hls/live.m3u8', (_req, res) => {
+  // Playlist para players: la normal lleva la señalización SCTE-35 y la
+  // "live-clean" la quita (proveedores externos que no deben recibir CUE-OUT/IN
+  // ni DATERANGE). Las discontinuidades estructurales se conservan en ambas.
+  const serveLivePlaylist = (res: import('express').Response, stripScte35: boolean) => {
     const state = getWorkspaceState();
-    const m3u8 = buildHlsManifest(
+    let m3u8 = buildHlsManifest(
       state.schedule,
       state.loop,
       state.metadataConfig,
@@ -919,12 +922,22 @@ async function startServer(): Promise<void> {
       state.avails,
       state.adConnector,
       (item) => logAiredQueueItem(item, state.activeGridDate),
-      (info) => logAiredLoopItem(info, state.activeGridDate)
+      (info) => logAiredLoopItem(info, state.activeGridDate),
+      stripScte35 ? { replaceAdsWithSlate: true } : undefined
     );
+    if (stripScte35) {
+      m3u8 = m3u8
+        .split('\n')
+        .filter((line) => !/^#EXT-X-(CUE-(OUT|IN)|DATERANGE)/.test(line.trim()))
+        .join('\n');
+    }
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(m3u8);
-  });
+  };
+
+  app.get('/api/hls/live.m3u8', (_req, res) => serveLivePlaylist(res, false));
+  app.get('/api/hls/live-clean.m3u8', (_req, res) => serveLivePlaylist(res, true));
 
   // Precalentado por delante del borde vivo: cada 3 s se construye la ventana
   // como si fuera 24 s más tarde y se generan los .ts que el reproductor pedirá

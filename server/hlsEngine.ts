@@ -1647,6 +1647,12 @@ export function buildLiveHlsManifest(params: {
   nowMsOverride?: number;
   /** Precalienta todos los segmentos futuros, no solo el borde. */
   warmAhead?: boolean;
+  /**
+   * Sustituye los comerciales por un slate con cuenta atrás (segundos que
+   * quedan de la tanda). Se usa en la playlist limpia para proveedores externos,
+   * que no deben recibir los spots.
+   */
+  replaceAdsWithSlate?: boolean;
 }): string {
   const {
     schedule,
@@ -1939,6 +1945,7 @@ export function buildLiveHlsManifest(params: {
       let item: PlayoutQueueItem | null = null;
       let itemGridStart = 0;
       let itemGridEnd = 0;
+      let itemIndex = -1;
       for (let qi = 0; qi < schedule.queue.length; qi++) {
         const q = schedule.queue[qi];
         const gridStart = snappedStarts[qi];
@@ -1948,6 +1955,7 @@ export function buildLiveHlsManifest(params: {
           item = q;
           itemGridStart = gridStart;
           itemGridEnd = gridEnd;
+          itemIndex = qi;
           break;
         }
       }
@@ -2012,6 +2020,46 @@ export function buildLiveHlsManifest(params: {
           openCueEventId = null;
         }
         lines.push('#EXT-X-DISCONTINUITY');
+      }
+
+      // Variante limpia para proveedores externos: en vez de los spots se emite
+      // un slate con cuenta atrás hasta el final de la tanda (sin SCTE-35).
+      if (params.replaceAdsWithSlate && item.itemType === 'ad_creative') {
+        const slateAsset = assetMap.get(slateInfo.activeSlateId);
+        let blockEndSec = item.endSecOfDay;
+        for (let qi = itemIndex + 1; qi < schedule.queue.length; qi++) {
+          const q = schedule.queue[qi];
+          if (q.itemType !== 'ad_creative' && q.itemType !== 'slate_filler') break;
+          blockEndSec = q.endSecOfDay;
+        }
+        const remainingSec = Math.max(0, Math.round(blockEndSec - targetSecOfDay));
+        const slateSegDur = Math.max(
+          0.04,
+          Math.round(Math.min(segDur - cursorOffsetInWin, itemGridEnd - targetSecOfDay) * 1000) / 1000
+        );
+        const segFile = registerSegmentSpec({
+          title: `Tanda en curso · vuelve en ${remainingSec}s`,
+          badge: 'TANDA PUBLICITARIA',
+          accentHex: slateInfo.accentHex || '#F59E0B',
+          channelName: metadataConfig.channelName,
+          targetResolution: targetRes,
+          targetFps,
+          rateMode,
+          durationSec: slateSegDur,
+          ptsOffset: Math.round((bucket * segDur + cursorOffsetInWin) * 1000) / 1000,
+          srcStartSec: 0,
+          localFilePath: resolveLocalMediaFile(slateAsset),
+          externalMediaUrl: null,
+          inSecLabel: 0,
+          outSecLabel: slateSegDur,
+        });
+        createdSegFiles.push(segFile);
+        lines.push(`#EXTINF:${slateSegDur.toFixed(3)},[${item.startClock}] TANDA · vuelve en ${remainingSec}s`);
+        lines.push(`/api/hls/segments/${segFile}`);
+        prevQueueId = item.id;
+        cursorOffsetInWin = Math.round((cursorOffsetInWin + slateSegDur) * 1000) / 1000;
+        if (segDur - cursorOffsetInWin >= 0.04 && itemGridEnd <= winStartSecOfDay) break;
+        continue;
       }
 
       if ((prevQueueId === null || isNewItem) && item.scte35?.signal === 'CUE-OUT') {
