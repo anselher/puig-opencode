@@ -322,6 +322,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const podOrderedItems = [...draftPod.items].sort(
     (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
   );
+  // Rejilla de la timeline: línea fina cada 4 s (bucket) y marcada cada 30 s.
+  const podGridBg = `repeating-linear-gradient(to right, rgba(148,163,184,0.55) 0 1px, transparent 1px ${
+    (30 / podWorkspaceSec) * 100
+  }%), repeating-linear-gradient(to right, rgba(148,163,184,0.3) 0 1px, transparent 1px ${
+    (4 / podWorkspaceSec) * 100
+  }%)`;
   const selectedPodIndex = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
   const selectedPodStartSec = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
   // Clip bajo la aguja (si no hay, la aguja está en un hueco: se ve negro).
@@ -2013,13 +2019,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 data-pod-track
                 className="relative flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
                 style={{
-                  // Rejilla de la timeline: línea fina cada 4 s (bucket) y más
-                  // marcada cada 30 s, para ver qué cae dentro o fuera de límites.
-                  backgroundImage: `repeating-linear-gradient(to right, rgba(100,116,139,0.5) 0 1px, transparent 1px ${
-                    (30 / podWorkspaceSec) * 100
-                  }%), repeating-linear-gradient(to right, rgba(100,116,139,0.22) 0 1px, transparent 1px ${
-                    (4 / podWorkspaceSec) * 100
-                  }%)`,
+                  // Rejilla de la timeline (visible en los huecos y, con la capa
+                  // de abajo, también por encima de los clips).
+                  backgroundImage: podGridBg,
                 }}
               >
                 {draftPod.items.map((item) => {
@@ -2235,6 +2237,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   className="pointer-events-none absolute inset-y-0 right-0 bg-black/30"
                   style={{ left: `${(draftPod.targetDurationSec / podWorkspaceSec) * 100}%` }}
                 />
+
+                {/* Rejilla por encima de los clips (4 s / 30 s) */}
+                <div className="pointer-events-none absolute inset-0 z-[5]" style={{ backgroundImage: podGridBg }} />
 
                 {/* Aguja de reproduccion: solo la linea (el nodo vive en el reglo) */}
                 <div
