@@ -69,8 +69,7 @@ function isM3u8Src(url?: string | null): boolean {
   return url.split(/[?#]/)[0].trim().toLowerCase().endsWith('.m3u8');
 }
 
-const HlsSmartVideo: React.FC<{ src: string; className?: string }> = ({ src, className }) => {
-  const ref = useRef<HTMLVideoElement | null>(null);
+const HlsSmartVideo: React.FC<{ src: string; className?: string }> = ({ src, className }) => {  const ref = useRef<HTMLVideoElement | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -113,6 +112,36 @@ const HlsSmartVideo: React.FC<{ src: string; className?: string }> = ({ src, cla
         </div>
       )}
     </div>
+  );
+};
+
+// Vista previa silenciosa del slate de planta configurado, para el recuadro de
+// corte publicitario del marcador (modo "Clip").
+const BreakSlatePreview: React.FC<{ src: string }> = ({ src }) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const vid = ref.current;
+    if (!vid || !src) return undefined;
+    if (Hls.isSupported()) {
+      const hls = new Hls({ maxBufferLength: 20 });
+      hls.loadSource(src);
+      hls.attachMedia(vid);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        vid.play().catch(() => {});
+      });
+      return () => hls.destroy();
+    }
+    if (vid.canPlayType('application/vnd.apple.mpegurl')) vid.src = src;
+    return undefined;
+  }, [src]);
+  return (
+    <video
+      ref={ref}
+      muted
+      loop
+      playsInline
+      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-60"
+    />
   );
 };
 
@@ -507,7 +536,21 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
   const [markerPlaying, setMarkerPlaying] = useState<boolean>(false);
   const [markerPanelTab, setMarkerPanelTab] = useState<'list' | 'inspector' | 'clips'>('list');
   const [previewEditedMode, setPreviewEditedMode] = useState<boolean>(true);
-  const [breakVisualMode, setBreakVisualMode] = useState<'slate' | 'black'>('slate');
+  const [breakVisualMode, setBreakVisualMode] = useState<'slate' | 'black' | 'clip'>('slate');
+  // Slate de planta configurado (para el modo "Clip" del recuadro de corte).
+  const [tandaSlateSlug, setTandaSlateSlug] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/planta/config')
+      .then((r) => r.json())
+      .then((c) => {
+        if (!cancelled) setTandaSlateSlug(c?.tandaSlateSlug ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [markInSec, setMarkInSec] = useState<number | null>(null);
   const [timelineZoom, setTimelineZoom] = useState<1 | 2 | 5 | 10 | 25>(1);
   const [activeBreakState, setActiveBreakState] = useState<{
@@ -4236,11 +4279,13 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setBreakVisualMode((m) => (m === 'slate' ? 'black' : 'slate'))}
-                      title="Elige cómo visualizar los espacios de Ad Break durante la reproducción"
+                      onClick={() =>
+                        setBreakVisualMode((m) => (m === 'slate' ? 'black' : m === 'black' ? 'clip' : 'slate'))
+                      }
+                      title="Elige cómo visualizar los espacios de Ad Break: slate simulado, negro o el clip de planta configurado"
                       className="rounded-[3px] bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-amber-300 border border-amber-500/40 hover:bg-slate-700"
                     >
-                      Break: {breakVisualMode === 'black' ? 'Negro' : 'Slate'}
+                      Break: {breakVisualMode === 'black' ? 'Negro' : breakVisualMode === 'clip' ? 'Clip' : 'Slate'}
                     </button>
                   </div>
                 </div>
@@ -4356,6 +4401,9 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               : 'bg-gradient-to-br from-[#0F172A] via-[#17253D] to-[#0B1320] text-white'
                           }`}
                         >
+                          {breakVisualMode === 'clip' && tandaSlateSlug && (
+                            <BreakSlatePreview src={`/api/planta/hls/${tandaSlateSlug}/index.m3u8`} />
+                          )}
                           {!isBlack && (
                             <div
                               className="pointer-events-none absolute inset-0 opacity-15"
@@ -4385,10 +4433,12 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                             </span>
                             <button
                               type="button"
-                              onClick={() => setBreakVisualMode((m) => (m === 'slate' ? 'black' : 'slate'))}
+                              onClick={() =>
+                                setBreakVisualMode((m) => (m === 'slate' ? 'black' : m === 'black' ? 'clip' : 'slate'))
+                              }
                               className="rounded bg-white/10 hover:bg-white/20 px-2 py-0.5 font-mono text-[10px] text-slate-200"
                             >
-                              Ver como {isBlack ? 'Slate' : 'Negro'}
+                              Ver como {isBlack ? 'Slate' : breakVisualMode === 'clip' ? 'Negro' : 'Clip'}
                             </button>
                           </div>
 
