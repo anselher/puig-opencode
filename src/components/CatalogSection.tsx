@@ -4450,22 +4450,28 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                   ? `Tanda: ${pod.name}`
                                   : activeBreakState.node.note || 'Inserción SCTE-35'}
                             </div>
-                            <div className="font-mono text-4xl font-black tracking-tight text-amber-400 tabular-nums">
-                              {formatDuration(remInt)}
-                            </div>
-                            <div className="font-mono text-[11px] text-slate-300">
-                              Restante de {formatDuration(totalBreak)} ({totalBreak}s) · Nodo @{' '}
-                              {formatDuration(activeBreakState.node.atSec)}
-                            </div>
+                            {breakVisualMode !== 'clip' && (
+                              <div className="font-mono text-4xl font-black tracking-tight text-amber-400 tabular-nums">
+                                {formatDuration(remInt)}
+                              </div>
+                            )}
+                            {breakVisualMode !== 'clip' && (
+                              <div className="font-mono text-[11px] text-slate-300">
+                                Restante de {formatDuration(totalBreak)} ({totalBreak}s) · Nodo @{' '}
+                                {formatDuration(activeBreakState.node.atSec)}
+                              </div>
+                            )}
                           </div>
 
                           <div className="relative space-y-2">
-                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
-                              <div
-                                className="h-full bg-amber-400 transition-all duration-200"
-                                style={{ width: `${elapsedPct}%` }}
-                              />
-                            </div>
+                            {breakVisualMode !== 'clip' && (
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                                <div
+                                  className="h-full bg-amber-400 transition-all duration-200"
+                                  style={{ width: `${elapsedPct}%` }}
+                                />
+                              </div>
+                            )}
                             <div className="flex items-center justify-between text-[10px]">
                               <span className="font-mono text-slate-400">
                                 SCTE-35 #{activeBreakState.node.scte35EventId || 'AUTO'}
