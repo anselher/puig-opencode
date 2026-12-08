@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   Lock,
+  Magnet,
   Minus,
   Plus,
   Power,
@@ -287,6 +288,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const [podPlaying, setPodPlaying] = useState(false);
   // Zoom horizontal de la timeline (1x = toda la tanda visible).
   const [podZoom, setPodZoom] = useState(1);
+  // Imán: pega al borde de otro clip o a la aguja al mover/recortar.
+  const [podSnap, setPodSnap] = useState(true);
   const [podLibFilter, setPodLibFilter] = useState<'ads_promos' | 'bumpers' | 'all'>('ads_promos');
 
   useEffect(() => {
@@ -321,6 +324,16 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   );
   const selectedPodIndex = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
   const selectedPodStartSec = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
+  // Clip bajo la aguja (si no hay, la aguja está en un hueco: se ve negro).
+  const podPlayheadItem =
+    podOrderedItems.find((it) => {
+      const p = podPositions[it.id] ?? 0;
+      return podPlayheadSec >= p && podPlayheadSec < p + it.durationSec;
+    }) ?? null;
+
+  // Pega un tiempo candidato a la aguja (si el imán está activo).
+  const snapToPlayhead = (candidate: number, tolerance = 2): number =>
+    podSnap && Math.abs(candidate - podPlayheadSec) < tolerance ? podPlayheadSec : candidate;
   const selectedPodInSec = selectedPodItem?.inSec ?? 0;
   const selectedPodContentDur = selectedPodItem?.durationSec ?? 0;
   const podAdvanceGuardRef = useRef(false);
@@ -1849,6 +1862,18 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   />
                   <span className="font-mono text-[10px] tabular-nums">{podZoom.toFixed(1)}x</span>
                 </label>
+                <button
+                  type="button"
+                  onClick={() => setPodSnap((v) => !v)}
+                  title="Imán: pega los bordes a la aguja y a otros clips"
+                  className={`inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[10px] font-semibold ${
+                    podSnap
+                      ? 'border-amber-500 bg-amber-500 text-slate-950'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  <Magnet className="h-3 w-3" /> Imán
+                </button>
               </div>
             </div>
 
@@ -1938,7 +1963,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             }
                           }
                         }
-                        if (bestEdge !== null) next = bestEdge;
+                        if (podSnap && bestEdge !== null) next = bestEdge;
+                        if (podSnap) next = snapToPlayhead(next, 2);
                         // Nunca solapar otro clip: se acota entre sus bordes.
                         const { prevEnd, nextStart } = neighborEdges(item.id, next);
                         next = Math.max(prevEnd, Math.min(nextStart - item.durationSec, next));
@@ -2006,7 +2032,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           const maxIn = tr.startIn + tr.startDur - 0.5;
                           const { prevEnd } = neighborEdges(item.id, tr.startPos);
                           const minIn = Math.max(0, tr.startIn - (tr.startPos - prevEnd));
-                          const nextIn = Math.max(minIn, Math.min(maxIn, Math.round((tr.startIn + deltaSec) * 10) / 10));
+                          const rawIn = Math.max(minIn, Math.min(maxIn, Math.round((tr.startIn + deltaSec) * 10) / 10));
+                          // Imán a la aguja: el nuevo inicio se pega a la línea roja.
+                          const snappedStart = snapToPlayhead(tr.startPos + (rawIn - tr.startIn));
+                          const nextIn = Math.max(
+                            minIn,
+                            Math.min(maxIn, Math.round((tr.startIn + (snappedStart - tr.startPos)) * 10) / 10)
+                          );
                           const nextDur = Math.max(0.5, Math.round((tr.startDur - (nextIn - tr.startIn)) * 10) / 10);
                           setDraftPod((p) => ({
                             ...p,
@@ -2059,7 +2091,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             0.5,
                             Math.min((asset?.durationSec ?? 3600) - tr.startIn, maxBySpace)
                           );
-                          const next = Math.max(0.5, Math.min(maxDur, Math.round((tr.startDur + deltaSec) * 10) / 10));
+                          const rawDur = Math.max(0.5, Math.min(maxDur, Math.round((tr.startDur + deltaSec) * 10) / 10));
+                          // Imán a la aguja: el extremo final se pega a la línea roja.
+                          const snappedEdge = snapToPlayhead(tr.startPos + rawDur);
+                          const next = Math.max(0.5, Math.min(maxDur, Math.round((snappedEdge - tr.startPos) * 10) / 10));
                           setDraftPod((p) => ({
                             ...p,
                             items: p.items.map((i) => (i.id === item.id ? { ...i, durationSec: next } : i)),
@@ -2344,12 +2379,22 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   </span>
                 </div>
                 <div className="bg-[#EDF1F7] p-2 dark:bg-[#0B0F16] space-y-1.5">
-                  <video
-                    ref={podVideoRef}
-                    muted
-                    playsInline
-                    className="aspect-video w-full rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black object-contain"
-                  />
+                  <div className="relative">
+                    <video
+                      ref={podVideoRef}
+                      muted
+                      playsInline
+                      className="aspect-video w-full rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black object-contain"
+                    />
+                    {!podPlayheadItem && (
+                      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center rounded-[3px] bg-black font-mono text-[11px] text-slate-500">
+                        <span className="text-[13px] font-bold text-slate-400">HUECO</span>
+                        <span>
+                          {formatDuration(podPlayheadSec)} · sin clip
+                        </span>
+                      </div>
+                    )}
+                  </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
