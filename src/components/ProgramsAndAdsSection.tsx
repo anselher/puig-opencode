@@ -337,25 +337,37 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const selectedPodInSec = selectedPodItem?.inSec ?? 0;
   const selectedPodContentDur = selectedPodItem?.durationSec ?? 0;
   const podAdvanceGuardRef = useRef(false);
+  // Punto pedido al elegir un clip (lo consume el efecto de cambio de clip).
+  const podSeekTargetRef = useRef<number | null>(null);
+
+  // Busca un punto del medio sin que los timeupdate intermedios muevan la aguja.
+  const seekVideoTo = (time: number) => {
+    const vid = podVideoRef.current;
+    if (!vid) return;
+    podPendingSeekRef.current = time;
+    try {
+      vid.currentTime = time;
+    } catch {
+      podPendingSeekRef.current = null;
+    }
+    window.setTimeout(() => {
+      podPendingSeekRef.current = null;
+    }, 800);
+  };
 
   // El monitor reproduce el tramo [inSec, inSec+duración]: al elegir un clip
   // recortado se arranca en su punto de entrada, no en el frame 0.
   useEffect(() => {
     const vid = podVideoRef.current;
     if (!vid) return;
-    // La aguja y el frame del monitor deben hablar del mismo punto.
     const pos = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
-    setPodPlayheadSec((prev) => (prev >= pos && prev < pos + selectedPodContentDur ? prev : pos));
-    if (podPendingSeekRef.current === null) podPendingSeekRef.current = selectedPodInSec;
-    if (vid.readyState >= 1 && podPendingSeekRef.current !== null) {
-      const pending = podPendingSeekRef.current;
-      podPendingSeekRef.current = null;
-      try {
-        vid.currentTime = pending;
-      } catch {
-        // si el medio no permite seek todavía, lo aplica loadedmetadata
-      }
-    }
+    // Si la aguja pidió un punto concreto, se respeta; si no, va al inicio del clip.
+    const wanted = podSeekTargetRef.current ?? pos;
+    podSeekTargetRef.current = null;
+    setPodPlayheadSec(wanted);
+    const srcTime = selectedPodInSec + Math.max(0, wanted - pos);
+    if (vid.readyState >= 1) seekVideoTo(srcTime);
+    else podPendingSeekRef.current = srcTime;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPodItemId]);
 
@@ -396,7 +408,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       return;
     }
     podAutoPlayRef.current = true;
-    podPendingSeekRef.current = next.inSec ?? 0;
+    podSeekTargetRef.current = podPositions[next.id] ?? 0;
     setSelectedPodItemId(next.id);
   };
 
@@ -428,11 +440,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const vid = podVideoRef.current;
     if (!vid) return undefined;
     const onTime = () => {
-      // En pausa la aguja manda el usuario (o el clip elegido); solo se sigue el
-      // reloj del video mientras reproduce, para no saltar a tiempos viejos.
+      // En pausa la aguja la manda el usuario (reglo, playlist, recortes): el
+      // reloj del video solo manda mientras reproduce.
       if (vid.paused) return;
-      // Mientras haya un seek pendiente (clip recién elegido) el reloj del video
-      // no habla de la aguja: se ignora hasta que el medio salte al punto.
+      // Mientras haya un seek pendiente el reloj del video no habla de la aguja.
       if (podPendingSeekRef.current !== null) return;
       setPodPlayheadSec(selectedPodStartSec + Math.max(0, vid.currentTime - selectedPodInSec));
       // El tramo recortado puede acabar antes que el medio: pasar al siguiente.
@@ -459,17 +470,28 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     };
     // Al terminar un clip sigue con el siguiente: el play corre toda la tanda.
     const onEnded = () => advancePod();
+    // Cuando el medio termina de saltar se libera el seek pendiente; la aguja no
+    // se toca (en pausa manda el usuario, reproduciendo manda timeupdate).
+    const onSeeked = () => {
+      podPendingSeekRef.current = null;
+      if (podAutoPlayRef.current) {
+        podAutoPlayRef.current = false;
+        vid.play().catch(() => {});
+      }
+    };
     vid.addEventListener('timeupdate', onTime);
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
     vid.addEventListener('loadedmetadata', onLoaded);
     vid.addEventListener('ended', onEnded);
+    vid.addEventListener('seeked', onSeeked);
     return () => {
       vid.removeEventListener('timeupdate', onTime);
       vid.removeEventListener('play', onPlay);
       vid.removeEventListener('pause', onPause);
       vid.removeEventListener('loadedmetadata', onLoaded);
       vid.removeEventListener('ended', onEnded);
+      vid.removeEventListener('seeked', onSeeked);
     };
   }, [selectedPodStartSec, selectedPodItemId, draftPod.items, podLeftTab]);
 
@@ -517,10 +539,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const itemIn = hit.inSec ?? 0;
     const srcTime = itemIn + (target - (podPositions[hit.id] ?? 0));
     if (hit.id !== selectedPodItemId) {
-      podPendingSeekRef.current = srcTime;
+      podSeekTargetRef.current = target;
       setSelectedPodItemId(hit.id);
     } else if (vid) {
-      vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, srcTime));
+      seekVideoTo(srcTime);
     }
   };
 
@@ -1938,7 +1960,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   aria-hidden="true"
                   className="pointer-events-none absolute -bottom-2 z-20 h-4 w-4 -translate-x-1/2 rounded-full border-2 border-white bg-red-500 shadow-md"
                   style={{
-                    left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, draftPod.targetDurationSec)) * 100))}%`,
+                    left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, podWorkspaceSec)) * 100))}%`,
                   }}
                 />
               </div>
@@ -2158,7 +2180,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 <div
                   className="pointer-events-none absolute inset-y-0 z-10 w-[2px] bg-red-500"
                   style={{
-                    left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, draftPod.targetDurationSec)) * 100))}%`,
+                    left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, podWorkspaceSec)) * 100))}%`,
                   }}
                 />
               </div>
