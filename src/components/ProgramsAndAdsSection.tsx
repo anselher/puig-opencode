@@ -273,6 +273,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const [podLibSearch, setPodLibSearch] = useState('');
   // Clip seleccionado en la playlist de la tanda (lo muestra el monitor).
   const [selectedPodItemId, setSelectedPodItemId] = useState<string | null>(null);
+  // Posición de cada clip en la mesa de trabajo (segundos desde el inicio).
+  // Los clips se pueden mover y dejar huecos; al guardar solo entran los 5 min.
+  const [podPositions, setPodPositions] = useState<Record<string, number>>({});
+  const podDragRef = useRef<{ id: string; startX: number; startPos: number; trackWidth: number } | null>(null);
   // Pestaña izquierda del paso 3: lista de tandas creadas o editor de la tanda.
   const [podLeftTab, setPodLeftTab] = useState<'tandas' | 'editor'>('tandas');
   // Reproductor de la tanda: la aguja de la timeline es su barra de progreso.
@@ -310,10 +314,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const selectedPodAsset = selectedPodItem
     ? state.sources.find((a) => a.id === selectedPodItem.assetId)
     : undefined;
-  const selectedPodIndex = draftPod.items.findIndex((i) => i.id === selectedPodItemId);
-  const selectedPodStartSec = draftPod.items
-    .slice(0, Math.max(0, selectedPodIndex))
-    .reduce((sum, i) => sum + i.durationSec, 0);
+  // Ventana de trabajo: la tanda más un minuto extra para armar y comprobar si cabe.
+  const podWorkspaceSec = Math.max(draftPod.targetDurationSec + 60, 60);
+  const podOrderedItems = [...draftPod.items].sort(
+    (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
+  );
+  const selectedPodIndex = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
+  const selectedPodStartSec = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
   const selectedPodInSec = selectedPodItem?.inSec ?? 0;
   const selectedPodContentDur = selectedPodItem?.durationSec ?? 0;
   const podAdvanceGuardRef = useRef(false);
@@ -343,8 +350,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     window.setTimeout(() => {
       podAdvanceGuardRef.current = false;
     }, 1200);
-    const idx = draftPod.items.findIndex((i) => i.id === selectedPodItemId);
-    const next = draftPod.items[idx + 1];
+    const idx = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
+    const next = podOrderedItems[idx + 1];
     if (!next) {
       setPodPlaying(false);
       return;
@@ -428,6 +435,21 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }
   }, [selectedPodItemId, draftPod.items]);
 
+  // Coloca los clips en secuencia la primera vez; después conserva la posición
+  // de cada uno (los huecos que abra el recorte o el arrastre se respetan).
+  useEffect(() => {
+    setPodPositions((prev) => {
+      const next: Record<string, number> = {};
+      let cursor = 0;
+      for (const it of draftPod.items) {
+        const p = prev[it.id];
+        next[it.id] = p !== undefined ? p : cursor;
+        cursor = next[it.id] + it.durationSec;
+      }
+      return next;
+    });
+  }, [draftPod.items]);
+
   const togglePodPlay = () => {    const vid = podVideoRef.current;
     if (!vid) return;
     if (vid.paused) vid.play().catch(() => {});
@@ -435,37 +457,25 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   };
 
   const seekPodTo = (sec: number) => {
-    const target = Math.max(0, Math.min(draftPod.targetDurationSec, sec));
-    const totalItemsSec = draftPod.items.reduce((sum, i) => sum + i.durationSec, 0);
-    // Zona de trabajo sin clip (más allá del último): solo mueve la aguja.
-    if (draftPod.items.length > 0 && target >= totalItemsSec - 0.001) {
-      setPodPlayheadSec(Math.min(target, totalItemsSec));
-      const vid = podVideoRef.current;
+    const target = Math.max(0, Math.min(podWorkspaceSec, sec));
+    const hit = podOrderedItems.find((it) => {
+      const p = podPositions[it.id] ?? 0;
+      return target >= p && target < p + it.durationSec;
+    });
+    setPodPlayheadSec(target);
+    const vid = podVideoRef.current;
+    if (!hit) {
+      // Hueco o zona sin clip: la aguja se mueve y el player se detiene.
       if (vid && !vid.paused) vid.pause();
       return;
     }
-    let acc = 0;
-    let idx = draftPod.items.length - 1;
-    for (let k = 0; k < draftPod.items.length; k++) {
-      if (target < acc + draftPod.items[k].durationSec) {
-        idx = k;
-        break;
-      }
-      acc += draftPod.items[k].durationSec;
-    }
-    const item = draftPod.items[idx];
-    if (!item) return;
-    const itemIn = item.inSec ?? 0;
-    setPodPlayheadSec(target);
-    if (item.id !== selectedPodItemId) {
-      podPendingSeekRef.current = itemIn + Math.max(0, target - acc);
-      setSelectedPodItemId(item.id);
-    } else {
-      const vid = podVideoRef.current;
-      if (vid) {
-        const srcTime = itemIn + Math.max(0, target - acc);
-        vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, srcTime));
-      }
+    const itemIn = hit.inSec ?? 0;
+    const srcTime = itemIn + (target - (podPositions[hit.id] ?? 0));
+    if (hit.id !== selectedPodItemId) {
+      podPendingSeekRef.current = srcTime;
+      setSelectedPodItemId(hit.id);
+    } else if (vid) {
+      vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, srcTime));
     }
   };
 
@@ -474,6 +484,25 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     seekPodTo(frac * draftPod.targetDurationSec);
+  };
+
+  // Guarda en orden de posición y recortado al objetivo: lo que quede más allá
+  // de los 5 min de la mesa de trabajo no entra en la tanda.
+  const savePodClamped = () => {
+    const ordered = [...draftPod.items].sort(
+      (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
+    );
+    let remaining = draftPod.targetDurationSec;
+    const clamped: typeof draftPod.items = [];
+    for (const it of ordered) {
+      if (remaining <= 0.04) break;
+      const dur = Math.min(it.durationSec, remaining);
+      clamped.push({ ...it, durationSec: Math.round(dur * 10) / 10 });
+      remaining = Math.round((remaining - dur) * 10) / 10;
+    }
+    const pod = { ...draftPod, items: clamped };
+    setDraftPod(pod);
+    onSaveAvail(pod);
   };
 
   const trimRef = useRef<{
@@ -1770,7 +1799,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
           <div className="order-2 shrink-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
             <div className="flex flex-wrap items-center justify-between gap-2 bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold text-slate-900 dark:text-slate-100 border-b border-slate-300 dark:border-[#232D3E]">
               <span className="uppercase tracking-wider">
-                Línea de Tiempo de la Tanda (00:00 - {formatDuration(draftPod.targetDurationSec)})
+                Mesa de Trabajo (00:00 - {formatDuration(podWorkspaceSec)}) · se guardan{' '}
+                {formatDuration(draftPod.targetDurationSec)}
               </span>
               <div className="flex items-center gap-3 font-mono tabular-nums">
                 <span>
@@ -1822,7 +1852,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 }}
               >
                 {[0, 0.167, 0.333, 0.5, 0.667, 0.833, 1].map((frac, idx) => (
-                  <span key={idx}>{formatDuration(Math.round(draftPod.targetDurationSec * frac))}</span>
+                  <span key={idx}>{formatDuration(Math.round(podWorkspaceSec * frac))}</span>
                 ))}
                 <div
                   aria-hidden="true"
@@ -1839,7 +1869,6 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 className="relative mr-[50px] flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
               >
                 {draftPod.items.map((item) => {
-                  const pct = (item.durationSec / Math.max(1, draftPod.targetDurationSec)) * 100;
                   const asset = state.sources.find((a) => a.id === item.assetId);
                   const bgClass =
                     item.role === 'bumper'
@@ -1850,9 +1879,51 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   return (
                     <div
                       key={item.id}
-                      style={{ width: `${pct}%` }}
-                      className={`relative flex min-w-0 flex-col justify-between overflow-hidden rounded border p-1 text-[10px] font-semibold ${bgClass}`}
+                      style={{
+                        left: `${((podPositions[item.id] ?? 0) / podWorkspaceSec) * 100}%`,
+                        width: `${(item.durationSec / podWorkspaceSec) * 100}%`,
+                      }}
+                      className={`absolute top-0 bottom-0 flex min-w-0 cursor-grab select-none flex-col justify-between overflow-hidden rounded border p-1 text-[10px] font-semibold active:cursor-grabbing ${bgClass}`}
                       title={`${item.title} · ${formatDuration(item.durationSec)}`}
+                      onPointerDown={(e) => {
+                        const track = (e.currentTarget as HTMLElement).closest('[data-pod-track]') as HTMLElement | null;
+                        podDragRef.current = {
+                          id: item.id,
+                          startX: e.clientX,
+                          startPos: podPositions[item.id] ?? 0,
+                          trackWidth: track ? track.getBoundingClientRect().width : 1,
+                        };
+                        try {
+                          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                        } catch {
+                          // sin captura el arrastre sigue funcionando dentro del bloque
+                        }
+                      }}
+                      onPointerMove={(e) => {
+                        const dr = podDragRef.current;
+                        if (!dr || dr.id !== item.id || e.buttons !== 1) return;
+                        const deltaSec = ((e.clientX - dr.startX) / Math.max(1, dr.trackWidth)) * podWorkspaceSec;
+                        let next = Math.max(0, Math.min(podWorkspaceSec - item.durationSec, dr.startPos + deltaSec));
+                        // Imán a las fronteras de los otros clips (2 s de tolerancia).
+                        let bestEdge: number | null = null;
+                        let bestDist = 2;
+                        for (const other of draftPod.items) {
+                          if (other.id === item.id) continue;
+                          const op = podPositions[other.id] ?? 0;
+                          for (const edge of [op, op + other.durationSec]) {
+                            const d = Math.abs(next - edge);
+                            if (d < bestDist) {
+                              bestDist = d;
+                              bestEdge = edge;
+                            }
+                          }
+                        }
+                        if (bestEdge !== null) next = bestEdge;
+                        setPodPositions((p) => ({ ...p, [item.id]: Math.round(next * 10) / 10 }));
+                      }}
+                      onPointerUp={() => {
+                        podDragRef.current = null;
+                      }}
                     >
                       <div className="flex items-start justify-between gap-1">
                         <span className="truncate">
@@ -1963,18 +2034,16 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   );
                 })}
 
-                {podMath.slateSec > 0 && (
-                  <div
-                    style={{
-                      width: `${(podMath.slateSec / Math.max(1, draftPod.targetDurationSec)) * 100}%`,
-                    }}
-                    className="hatched-slate flex min-w-0 flex-col justify-between overflow-hidden rounded border border-amber-800/60 p-1 text-[10px] font-bold text-slate-950"
-                    title={`Slate Fill: ${formatDuration(podMath.slateSec)}`}
-                  >
-                    <span className="truncate">[Slate Fill: {formatDuration(podMath.slateSec)}]</span>
-                    <span className="truncate font-mono text-[10px]">Auto-relleno exacto</span>
-                  </div>
-                )}
+                {/* Límite de guardado: lo que quede a la derecha no entra en la tanda */}
+                <div
+                  className="pointer-events-none absolute inset-y-0 z-10 border-l-2 border-dashed border-amber-500/80"
+                  style={{ left: `${(draftPod.targetDurationSec / podWorkspaceSec) * 100}%` }}
+                  title={`Límite de la tanda: ${formatDuration(draftPod.targetDurationSec)}`}
+                />
+                <div
+                  className="pointer-events-none absolute inset-y-0 right-0 bg-black/30"
+                  style={{ left: `${(draftPod.targetDurationSec / podWorkspaceSec) * 100}%` }}
+                />
 
                 {/* Aguja de reproduccion: solo la linea (el nodo vive en el reglo) */}
                 <div
@@ -2064,7 +2133,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => onSaveAvail({ ...draftPod })}
+                      onClick={savePodClamped}
                       className="rounded bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                     >
                       Guardar Avail
