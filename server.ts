@@ -1194,9 +1194,29 @@ async function startServer(): Promise<void> {
         res.status(404).end();
         return;
       }
-      const hlsDir = getVodHlsDir(req.params.slug);
-      const target = resolveConfinedPath(hlsDir, safeFileName);
-      if (!fs.existsSync(target)) {
+      // Primero el HLS propio del lab (vod-lab/<slug>/hls); si no está, la
+      // videoteca del servidor (el mismo material que copia el motor).
+      const libraryRoot = process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
+      const dirs: string[] = [];
+      try {
+        dirs.push(getVodHlsDir(req.params.slug));
+      } catch {
+        // slug inválido para el lab; la videoteca se valida abajo
+      }
+      const libraryDir = path.resolve(libraryRoot, req.params.slug);
+      if (libraryDir.startsWith(libraryRoot + path.sep) && fs.existsSync(libraryDir)) {
+        dirs.push(libraryDir);
+      }
+      let target: string | null = null;
+      for (const dir of dirs) {
+        if (!fs.existsSync(dir)) continue;
+        const candidate = resolveConfinedPath(dir, safeFileName);
+        if (fs.existsSync(candidate)) {
+          target = candidate;
+          break;
+        }
+      }
+      if (!target) {
         res.status(404).end();
         return;
       }

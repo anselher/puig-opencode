@@ -93,6 +93,26 @@ interface ProgramsAndAdsSectionProps {
 
 const RATINGS: ContentRating[] = ['ATP', '+13', '+16', '+18', 'TV-G', 'TV-PG', 'TV-14'];
 
+// El navegador no puede pedir el HLS de la videoteca (:9000) desde otro origen:
+// se reescribe a la ruta proxy de PUIG /api/vod-hls/<slug>/<archivo>.
+function toPlayableSrc(raw?: string): string {
+  if (!raw) return '';
+  if (raw.startsWith('/')) return raw;
+  try {
+    const u = new URL(raw);
+    if (u.port === '9000') {
+      const parts = u.pathname.split('/').filter(Boolean);
+      const slug = parts[0];
+      const file = parts[parts.length - 1] || 'index.m3u8';
+      return `/api/vod-hls/${encodeURIComponent(slug)}/${file}`;
+    }
+    if (u.origin === window.location.origin) return u.pathname + u.search;
+    return raw;
+  } catch {
+    return raw;
+  }
+}
+
 function computeEditedSpanDuration(inSec: number, outSec: number, hiddenRanges?: HiddenRange[]): number {
   const rawDur = Math.max(1, outSec - inSec);
   if (!hiddenRanges || hiddenRanges.length === 0) return rawDur;
@@ -258,6 +278,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   // Reproductor de la tanda: la aguja de la timeline es su barra de progreso.
   const podVideoRef = useRef<HTMLVideoElement | null>(null);
   const podPendingSeekRef = useRef<number | null>(null);
+  const podAutoPlayRef = useRef(false);
   const [podPlayheadSec, setPodPlayheadSec] = useState(0);
   const [podPlaying, setPodPlaying] = useState(false);
   const [podLibFilter, setPodLibFilter] = useState<'ads_promos' | 'bumpers' | 'all'>('ads_promos');
@@ -270,6 +291,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       autoPadSlate: activePod.autoPadSlate ?? true,
       items: activePod.items.filter((i) => !i.autoFiller),
     });
+    // Al elegir una tanda se selecciona su primer clip: el play queda activo
+    // sin tener que hacer clic en la playlist.
+    setSelectedPodItemId(activePod.items.find((i) => !i.autoFiller)?.id ?? null);
+    setPodPlayheadSec(0);
   }, [activePod?.id]);
 
   const podMath = useMemo(() => {
@@ -292,7 +317,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   useEffect(() => {
     const vid = podVideoRef.current;
     if (!vid) return undefined;
-    const src = selectedPodAsset?.mediaUrl || selectedPodAsset?.filePath || '';
+    const src = toPlayableSrc(selectedPodAsset?.mediaUrl || selectedPodAsset?.filePath);
     if (!src) {
       vid.removeAttribute('src');
       vid.load();
@@ -306,7 +331,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }
     vid.src = src;
     return undefined;
-  }, [selectedPodAsset?.id]);
+    // podLeftTab: el <video> solo existe en la pestaña Editor; al cambiar de
+    // pestaña hay que volver a enganchar el HLS aunque el clip no cambie.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPodAsset?.id, podLeftTab]);
 
   // La aguja de la timeline y el video se mantienen sincronizados.
   useEffect(() => {
@@ -321,21 +349,45 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
         podPendingSeekRef.current = null;
         vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : pending, pending));
       }
+      if (podAutoPlayRef.current) {
+        podAutoPlayRef.current = false;
+        vid.play().catch(() => {});
+      }
+    };
+    // Al terminar un clip sigue con el siguiente: el play corre toda la tanda.
+    const onEnded = () => {
+      const idx = draftPod.items.findIndex((i) => i.id === selectedPodItemId);
+      const next = draftPod.items[idx + 1];
+      if (!next) {
+        setPodPlaying(false);
+        return;
+      }
+      podAutoPlayRef.current = true;
+      podPendingSeekRef.current = 0;
+      setSelectedPodItemId(next.id);
     };
     vid.addEventListener('timeupdate', onTime);
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
     vid.addEventListener('loadedmetadata', onLoaded);
+    vid.addEventListener('ended', onEnded);
     return () => {
       vid.removeEventListener('timeupdate', onTime);
       vid.removeEventListener('play', onPlay);
       vid.removeEventListener('pause', onPause);
       vid.removeEventListener('loadedmetadata', onLoaded);
+      vid.removeEventListener('ended', onEnded);
     };
-  }, [selectedPodStartSec]);
+  }, [selectedPodStartSec, selectedPodItemId, draftPod.items, podLeftTab]);
 
-  const togglePodPlay = () => {
-    const vid = podVideoRef.current;
+  // Si se borra el clip seleccionado, se elige el primero que quede.
+  useEffect(() => {
+    if (!selectedPodItemId && draftPod.items.length > 0) {
+      setSelectedPodItemId(draftPod.items[0].id);
+    }
+  }, [selectedPodItemId, draftPod.items]);
+
+  const togglePodPlay = () => {    const vid = podVideoRef.current;
     if (!vid) return;
     if (vid.paused) vid.play().catch(() => {});
     else vid.pause();
