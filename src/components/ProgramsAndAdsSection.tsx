@@ -416,11 +416,16 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }
   };
 
-  const seekFromTimelineEvent = (e: React.PointerEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
+  // La aguja se agarra desde el nodo del reglo de números.
+  const seekFromRulerEvent = (e: React.PointerEvent<HTMLDivElement>) => {
+    const parent = e.currentTarget.parentElement;
+    if (!parent) return;
+    const rect = parent.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     seekPodTo(frac * draftPod.targetDurationSec);
   };
+
+  const trimRef = useRef<{ id: string; startX: number; startDur: number; trackWidth: number } | null>(null);
 
   const podLibraryItems = useMemo(() => {
     const q = podLibSearch.trim().toLowerCase();
@@ -1726,23 +1731,41 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
             </div>
 
             <div className="bg-[#E8EDF4] dark:bg-[#0B0F16] p-3 space-y-2">
-              {/* Second Ruler */}
-              <div className="flex justify-between font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E] pb-1">
+              {/* Ruler: unico sitio donde se agarra la aguja */}
+              <div className="relative flex justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]">
                 {[0, 0.167, 0.333, 0.5, 0.667, 0.833, 1].map((frac, idx) => (
                   <span key={idx}>{formatDuration(Math.round(draftPod.targetDurationSec * frac))}</span>
                 ))}
+                <div
+                  role="slider"
+                  aria-label="Posición de reproducción"
+                  aria-valuemin={0}
+                  aria-valuemax={draftPod.targetDurationSec}
+                  aria-valuenow={Math.round(podPlayheadSec)}
+                  title="Arrastra para mover la reproducción"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    seekFromRulerEvent(e);
+                    try {
+                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                    } catch {
+                      // sin captura el arrastre sigue funcionando dentro del reglo
+                    }
+                  }}
+                  onPointerMove={(e) => {
+                    if (e.buttons === 1) seekFromRulerEvent(e);
+                  }}
+                  className="absolute -bottom-2 z-20 h-4 w-4 -translate-x-1/2 cursor-pointer rounded-full border-2 border-white bg-red-500 shadow-md active:cursor-grabbing"
+                  style={{
+                    left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, draftPod.targetDurationSec)) * 100))}%`,
+                  }}
+                />
               </div>
 
-              {/* Timeline proporcional: la aguja roja es la barra de progreso del player */}
+              {/* Timeline proporcional de la tanda */}
               <div
-                className="relative flex h-22 w-full cursor-ew-resize touch-none items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
-                onPointerDown={(e) => {
-                  (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-                  seekFromTimelineEvent(e);
-                }}
-                onPointerMove={(e) => {
-                  if (e.buttons === 1) seekFromTimelineEvent(e);
-                }}
+                data-pod-track
+                className="relative flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
               >
                 {draftPod.items.map((item) => {
                   const pct = (item.durationSec / Math.max(1, draftPod.targetDurationSec)) * 100;
@@ -1772,7 +1795,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                               items: p.items.filter((i) => i.id !== item.id),
                             }))
                           }
-                          className="rounded bg-black/25 px-1 text-[10px] hover:bg-red-600 hover:text-white shrink-0"
+                          className="relative z-10 rounded bg-black/25 px-1 text-[10px] hover:bg-red-600 hover:text-white shrink-0"
                           title="Quitar de tanda"
                         >
                           ×
@@ -1786,6 +1809,42 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         />
                         <Lock className="h-3 w-3 opacity-80 shrink-0" />
                       </div>
+                      {/* Asa de recorte: arrastra el borde derecho para acortar el clip */}
+                      <div
+                        className="absolute right-0 top-0 bottom-0 z-10 w-1.5 cursor-ew-resize bg-white/0 hover:bg-white/40"
+                        title="Arrastra para recortar la duración de este clip"
+                        onPointerDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const track = (e.currentTarget as HTMLElement).closest('[data-pod-track]') as HTMLElement | null;
+                          trimRef.current = {
+                            id: item.id,
+                            startX: e.clientX,
+                            startDur: item.durationSec,
+                            trackWidth: track ? track.getBoundingClientRect().width : 1,
+                          };
+                          try {
+                            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                          } catch {
+                            // sin captura el recorte sigue funcionando dentro del asa
+                          }
+                        }}
+                        onPointerMove={(e) => {
+                          const tr = trimRef.current;
+                          if (!tr || tr.id !== item.id || e.buttons !== 1) return;
+                          const deltaSec =
+                            ((e.clientX - tr.startX) / Math.max(1, tr.trackWidth)) * draftPod.targetDurationSec;
+                          const maxDur = Math.max(1, asset?.durationSec ?? 3600);
+                          const next = Math.max(0.5, Math.min(maxDur, Math.round((tr.startDur + deltaSec) * 10) / 10));
+                          setDraftPod((p) => ({
+                            ...p,
+                            items: p.items.map((i) => (i.id === item.id ? { ...i, durationSec: next } : i)),
+                          }));
+                        }}
+                        onPointerUp={() => {
+                          trimRef.current = null;
+                        }}
+                      />
                     </div>
                   );
                 })}
