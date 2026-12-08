@@ -11,6 +11,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Star,
   Timer,
   Trash2,
   Type,
@@ -124,6 +125,8 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
   const [bgObjectUrl, setBgObjectUrl] = useState<string | null>(null);
   // null = modo edición; slug = modo player reproduciendo ese slate.
   const [playerSlug, setPlayerSlug] = useState<string | null>(null);
+  // Slate elegido para la tanda limpia que reciben los proveedores.
+  const [tandaSlug, setTandaSlug] = useState<string | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -164,7 +167,21 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
 
   useEffect(() => {
     void loadSlates();
+    playoutApi
+      .getPlantaConfig()
+      .then((c) => setTandaSlug(c.tandaSlateSlug))
+      .catch(() => {});
   }, []);
+
+  const chooseTandaSlate = async (slug: string | null) => {
+    try {
+      const c = await playoutApi.savePlantaConfig(slug);
+      setTandaSlug(c.tandaSlateSlug);
+      onNotify?.(slug ? `Slate de la tanda: ${slug}` : 'Tanda sin slate asignado');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
 
   // Vista previa con las mismas fuentes de Google que se usarán al renderizar.
   const fontKey = draft.elements.map((e) => e.font).join('|');
@@ -786,6 +803,26 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
                 {s.slug} · {s.durationSec}s · {s.segmentCount} segs
               </div>
               <div className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">{s.playlistUrl}</div>
+              <div className="mt-1 flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPlayerSlug(s.slug)}
+                  className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+                >
+                  <Play className="h-3 w-3" /> Ver
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void chooseTandaSlate(tandaSlug === s.slug ? null : s.slug)}
+                  className={`inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[10px] font-semibold ${
+                    tandaSlug === s.slug
+                      ? 'border-amber-500 bg-amber-500 text-slate-950'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  <Star className="h-3 w-3" /> {tandaSlug === s.slug ? 'En la tanda' : 'Usar en la tanda'}
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setPlayerSlug(s.slug)}

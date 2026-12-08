@@ -155,6 +155,18 @@ export const playoutApi = {
     );
   },
 
+  getPlantaConfig(): Promise<{ tandaSlateSlug: string | null }> {
+    return fetch('/api/planta/config').then((r) => handleJson<{ tandaSlateSlug: string | null }>(r));
+  },
+
+  savePlantaConfig(tandaSlateSlug: string | null): Promise<{ tandaSlateSlug: string | null }> {
+    return fetch('/api/planta/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tandaSlateSlug }),
+    }).then((r) => handleJson<{ tandaSlateSlug: string | null }>(r));
+  },
+
   renderPlantaSlate(draft: PlantaSlateDraft): Promise<PlantaSlateSummary> {
     return fetch('/api/planta/slates', {
       method: 'POST',

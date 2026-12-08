@@ -54,7 +54,14 @@ import {
   getVodHlsDir,
   probeMediaTechnicalMeta,
 } from './server/hlsEngine.ts';
-import { listPlantaSlates, renderPlantaSlate, PLANTA_BG_DIR, PLANTA_CONT_DIR } from './server/plantaSlates.ts';
+import {
+  listPlantaSlates,
+  renderPlantaSlate,
+  readPlantaConfig,
+  savePlantaConfig,
+  PLANTA_BG_DIR,
+  PLANTA_CONT_DIR,
+} from './server/plantaSlates.ts';
 import type { ServerSystemStats } from './src/types/playout.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1063,6 +1070,18 @@ async function startServer(): Promise<void> {
 
   app.get('/api/planta/slates', (_req, res) => {
     res.json({ slates: listPlantaSlates() });
+  });
+
+  app.get('/api/planta/config', (_req, res) => {
+    res.json(readPlantaConfig());
+  });
+
+  app.post('/api/planta/config', (req, res) => {
+    try {
+      res.json(savePlantaConfig(req.body));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.post('/api/planta/slates', async (req, res) => {

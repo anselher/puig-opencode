@@ -326,8 +326,45 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
   }
 }
 
-export function listPlantaSlates(): SlateSummary[] {
-  if (!fs.existsSync(PLANTA_CONT_DIR)) return [];
+// === Configuración de imagen de planta ===
+// Slate que se emite en la playlist limpia (proveedores) durante la tanda.
+const PLANTA_CONFIG_PATH = path.join(WORKSPACE_ROOT, 'lab', 'planta-config.json');
+
+export interface PlantaConfig {
+  tandaSlateSlug: string | null;
+}
+
+export function readPlantaConfig(): PlantaConfig {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PLANTA_CONFIG_PATH, 'utf-8')) as { tandaSlateSlug?: unknown };
+    const slug = raw.tandaSlateSlug ? String(raw.tandaSlateSlug) : null;
+    return { tandaSlateSlug: slug && /^[a-z0-9-]+$/.test(slug) ? slug : null };
+  } catch {
+    return { tandaSlateSlug: null };
+  }
+}
+
+export function savePlantaConfig(input: unknown): PlantaConfig {
+  const raw = (input ?? {}) as { tandaSlateSlug?: unknown };
+  const slug = String(raw.tandaSlateSlug ?? '').trim();
+  if (slug && !/^[a-z0-9-]+$/.test(slug)) throw new Error('Slug de slate inválido.');
+  if (slug && !fs.existsSync(path.join(PLANTA_CONT_DIR, slug, 'index.m3u8'))) {
+    throw new Error(`El slate "${slug}" no existe en planta/cont.`);
+  }
+  const cfg: PlantaConfig = { tandaSlateSlug: slug || null };
+  fs.mkdirSync(path.dirname(PLANTA_CONFIG_PATH), { recursive: true });
+  fs.writeFileSync(PLANTA_CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
+  return cfg;
+}
+
+/** Carpeta HLS del slate configurado (null si no existe). */
+export function resolvePlantaSlateDir(slug: string | null): string | null {
+  if (!slug || !/^[a-z0-9-]+$/.test(slug)) return null;
+  const dir = path.join(PLANTA_CONT_DIR, slug);
+  return fs.existsSync(path.join(dir, 'index.m3u8')) ? dir : null;
+}
+
+export function listPlantaSlates(): SlateSummary[] {  if (!fs.existsSync(PLANTA_CONT_DIR)) return [];
   const out: SlateSummary[] = [];
   for (const entry of fs.readdirSync(PLANTA_CONT_DIR)) {
     const dir = path.join(PLANTA_CONT_DIR, entry);

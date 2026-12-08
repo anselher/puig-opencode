@@ -15,6 +15,7 @@ import type {
   SlateInfo,
 } from '../src/types/playout.ts';
 import { getChannelClockParts } from '../src/utils/channelClock.ts';
+import { readPlantaConfig, resolvePlantaSlateDir } from './plantaSlates.ts';
 
 const WORKSPACE_ROOT = path.resolve(process.cwd());
 const LAB_DIR = path.resolve(WORKSPACE_ROOT, 'lab');
@@ -46,6 +47,11 @@ export interface SegmentEncodeSpec {
   externalMediaUrl: string | null;
   assetSlug?: string | null;
   hlsPresegmentedBy?: 'auto' | 'imported' | null;
+  /**
+   * Carpeta HLS local (con index.m3u8) para copiar segmentos sin depender de un
+   * slug de videoteca, p. ej. el material de planta en vod/planta/cont/<slug>.
+   */
+  localHlsDir?: string | null;
   inSecLabel: number;
   outSecLabel: number;
   /**
@@ -689,6 +695,36 @@ function fileStamp(target: string): string | null {
  * por bucket y por petición de manifiesto (>20 000 stat/s), lo que por sí solo
  * consumía un núcleo del servidor.
  */
+export function parseHlsDirManifest(hlsDir: string): ParsedVodHlsManifest | null {
+  try {
+    const indexPath = path.resolve(hlsDir, 'index.m3u8');
+    const stamp = fileStamp(indexPath);
+    if (!stamp) return null;
+    const cachedEntry = vodManifestCache.get(indexPath);
+    if (cachedEntry && cachedEntry.stamp === stamp) return cachedEntry.parsed;
+    const parsed = readHlsSegmentsFromDir(hlsDir);
+    if (!parsed) return null;
+    const result: ParsedVodHlsManifest = {
+      hlsDir,
+      indexPath,
+      segments: parsed.segments,
+      totalDurationSec: Math.max(1, Math.round(parsed.totalSec)),
+      segmentDurationSec: Math.max(
+        2,
+        Math.round(parsed.targetDur || parsed.segments[0]?.durationSec || 4)
+      ),
+    };
+    if (vodManifestCache.size > 60) {
+      const oldest = vodManifestCache.keys().next().value;
+      if (oldest) vodManifestCache.delete(oldest);
+    }
+    vodManifestCache.set(indexPath, { stamp, parsed: result });
+    return result;
+  } catch {
+    return null;
+  }
+}
+
 export function parseVodHlsManifest(slug: string): ParsedVodHlsManifest | null {
   try {
     const candidates: string[] = [];
@@ -711,29 +747,8 @@ export function parseVodHlsManifest(slug: string): ParsedVodHlsManifest | null {
     }
 
     for (const hlsDir of candidates) {
-      const indexPath = path.resolve(hlsDir, 'index.m3u8');
-      const stamp = fileStamp(indexPath);
-      if (!stamp) continue;
-      const cachedEntry = vodManifestCache.get(indexPath);
-      if (cachedEntry && cachedEntry.stamp === stamp) return cachedEntry.parsed;
-      const parsed = readHlsSegmentsFromDir(hlsDir);
-      if (!parsed) continue;
-      const result: ParsedVodHlsManifest = {
-        hlsDir,
-        indexPath,
-        segments: parsed.segments,
-        totalDurationSec: Math.max(1, Math.round(parsed.totalSec)),
-        segmentDurationSec: Math.max(
-          2,
-          Math.round(parsed.targetDur || parsed.segments[0]?.durationSec || 4)
-        ),
-      };
-      if (vodManifestCache.size > 60) {
-        const oldest = vodManifestCache.keys().next().value;
-        if (oldest) vodManifestCache.delete(oldest);
-      }
-      vodManifestCache.set(indexPath, { stamp, parsed: result });
-      return result;
+      const parsed = parseHlsDirManifest(hlsDir);
+      if (parsed) return parsed;
     }
     return null;
   } catch {
@@ -896,9 +911,12 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
     let encodedFromMedia = false;
 
     // Fast low-CPU stream-copy path for aligned VOD HLS segments; frame-exact slice transcode at sub-second cut boundaries
-    if (spec.assetSlug && !spec.externalMediaUrl) {
-      const vodHls = parseVodHlsManifest(spec.assetSlug);
-      if (vodHls && vodHls.segments.length > 0) {
+    const vodHls = spec.localHlsDir
+      ? parseHlsDirManifest(spec.localHlsDir)
+      : spec.assetSlug && !spec.externalMediaUrl
+        ? parseVodHlsManifest(spec.assetSlug)
+        : null;
+    if (vodHls && vodHls.segments.length > 0) {
         const winStart = Math.max(0, spec.srcStartSec);
         const winEnd = winStart + Math.max(0.04, spec.durationSec);
         const covering = vodHls.segments.filter(
@@ -988,7 +1006,6 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
             }
           }
         }
-      }
     }
 
     if (!encodedFromMedia && spec.externalMediaUrl && isM3u8Url(spec.externalMediaUrl)) {
@@ -1211,6 +1228,7 @@ function buildSegmentKey(spec: Omit<SegmentEncodeSpec, 'segFile'>): string {
         spec.hlsPresegmentedBy || '',
         spec.localFilePath || '',
         spec.externalMediaUrl || '',
+        spec.localHlsDir || '',
         spec.serveDirect ? 'direct' : '',
         spec.localFilePath ? '' : spec.title,
         spec.localFilePath ? '' : spec.badge,
@@ -2023,7 +2041,7 @@ export function buildLiveHlsManifest(params: {
       }
 
       // Variante limpia para proveedores externos: en vez de los spots se emite
-      // un slate con cuenta atrás hasta el final de la tanda (sin SCTE-35).
+      // el slate de planta configurado (o una tarjeta con cuenta atrás si no hay).
       if (params.replaceAdsWithSlate && item.itemType === 'ad_creative') {
         const slateAsset = assetMap.get(slateInfo.activeSlateId);
         let blockEndSec = item.endSecOfDay;
@@ -2037,8 +2055,32 @@ export function buildLiveHlsManifest(params: {
           0.04,
           Math.round(Math.min(segDur - cursorOffsetInWin, itemGridEnd - targetSecOfDay) * 1000) / 1000
         );
+        let title = `Tanda en curso · vuelve en ${remainingSec}s`;
+        let localFilePath: string | null = resolveLocalMediaFile(slateAsset);
+        let localHlsDir: string | null = null;
+        let slateSrcStart = 0;
+        const cfgSlug = readPlantaConfig().tandaSlateSlug;
+        const slateDir = resolvePlantaSlateDir(cfgSlug);
+        const slateManifest = slateDir ? parseHlsDirManifest(slateDir) : null;
+        if (slateManifest && slateManifest.segments.length > 0) {
+          // El slate tiene su cuenta atrás horneada: se entra desplazado para que
+          // termine en 0 justo con la tanda (si el slate es más largo que la pausa).
+          const slateEnd = slateManifest.segments[slateManifest.segments.length - 1].endSec;
+          const wanted = Math.max(0, slateEnd - remainingSec);
+          let chosen = slateManifest.segments[0];
+          for (const sg of slateManifest.segments) {
+            if (sg.startSec <= wanted + 1e-6) chosen = sg;
+          }
+          if (chosen.startSec + slateSegDur > slateEnd + 0.001) {
+            chosen = slateManifest.segments[slateManifest.segments.length - 1];
+          }
+          title = `TANDA · ${cfgSlug}`;
+          localFilePath = null;
+          localHlsDir = slateDir;
+          slateSrcStart = chosen.startSec;
+        }
         const segFile = registerSegmentSpec({
-          title: `Tanda en curso · vuelve en ${remainingSec}s`,
+          title,
           badge: 'TANDA PUBLICITARIA',
           accentHex: slateInfo.accentHex || '#F59E0B',
           channelName: metadataConfig.channelName,
@@ -2047,14 +2089,15 @@ export function buildLiveHlsManifest(params: {
           rateMode,
           durationSec: slateSegDur,
           ptsOffset: Math.round((bucket * segDur + cursorOffsetInWin) * 1000) / 1000,
-          srcStartSec: 0,
-          localFilePath: resolveLocalMediaFile(slateAsset),
+          srcStartSec: slateSrcStart,
+          localFilePath,
+          localHlsDir,
           externalMediaUrl: null,
-          inSecLabel: 0,
-          outSecLabel: slateSegDur,
+          inSecLabel: slateSrcStart,
+          outSecLabel: slateSrcStart + slateSegDur,
         });
         createdSegFiles.push(segFile);
-        lines.push(`#EXTINF:${slateSegDur.toFixed(3)},[${item.startClock}] TANDA · vuelve en ${remainingSec}s`);
+        lines.push(`#EXTINF:${slateSegDur.toFixed(3)},[${item.startClock}] ${title}`);
         lines.push(`/api/hls/segments/${segFile}`);
         prevQueueId = item.id;
         cursorOffsetInWin = Math.round((cursorOffsetInWin + slateSegDur) * 1000) / 1000;
