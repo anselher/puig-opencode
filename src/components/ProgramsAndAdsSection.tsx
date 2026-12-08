@@ -560,6 +560,42 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     seekPodTo(frac * podWorkspaceSec);
   };
 
+  // Reordena un clip en la playlist y compacta la cola desde el inicio.
+  const moveClip = (id: string, dir: -1 | 1) => {
+    const ordered = [...draftPod.items].sort(
+      (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
+    );
+    const idx = ordered.findIndex((i) => i.id === id);
+    const j = idx + dir;
+    if (idx < 0 || j < 0 || j >= ordered.length) return;
+    const tmp = ordered[idx];
+    ordered[idx] = ordered[j];
+    ordered[j] = tmp;
+    const pos: Record<string, number> = {};
+    let cursor = 0;
+    for (const it of ordered) {
+      pos[it.id] = cursor;
+      cursor += it.durationSec;
+    }
+    setPodPositions(pos);
+    setDraftPod((p) => ({ ...p, items: ordered }));
+  };
+
+  // Cierra todos los huecos: los clips quedan consecutivos en orden de posición.
+  const compactClips = () => {
+    const ordered = [...draftPod.items].sort(
+      (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
+    );
+    const pos: Record<string, number> = {};
+    let cursor = 0;
+    for (const it of ordered) {
+      pos[it.id] = cursor;
+      cursor += it.durationSec;
+    }
+    setPodPositions(pos);
+    setDraftPod((p) => ({ ...p, items: ordered }));
+  };
+
   // Guarda en orden de posición y recortado al objetivo: lo que quede más allá
   // de los 5 min de la mesa de trabajo no entra en la tanda.
   const savePodClamped = () => {
@@ -1995,6 +2031,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       className={`absolute top-0 bottom-0 flex min-w-0 cursor-grab select-none flex-col justify-between overflow-hidden rounded border p-1 text-[10px] font-semibold active:cursor-grabbing ${bgClass}`}
                       title={`${item.title} · ${formatDuration(item.durationSec)}`}
                       onPointerDown={(e) => {
+                        // El botón × maneja su propio gesto: si capturamos el puntero
+                        // aquí, el clic de borrado nunca le llega al botón.
+                        if ((e.target as HTMLElement).closest('button')) return;
                         const track = (e.currentTarget as HTMLElement).closest('[data-pod-track]') as HTMLElement | null;
                         podDragRef.current = {
                           id: item.id,
@@ -2317,9 +2356,19 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   <span className="inline-flex items-center gap-1.5">
                     <Radio className="h-3.5 w-3.5" /> Playlist de la Tanda ({draftPod.items.length})
                   </span>
-                  <span className="font-mono text-[10px] font-normal normal-case tabular-nums text-slate-600 dark:text-slate-400">
-                    {formatDuration(podMath.actualSec)} / {formatDuration(draftPod.targetDurationSec)}
-                  </span>
+                  <div className="flex items-center gap-2 font-normal normal-case">
+                    <button
+                      type="button"
+                      onClick={compactClips}
+                      title="Cierra los huecos: los clips quedan consecutivos desde el inicio"
+                      className="rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+                    >
+                      Compactar
+                    </button>
+                    <span className="font-mono text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
+                      {formatDuration(podMath.actualSec)} / {formatDuration(draftPod.targetDurationSec)}
+                    </span>
+                  </div>
                 </div>
                 <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-200 dark:divide-[#1B2433]">
                   {draftPod.items.length === 0 && (
@@ -2353,18 +2402,42 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                               : formatDuration(item.durationSec)}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setDraftPod((p) => ({ ...p, items: p.items.filter((i) => i.id !== item.id) }));
-                            if (selectedPodItemId === item.id) setSelectedPodItemId(null);
-                          }}
-                          className="rounded bg-black/10 px-1.5 text-[11px] hover:bg-red-600 hover:text-white dark:bg-white/10"
-                          title="Quitar de la tanda"
-                        >
-                          ×
-                        </button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              moveClip(item.id, -1);
+                            }}
+                            className="rounded px-1 text-[11px] hover:bg-slate-300 dark:hover:bg-white/20"
+                            title="Mover antes (subir)"
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              moveClip(item.id, 1);
+                            }}
+                            className="rounded px-1 text-[11px] hover:bg-slate-300 dark:hover:bg-white/20"
+                            title="Mover después (bajar)"
+                          >
+                            ↓
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDraftPod((p) => ({ ...p, items: p.items.filter((i) => i.id !== item.id) }));
+                              if (selectedPodItemId === item.id) setSelectedPodItemId(null);
+                            }}
+                            className="rounded bg-black/10 px-1.5 text-[11px] hover:bg-red-600 hover:text-white dark:bg-white/10"
+                            title="Quitar de la tanda"
+                          >
+                            ×
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
