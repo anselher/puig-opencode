@@ -319,6 +319,15 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     : undefined;
   // Ventana de trabajo: la tanda más un minuto extra para armar y comprobar si cabe.
   const podWorkspaceSec = Math.max(draftPod.targetDurationSec + 60, 60);
+  const podFps = state.metadataConfig.targetFps ?? 30;
+  const podTimecode = (sec: number) => {
+    const s = Math.max(0, sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const ss = Math.floor(s % 60);
+    const f = Math.floor((s - Math.floor(s)) * podFps);
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
+  };
   const podOrderedItems = [...draftPod.items].sort(
     (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
   );
@@ -2551,7 +2560,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       </div>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <button
                       type="button"
                       onClick={togglePodPlay}
@@ -2561,10 +2570,16 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       {podPlaying ? '❚❚ Pausa' : '▶ Play'}
                     </button>
                     <span className="font-mono text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
-                      {formatDuration(podPlayheadSec)} / {formatDuration(draftPod.targetDurationSec)}
+                      {podTimecode(podPlayheadSec)} / {podTimecode(draftPod.targetDurationSec)}
+                    </span>
+                    <span className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                      frame {Math.round(podPlayheadSec * podFps)} · {podFps} fps · restante{' '}
+                      {formatDuration(Math.max(0, draftPod.targetDurationSec - podPlayheadSec))}
                     </span>
                     <span className="ml-auto truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                      {selectedPodItem ? `clip ${selectedPodIndex + 1}/${draftPod.items.length}` : 'sin clip'}
+                      {selectedPodItem
+                        ? `clip ${selectedPodIndex + 1}/${draftPod.items.length} · in ${formatDuration(selectedPodInSec)} · out ${formatDuration(selectedPodInSec + selectedPodContentDur)}`
+                        : 'sin clip'}
                     </span>
                   </div>
                 </div>
