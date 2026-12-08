@@ -698,15 +698,17 @@ export default function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              disabled={busy || loading}
-              onClick={handleCompile}
-              className="inline-flex items-center gap-1.5 rounded-[3px] border border-amber-600/80 bg-amber-500 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide text-slate-950 hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
-              Compilar Cola
-            </button>
+            {(isPrograms || isAir) && (
+              <button
+                type="button"
+                disabled={busy || loading}
+                onClick={handleCompile}
+                className="inline-flex items-center gap-1.5 rounded-[3px] border border-amber-600/80 bg-amber-500 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide text-slate-950 hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                Compilar Cola
+              </button>
+            )}
           </div>
         </div>
       </header>
