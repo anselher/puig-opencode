@@ -4,6 +4,7 @@ import {
   AlignCenter,
   AlignLeft,
   AlignRight,
+  Download,
   Image as ImageIcon,
   Loader2,
   MonitorPlay,
@@ -120,6 +121,7 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
   const [slates, setSlates] = useState<PlantaSlateSummary[]>([]);
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewSec, setPreviewSec] = useState(0);
   const [bgObjectUrl, setBgObjectUrl] = useState<string | null>(null);
@@ -130,6 +132,7 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const hlsInputRef = useRef<HTMLInputElement | null>(null);
   const playerRef = useRef<HTMLVideoElement | null>(null);
 
   // Player HLS del slate generado (mismo origen: /api/planta/hls/<slug>).
@@ -262,8 +265,33 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
     }
   };
 
-  const generate = async () => {
-    setBusy(true);
+  const handleImportHls = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setImporting(true);
+    setError(null);
+    try {
+      const res = await playoutApi.uploadPlantaHls([...fileList]);
+      onNotify?.(`HLS importado: ${res.slug} (${res.segmentCount} segmentos)`);
+      await loadSlates();
+      setPlayerSlug(res.slug);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setImporting(false);
+      if (hlsInputRef.current) hlsInputRef.current.value = '';
+    }
+  };
+
+  const exportDraft = () => {
+    const blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${draft.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase() || 'slate'}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const generate = async () => {    setBusy(true);
     setError(null);
     try {
       const result = await playoutApi.renderPlantaSlate(draft);
@@ -801,15 +829,40 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
 
       {/* Slates generados */}
       <div className="rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131924] p-3">
-        <div className="mb-1.5 flex items-center gap-2">
+        <div className="mb-1.5 flex flex-wrap items-center gap-2">
           <span className={labelCls}>Slates en planta/cont ({slates.length})</span>
-          <button
-            type="button"
-            onClick={() => void loadSlates()}
-            className="ml-auto inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
-          >
-            <RefreshCw className="h-3 w-3" /> Actualizar
-          </button>
+          <div className="ml-auto flex items-center gap-1">
+            <input
+              ref={hlsInputRef}
+              type="file"
+              multiple
+              accept=".m3u8,.ts,.json"
+              className="hidden"
+              onChange={(e) => void handleImportHls(e.target.files)}
+            />
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => hlsInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A] disabled:opacity-50"
+            >
+              {importing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />} Importar HLS
+            </button>
+            <button
+              type="button"
+              onClick={exportDraft}
+              className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+            >
+              <Download className="h-3 w-3" /> Exportar diseño
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadSlates()}
+              className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+            >
+              <RefreshCw className="h-3 w-3" /> Actualizar
+            </button>
+          </div>
         </div>
         <div className="grid grid-cols-1 gap-1 md:grid-cols-2 xl:grid-cols-3">
           {slates.map((s) => (

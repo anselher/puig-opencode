@@ -59,6 +59,7 @@ import {
   renderPlantaSlate,
   readPlantaConfig,
   savePlantaConfig,
+  slugifySlateName,
   PLANTA_BG_DIR,
   PLANTA_CONT_DIR,
 } from './server/plantaSlates.ts';
@@ -1088,6 +1089,51 @@ async function startServer(): Promise<void> {
     try {
       const result = await renderPlantaSlate(req.body);
       res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Importa un HLS ya creado (en otra máquina) a planta/cont/<slug>.
+  const plantaHlsUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 100 * 1024 * 1024, files: 400 },
+  });
+
+  app.post('/api/planta/upload-hls', plantaHlsUpload.array('files', 400), (req, res) => {
+    try {
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) throw new Error('No se recibió ningún archivo.');
+      const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+      if (totalBytes > 300 * 1024 * 1024) throw new Error('El paquete supera 300 MB.');
+      const playlist = files.find((f) => /\.m3u8$/i.test(f.originalname));
+      if (!playlist) throw new Error('Falta el archivo .m3u8.');
+      const playlistText = playlist.buffer.toString('utf-8');
+      const refs = playlistText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#'));
+      const byName = new Map(files.map((f) => [path.basename(f.originalname), f]));
+      for (const ref of refs) {
+        const base = path.basename(ref.split('?')[0]);
+        if (!byName.has(base)) throw new Error(`Falta el segmento ${base}.`);
+      }
+      const slug = slugifySlateName(playlist.originalname.replace(/\.m3u8$/i, ''));
+      const dir = path.join(PLANTA_CONT_DIR, slug);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const f of files) {
+        const base = path.basename(f.originalname);
+        if (/\.m3u8$/i.test(base)) {
+          // La playlist siempre se guarda como index.m3u8, venga con el nombre que venga.
+          fs.writeFileSync(path.join(dir, 'index.m3u8'), f.buffer);
+        } else if (/\.json$/i.test(base)) {
+          // El diseño exportado se guarda como slate.json sin importar su nombre.
+          fs.writeFileSync(path.join(dir, 'slate.json'), f.buffer);
+        } else if (/^[A-Za-z0-9._-]+$/.test(base)) {
+          fs.writeFileSync(path.join(dir, base), f.buffer);
+        }
+      }
+      res.json({ slug, segmentCount: refs.length });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

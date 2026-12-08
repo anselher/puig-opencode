@@ -155,6 +155,14 @@ export const playoutApi = {
     );
   },
 
+  uploadPlantaHls(files: File[]): Promise<{ slug: string; segmentCount: number }> {
+    const fd = new FormData();
+    for (const f of files) fd.append('files', f, f.name);
+    return fetch('/api/planta/upload-hls', { method: 'POST', body: fd }).then((r) =>
+      handleJson<{ slug: string; segmentCount: number }>(r)
+    );
+  },
+
   getPlantaConfig(): Promise<{ tandaSlateSlug: string | null }> {
     return fetch('/api/planta/config').then((r) => handleJson<{ tandaSlateSlug: string | null }>(r));
   },
