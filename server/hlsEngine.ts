@@ -2042,19 +2042,39 @@ export function buildLiveHlsManifest(params: {
 
       // Variante limpia para proveedores externos: en vez de los spots se emite
       // el slate de planta configurado (o una tarjeta con cuenta atrás si no hay).
-      // El bloque de tanda se detecta completo (bumper + spots + relleno) para que
-      // el bumper de entrada también se sustituya.
-      const AD_BLOCK_TYPES = new Set(['ad_creative', 'bumper', 'slate_filler']);
-      let adBlockStart = itemIndex;
-      let adBlockEnd = itemIndex;
+      // El bloque se delimita con los marcadores SCTE-35 del pod (CUE-OUT en el
+      // primer ítem, CUE-IN en el último), no por tipos vecinos: un slate de
+      // relleno largo junto a un anuncio NO es la tanda.
+      let adBlockStart = -1;
+      let adBlockEnd = -1;
       if (params.replaceAdsWithSlate && itemIndex >= 0) {
-        while (adBlockStart > 0 && AD_BLOCK_TYPES.has(schedule.queue[adBlockStart - 1].itemType)) adBlockStart--;
-        while (adBlockEnd + 1 < schedule.queue.length && AD_BLOCK_TYPES.has(schedule.queue[adBlockEnd + 1].itemType)) adBlockEnd++;
+        // Hacia atrás: el CUE-OUT del pod actual; si topamos un CUE-IN antes, el
+        // pod anterior ya terminó y este ítem no es de tanda.
+        for (let k = itemIndex; k >= 0 && k >= itemIndex - 200; k--) {
+          const sig = schedule.queue[k].scte35?.signal;
+          if (sig === 'CUE-IN') break;
+          if (sig === 'CUE-OUT') {
+            adBlockStart = k;
+            break;
+          }
+        }
+        if (adBlockStart >= 0) {
+          for (let k = itemIndex; k < schedule.queue.length && k <= itemIndex + 200; k++) {
+            const sig = schedule.queue[k].scte35?.signal;
+            if (sig === 'CUE-OUT' && k !== adBlockStart) break; // empieza otro pod
+            if (sig === 'CUE-IN') {
+              adBlockEnd = k;
+              break;
+            }
+          }
+        }
       }
       const inAdBlock =
         params.replaceAdsWithSlate &&
-        itemIndex >= 0 &&
-        schedule.queue.slice(adBlockStart, adBlockEnd + 1).some((x) => x.itemType === 'ad_creative');
+        adBlockStart >= 0 &&
+        adBlockEnd >= adBlockStart &&
+        itemIndex >= adBlockStart &&
+        itemIndex <= adBlockEnd;
       if (inAdBlock) {
         const slateAsset = assetMap.get(slateInfo.activeSlateId);
         const blockEndSec = schedule.queue[adBlockEnd].endSecOfDay;
