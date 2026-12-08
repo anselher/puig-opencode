@@ -2042,14 +2042,22 @@ export function buildLiveHlsManifest(params: {
 
       // Variante limpia para proveedores externos: en vez de los spots se emite
       // el slate de planta configurado (o una tarjeta con cuenta atrás si no hay).
-      if (params.replaceAdsWithSlate && item.itemType === 'ad_creative') {
+      // El bloque de tanda se detecta completo (bumper + spots + relleno) para que
+      // el bumper de entrada también se sustituya.
+      const AD_BLOCK_TYPES = new Set(['ad_creative', 'bumper', 'slate_filler']);
+      let adBlockStart = itemIndex;
+      let adBlockEnd = itemIndex;
+      if (params.replaceAdsWithSlate && itemIndex >= 0) {
+        while (adBlockStart > 0 && AD_BLOCK_TYPES.has(schedule.queue[adBlockStart - 1].itemType)) adBlockStart--;
+        while (adBlockEnd + 1 < schedule.queue.length && AD_BLOCK_TYPES.has(schedule.queue[adBlockEnd + 1].itemType)) adBlockEnd++;
+      }
+      const inAdBlock =
+        params.replaceAdsWithSlate &&
+        itemIndex >= 0 &&
+        schedule.queue.slice(adBlockStart, adBlockEnd + 1).some((x) => x.itemType === 'ad_creative');
+      if (inAdBlock) {
         const slateAsset = assetMap.get(slateInfo.activeSlateId);
-        let blockEndSec = item.endSecOfDay;
-        for (let qi = itemIndex + 1; qi < schedule.queue.length; qi++) {
-          const q = schedule.queue[qi];
-          if (q.itemType !== 'ad_creative' && q.itemType !== 'slate_filler') break;
-          blockEndSec = q.endSecOfDay;
-        }
+        const blockEndSec = schedule.queue[adBlockEnd].endSecOfDay;
         const remainingSec = Math.max(0, Math.round(blockEndSec - targetSecOfDay));
         const slateSegDur = Math.max(
           0.04,

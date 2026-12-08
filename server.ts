@@ -972,6 +972,22 @@ async function startServer(): Promise<void> {
         undefined,
         { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true }
       );
+      // La playlist limpia (proveedores) también se precalienta: sus segmentos
+      // de slate no deben generarse justo cuando el reproductor los pide.
+      if (readPlantaConfig().tandaSlateSlug) {
+        buildHlsManifest(
+          state.schedule,
+          state.loop,
+          state.metadataConfig,
+          state.slateInfo,
+          state.sources,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true, replaceAdsWithSlate: true }
+        );
+      }
       if (process.env.PUIG_DEBUG_ENC === '1') {
         console.log(`[warm] state=${stateMs}ms total=${Date.now() - warmStartedAt}ms`);
       }
