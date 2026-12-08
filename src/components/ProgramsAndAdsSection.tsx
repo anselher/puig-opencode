@@ -339,15 +339,23 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const podAdvanceGuardRef = useRef(false);
   // Punto pedido al elegir un clip (lo consume el efecto de cambio de clip).
   const podSeekTargetRef = useRef<number | null>(null);
+  // Último segundo pedido dentro del medio; se aplica en cuanto haya metadata.
+  const podWantedSrcTimeRef = useRef<number | null>(null);
 
   // Busca un punto del medio sin que los timeupdate intermedios muevan la aguja.
   const seekVideoTo = (time: number) => {
     const vid = podVideoRef.current;
     if (!vid) return;
+    podWantedSrcTimeRef.current = time;
     podPendingSeekRef.current = time;
-    try {
-      vid.currentTime = time;
-    } catch {
+    if (vid.readyState >= 1) {
+      try {
+        vid.currentTime = time;
+      } catch {
+        podPendingSeekRef.current = null;
+      }
+    } else {
+      // sin metadata todavía: lo aplica loadedmetadata con el valor pedido
       podPendingSeekRef.current = null;
     }
     window.setTimeout(() => {
@@ -366,8 +374,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     podSeekTargetRef.current = null;
     setPodPlayheadSec(wanted);
     const srcTime = selectedPodInSec + Math.max(0, wanted - pos);
-    if (vid.readyState >= 1) seekVideoTo(srcTime);
-    else podPendingSeekRef.current = srcTime;
+    seekVideoTo(srcTime);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPodItemId]);
 
@@ -458,10 +465,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const onPlay = () => setPodPlaying(true);
     const onPause = () => setPodPlaying(false);
     const onLoaded = () => {
-      if (podPendingSeekRef.current !== null) {
-        const pending = podPendingSeekRef.current;
-        podPendingSeekRef.current = null;
-        vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : pending, pending));
+      if (podWantedSrcTimeRef.current !== null) {
+        const wanted = podWantedSrcTimeRef.current;
+        podWantedSrcTimeRef.current = null;
+        vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : wanted, wanted));
       }
       if (podAutoPlayRef.current) {
         podAutoPlayRef.current = false;
@@ -2113,6 +2120,11 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         }}
                         onPointerUp={() => {
                           trimRef.current = null;
+                          // Al soltar, el monitor salta al nuevo punto de entrada.
+                          if (item.id === selectedPodItemId) {
+                            const cur = draftPod.items.find((i) => i.id === item.id);
+                            seekVideoTo(cur?.inSec ?? 0);
+                          }
                         }}
                       />
                       <div
