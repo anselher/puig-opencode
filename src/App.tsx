@@ -213,6 +213,17 @@ export default function App() {
     loadWorkspace();
   }, [loadWorkspace]);
 
+  // Mientras se mira el monitor, la cola se refresca sola: la parrilla cambia
+  // con cada compilación y la tabla del paso 6 debe mostrar la actual, no la
+  // foto de cuando se abrió la pestaña.
+  useEffect(() => {
+    if (activeScreen !== 'monitor') return;
+    const t = window.setInterval(() => {
+      void loadWorkspace();
+    }, 20000);
+    return () => window.clearInterval(t);
+  }, [activeScreen, loadWorkspace]);
+
   const hasActivePreseg =
     workspace?.sources.some((s) => s.hlsStatus === 'queued' || s.hlsStatus === 'processing') ?? false;
 
