@@ -343,6 +343,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   useEffect(() => {
     const vid = podVideoRef.current;
     if (!vid) return;
+    // La aguja y el frame del monitor deben hablar del mismo punto.
+    const pos = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
+    setPodPlayheadSec((prev) => (prev >= pos && prev < pos + selectedPodContentDur ? prev : pos));
     if (podPendingSeekRef.current === null) podPendingSeekRef.current = selectedPodInSec;
     if (vid.readyState >= 1 && podPendingSeekRef.current !== null) {
       const pending = podPendingSeekRef.current;
@@ -355,6 +358,29 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPodItemId]);
+
+  // Al mover o recortar clips la aguja no cambia, pero su frame sí: se recoloca
+  // el monitor en la aguja para que la vista previa corresponda a la posición.
+  useEffect(() => {
+    const vid = podVideoRef.current;
+    if (!vid) return;
+    const it = podOrderedItems.find((i) => {
+      const p = podPositions[i.id] ?? 0;
+      return podPlayheadSec >= p && podPlayheadSec < p + i.durationSec;
+    });
+    if (!it) return; // hueco: lo muestra el overlay negro
+    const srcTime = (it.inSec ?? 0) + (podPlayheadSec - (podPositions[it.id] ?? 0));
+    if (it.id !== selectedPodItemId) {
+      podPendingSeekRef.current = srcTime;
+      setSelectedPodItemId(it.id);
+    } else if (vid.readyState >= 1) {
+      vid.currentTime = Math.max(
+        0,
+        Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, srcTime)
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [podPositions, draftPod.items]);
 
   // Pasa al siguiente clip de la tanda (o para si era el último).
   const advancePod = () => {
@@ -402,6 +428,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const vid = podVideoRef.current;
     if (!vid) return undefined;
     const onTime = () => {
+      // En pausa la aguja manda el usuario (o el clip elegido); solo se sigue el
+      // reloj del video mientras reproduce, para no saltar a tiempos viejos.
+      if (vid.paused) return;
+      // Mientras haya un seek pendiente (clip recién elegido) el reloj del video
+      // no habla de la aguja: se ignora hasta que el medio salte al punto.
+      if (podPendingSeekRef.current !== null) return;
       setPodPlayheadSec(selectedPodStartSec + Math.max(0, vid.currentTime - selectedPodInSec));
       // El tramo recortado puede acabar antes que el medio: pasar al siguiente.
       if (
@@ -1879,10 +1911,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
 
             <div className="bg-[#E8EDF4] dark:bg-[#0B0F16] p-3 space-y-2">
               <div className="overflow-x-auto">
-                <div className="space-y-2" style={{ width: `${podZoom * 100}%`, minWidth: '100%' }}>
+                <div
+                  className="space-y-2"
+                  style={{ width: `${podZoom * 100}%`, minWidth: '100%', paddingRight: '50px' }}
+                >
               {/* Ruler: superficie de la aguja (clic o arrastre en cualquier punto) */}
               <div
-                className="relative mr-[50px] flex cursor-pointer touch-none justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]"
+                className="relative flex cursor-pointer touch-none justify-between pb-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums border-b border-slate-400 dark:border-[#232D3E]"
                 onPointerDown={(e) => {
                   e.preventDefault();
                   seekFromRulerEvent(e);
@@ -1911,7 +1946,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
               {/* Timeline proporcional de la tanda */}
               <div
                 data-pod-track
-                className="relative mr-[50px] flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
+                className="relative flex h-22 w-full items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
               >
                 {draftPod.items.map((item) => {
                   const asset = state.sources.find((a) => a.id === item.assetId);
