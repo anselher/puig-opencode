@@ -204,44 +204,6 @@ function resolveExpandedGroupState(group: ExpandedGroup): ExpandedGroup['state']
   return 'active';
 }
 
-// Vista previa del clip seleccionado en la playlist de la tanda: reproduce el
-// archivo directo o su HLS (.m3u8) desde el servidor de medios.
-const PodItemPreview: React.FC<{
-  asset?: { mediaUrl?: string; filePath?: string; title?: string };
-}> = ({ asset }) => {
-  const ref = useRef<HTMLVideoElement | null>(null);
-  const src = asset?.mediaUrl || asset?.filePath || '';
-  const isHls = /\.m3u8(\?|$)/i.test(src);
-  useEffect(() => {
-    const vid = ref.current;
-    if (!vid || !src) return undefined;
-    if (isHls && Hls.isSupported()) {
-      const hls = new Hls({ maxBufferLength: 20 });
-      hls.loadSource(src);
-      hls.attachMedia(vid);
-      return () => hls.destroy();
-    }
-    vid.src = src;
-    return undefined;
-  }, [src, isHls]);
-  if (!asset || !src) {
-    return (
-      <div className="flex aspect-video w-full items-center justify-center rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black text-[11px] text-slate-400">
-        Selecciona un clip de la playlist
-      </div>
-    );
-  }
-  return (
-    <video
-      ref={ref}
-      controls
-      muted
-      playsInline
-      className="aspect-video w-full rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black object-contain"
-    />
-  );
-};
-
 export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   state,
   subTab,
@@ -291,6 +253,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const [podLibSearch, setPodLibSearch] = useState('');
   // Clip seleccionado en la playlist de la tanda (lo muestra el monitor).
   const [selectedPodItemId, setSelectedPodItemId] = useState<string | null>(null);
+  // Pestaña izquierda del paso 3: lista de tandas creadas o editor de la tanda.
+  const [podLeftTab, setPodLeftTab] = useState<'tandas' | 'editor'>('tandas');
+  // Reproductor de la tanda: la aguja de la timeline es su barra de progreso.
+  const podVideoRef = useRef<HTMLVideoElement | null>(null);
+  const podPendingSeekRef = useRef<number | null>(null);
+  const [podPlayheadSec, setPodPlayheadSec] = useState(0);
+  const [podPlaying, setPodPlaying] = useState(false);
   const [podLibFilter, setPodLibFilter] = useState<'ads_promos' | 'bumpers' | 'all'>('ads_promos');
 
   useEffect(() => {
@@ -314,6 +283,92 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const selectedPodAsset = selectedPodItem
     ? state.sources.find((a) => a.id === selectedPodItem.assetId)
     : undefined;
+  const selectedPodIndex = draftPod.items.findIndex((i) => i.id === selectedPodItemId);
+  const selectedPodStartSec = draftPod.items
+    .slice(0, Math.max(0, selectedPodIndex))
+    .reduce((sum, i) => sum + i.durationSec, 0);
+
+  // Fuente del monitor de la tanda (mp4 directo o HLS del medio).
+  useEffect(() => {
+    const vid = podVideoRef.current;
+    if (!vid) return undefined;
+    const src = selectedPodAsset?.mediaUrl || selectedPodAsset?.filePath || '';
+    if (!src) {
+      vid.removeAttribute('src');
+      vid.load();
+      return undefined;
+    }
+    if (/\.m3u8(\?|$)/i.test(src) && Hls.isSupported()) {
+      const hls = new Hls({ maxBufferLength: 20 });
+      hls.loadSource(src);
+      hls.attachMedia(vid);
+      return () => hls.destroy();
+    }
+    vid.src = src;
+    return undefined;
+  }, [selectedPodAsset?.id]);
+
+  // La aguja de la timeline y el video se mantienen sincronizados.
+  useEffect(() => {
+    const vid = podVideoRef.current;
+    if (!vid) return undefined;
+    const onTime = () => setPodPlayheadSec(selectedPodStartSec + vid.currentTime);
+    const onPlay = () => setPodPlaying(true);
+    const onPause = () => setPodPlaying(false);
+    const onLoaded = () => {
+      if (podPendingSeekRef.current !== null) {
+        const pending = podPendingSeekRef.current;
+        podPendingSeekRef.current = null;
+        vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : pending, pending));
+      }
+    };
+    vid.addEventListener('timeupdate', onTime);
+    vid.addEventListener('play', onPlay);
+    vid.addEventListener('pause', onPause);
+    vid.addEventListener('loadedmetadata', onLoaded);
+    return () => {
+      vid.removeEventListener('timeupdate', onTime);
+      vid.removeEventListener('play', onPlay);
+      vid.removeEventListener('pause', onPause);
+      vid.removeEventListener('loadedmetadata', onLoaded);
+    };
+  }, [selectedPodStartSec]);
+
+  const togglePodPlay = () => {
+    const vid = podVideoRef.current;
+    if (!vid) return;
+    if (vid.paused) vid.play().catch(() => {});
+    else vid.pause();
+  };
+
+  const seekPodTo = (sec: number) => {
+    const target = Math.max(0, Math.min(draftPod.targetDurationSec, sec));
+    let acc = 0;
+    let idx = draftPod.items.length - 1;
+    for (let k = 0; k < draftPod.items.length; k++) {
+      if (target < acc + draftPod.items[k].durationSec) {
+        idx = k;
+        break;
+      }
+      acc += draftPod.items[k].durationSec;
+    }
+    const item = draftPod.items[idx];
+    if (!item) return;
+    setPodPlayheadSec(target);
+    if (item.id !== selectedPodItemId) {
+      podPendingSeekRef.current = Math.max(0, target - acc);
+      setSelectedPodItemId(item.id);
+    } else {
+      const vid = podVideoRef.current;
+      if (vid) vid.currentTime = Math.max(0, Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, target - acc));
+    }
+  };
+
+  const seekFromTimelineEvent = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    seekPodTo(frac * draftPod.targetDurationSec);
+  };
 
   const podLibraryItems = useMemo(() => {
     const q = podLibSearch.trim().toLowerCase();
@@ -1372,75 +1427,11 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2">
       {/* Contextual Step Action Bar */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[3px] bg-white dark:bg-[#131924] px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-[#232D3E] transition-colors">
-        {subTab === 'pods' && (
-          <>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="font-semibold text-slate-950 dark:text-white">
-                Paso 3 de 6: Ventanas Comerciales (Avails), Promos y Slates
-              </span>
-              <span className="text-slate-400">|</span>
-              <select
-                value={draftPod.id}
-                onChange={(e) => {
-                  if (e.target.value === '__new__') createNewPod();
-                  else setSelectedPodId(e.target.value);
-                }}
-                className="rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 text-xs font-semibold text-slate-900 dark:text-slate-100"
-              >
-                {!state.ad.pods.some((p) => p.id === draftPod.id) && (
-                  <option value={draftPod.id}>{draftPod.name} (borrador nuevo)</option>
-                )}
-                {state.ad.pods.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.targetDurationSec}s)
-                  </option>
-                ))}
-                <option value="__new__">+ Crear Nueva Ventana Avail</option>
-              </select>
-              <input
-                type="text"
-                value={draftPod.name}
-                onChange={(e) => setDraftPod((p) => ({ ...p, name: e.target.value }))}
-                className="rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 text-xs font-medium text-slate-900 dark:text-slate-100"
-              />
-              <input
-                type="number"
-                min={4}
-                max={3600}
-                step={1}
-                value={draftPod.targetDurationSec}
-                onChange={(e) =>
-                  setDraftPod((p) => ({
-                    ...p,
-                    targetDurationSec: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                  }))
-                }
-                title="Duracion objetivo de la tanda en segundos"
-                className="w-20 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums"
-              />
-              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">seg</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onSaveAvail({ ...draftPod })}
-                className="rounded bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-              >
-                Guardar Avail
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeSubTab('programs')}
-                className="rounded bg-[#2E8B57] px-3 py-1.5 font-semibold text-white hover:bg-emerald-600"
-              >
-                Siguiente: Armador de Programas
-              </button>
-            </div>
-          </>
-        )}
-
+      <div
+        className={`shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[3px] bg-white dark:bg-[#131924] px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-[#232D3E] transition-colors ${
+          subTab === 'pods' ? 'hidden' : ''
+        }`}
+      >
         {subTab === 'programs' && (
           <>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1690,10 +1681,19 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 ))}
               </div>
 
-              {/* Proportional Horizontal Pod Blocks */}
-              <div className="flex h-22 w-full items-stretch gap-1 rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F] p-1.5 overflow-x-auto">
+              {/* Timeline proporcional: la aguja roja es la barra de progreso del player */}
+              <div
+                className="relative flex h-22 w-full cursor-ew-resize touch-none items-stretch overflow-hidden rounded-[3px] border border-slate-400 dark:border-[#232D3E] bg-[#DCE3EE] dark:bg-[#070A0F]"
+                onPointerDown={(e) => {
+                  (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+                  seekFromTimelineEvent(e);
+                }}
+                onPointerMove={(e) => {
+                  if (e.buttons === 1) seekFromTimelineEvent(e);
+                }}
+              >
                 {draftPod.items.map((item) => {
-                  const pct = Math.max(8, (item.durationSec / Math.max(1, draftPod.targetDurationSec)) * 100);
+                  const pct = (item.durationSec / Math.max(1, draftPod.targetDurationSec)) * 100;
                   const asset = state.sources.find((a) => a.id === item.assetId);
                   const bgClass =
                     item.role === 'bumper'
@@ -1704,8 +1704,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   return (
                     <div
                       key={item.id}
-                      style={{ width: `${pct}%`, minWidth: '88px' }}
-                      className={`relative flex flex-col justify-between rounded border p-1.5 text-[11px] font-semibold overflow-hidden ${bgClass}`}
+                      style={{ width: `${pct}%` }}
+                      className={`relative flex min-w-0 flex-col justify-between overflow-hidden rounded border p-1 text-[10px] font-semibold ${bgClass}`}
+                      title={`${item.title} · ${formatDuration(item.durationSec)}`}
                     >
                       <div className="flex items-start justify-between gap-1">
                         <span className="truncate">
@@ -1725,7 +1726,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           ×
                         </button>
                       </div>
-                      <div className="flex items-end justify-between gap-1 mt-1">
+                      <div className="flex items-end justify-between gap-1 mt-1 min-w-0">
                         <BroadcastThumbnail
                           asset={asset}
                           compact
@@ -1740,23 +1741,140 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 {podMath.slateSec > 0 && (
                   <div
                     style={{
-                      width: `${Math.max(10, (podMath.slateSec / draftPod.targetDurationSec) * 100)}%`,
-                      minWidth: '95px',
+                      width: `${(podMath.slateSec / Math.max(1, draftPod.targetDurationSec)) * 100}%`,
                     }}
-                    className="hatched-slate flex flex-col justify-between rounded border border-amber-800/60 p-1.5 text-[11px] font-bold text-slate-950"
+                    className="hatched-slate flex min-w-0 flex-col justify-between overflow-hidden rounded border border-amber-800/60 p-1 text-[10px] font-bold text-slate-950"
+                    title={`Slate Fill: ${formatDuration(podMath.slateSec)}`}
                   >
                     <span className="truncate">[Slate Fill: {formatDuration(podMath.slateSec)}]</span>
-                    <span className="font-mono text-[10px]">Auto-relleno exacto</span>
+                    <span className="truncate font-mono text-[10px]">Auto-relleno exacto</span>
                   </div>
                 )}
+
+                {/* Aguja de reproduccion: nodo sobre la escala de la timeline */}
+                <div
+                  className="pointer-events-none absolute inset-y-0 z-10 w-[2px] bg-red-500"
+                  style={{
+                    left: `${Math.min(100, Math.max(0, (podPlayheadSec / Math.max(1, draftPod.targetDurationSec)) * 100))}%`,
+                  }}
+                >
+                  <div className="absolute -top-0.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border border-white bg-red-500 shadow" />
+                </div>
               </div>
             </div>
           </div>
 
           {/* Bottom Split: Library + Pod Rules */}
           <div className="order-1 flex-1 min-h-0 grid grid-cols-1 gap-2 lg:grid-cols-12 lg:overflow-hidden">
-            {/* Columna izquierda: playlist de la tanda + libreria */}
+            {/* Columna izquierda: tandas creadas / editor de la tanda */}
             <div className="lg:col-span-6 flex flex-col gap-2 min-h-0">
+              <div className="shrink-0 flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPodLeftTab('tandas')}
+                  className={`rounded-[3px] border px-2.5 py-1 text-[11px] font-semibold ${
+                    podLeftTab === 'tandas'
+                      ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  Tandas ({state.ad.pods.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPodLeftTab('editor')}
+                  className={`rounded-[3px] border px-2.5 py-1 text-[11px] font-semibold ${
+                    podLeftTab === 'editor'
+                      ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  Editor de la Tanda
+                </button>
+              </div>
+
+              {podLeftTab === 'tandas' ? (
+                <>
+                  <div className="shrink-0 flex flex-wrap items-center gap-2 rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131924] px-3 py-2 text-xs text-slate-700 dark:text-slate-200">
+                    <select
+                      value={draftPod.id}
+                      onChange={(e) => {
+                        if (e.target.value === '__new__') createNewPod();
+                        else setSelectedPodId(e.target.value);
+                      }}
+                      className="rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 text-xs font-semibold text-slate-900 dark:text-slate-100"
+                    >
+                      {!state.ad.pods.some((p) => p.id === draftPod.id) && (
+                        <option value={draftPod.id}>{draftPod.name} (borrador nuevo)</option>
+                      )}
+                      {state.ad.pods.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.targetDurationSec}s)
+                        </option>
+                      ))}
+                      <option value="__new__">+ Crear Nueva Ventana Avail</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={draftPod.name}
+                      onChange={(e) => setDraftPod((p) => ({ ...p, name: e.target.value }))}
+                      className="min-w-0 flex-1 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 text-xs font-medium text-slate-900 dark:text-slate-100"
+                    />
+                    <input
+                      type="number"
+                      min={4}
+                      max={3600}
+                      step={1}
+                      value={draftPod.targetDurationSec}
+                      onChange={(e) =>
+                        setDraftPod((p) => ({
+                          ...p,
+                          targetDurationSec: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                        }))
+                      }
+                      title="Duración objetivo de la tanda en segundos"
+                      className="w-20 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums"
+                    />
+                    <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">seg</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onSaveAvail({ ...draftPod })}
+                      className="rounded bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      Guardar Avail
+                    </button>
+                  </div>
+
+                  <div className="flex-1 min-h-0 overflow-y-auto rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#0B0F16] divide-y divide-slate-200 dark:divide-[#1B2433]">
+                    {state.ad.pods.map((pod) => (
+                      <div
+                        key={pod.id}
+                        onClick={() => {
+                          setSelectedPodId(pod.id);
+                          setPodLeftTab('editor');
+                        }}
+                        className={`cursor-pointer px-3 py-2 hover:bg-slate-100 dark:hover:bg-[#171F2C] ${
+                          draftPod.id === pod.id ? 'bg-[#2F6FED]/10' : ''
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[11px] font-semibold text-slate-900 dark:text-slate-100">
+                            {pod.name}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                            {formatDuration(pod.targetDurationSec)}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          {pod.items.length} clips · SCTE #{pod.scte35.spliceEventId}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <>
               <div className="flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100 lg:max-h-[38%]">
                 <div className="shrink-0 flex items-center justify-between bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider uppercase border-b border-slate-300 dark:border-[#232D3E]">
                   <span className="inline-flex items-center gap-1.5">
@@ -1874,6 +1992,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 </div>
               </div>
             </div>
+                </>
+              )}
             </div>
 
             {/* Columna derecha: monitor de la tanda + reglas */}
@@ -1887,8 +2007,29 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     {selectedPodItem ? selectedPodItem.title : 'sin selección'}
                   </span>
                 </div>
-                <div className="bg-[#EDF1F7] p-2 dark:bg-[#0B0F16]">
-                  <PodItemPreview asset={selectedPodAsset} />
+                <div className="bg-[#EDF1F7] p-2 dark:bg-[#0B0F16] space-y-1.5">
+                  <video
+                    ref={podVideoRef}
+                    muted
+                    playsInline
+                    className="aspect-video w-full rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black object-contain"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={togglePodPlay}
+                      disabled={!selectedPodAsset}
+                      className="inline-flex items-center gap-1 rounded-[3px] bg-[#2F6FED] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      {podPlaying ? '❚❚ Pausa' : '▶ Play'}
+                    </button>
+                    <span className="font-mono text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
+                      {formatDuration(podPlayheadSec)} / {formatDuration(draftPod.targetDurationSec)}
+                    </span>
+                    <span className="ml-auto truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                      {selectedPodItem ? `clip ${selectedPodIndex + 1}/${draftPod.items.length}` : 'sin clip'}
+                    </span>
+                  </div>
                 </div>
               </div>
 
