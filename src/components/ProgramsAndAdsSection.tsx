@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -19,6 +19,7 @@ import {
   Tv,
   Zap,
 } from 'lucide-react';
+import Hls from 'hls.js';
 import type {
   AdAvailTemplate,
   AdPod,
@@ -203,6 +204,44 @@ function resolveExpandedGroupState(group: ExpandedGroup): ExpandedGroup['state']
   return 'active';
 }
 
+// Vista previa del clip seleccionado en la playlist de la tanda: reproduce el
+// archivo directo o su HLS (.m3u8) desde el servidor de medios.
+const PodItemPreview: React.FC<{
+  asset?: { mediaUrl?: string; filePath?: string; title?: string };
+}> = ({ asset }) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  const src = asset?.mediaUrl || asset?.filePath || '';
+  const isHls = /\.m3u8(\?|$)/i.test(src);
+  useEffect(() => {
+    const vid = ref.current;
+    if (!vid || !src) return undefined;
+    if (isHls && Hls.isSupported()) {
+      const hls = new Hls({ maxBufferLength: 20 });
+      hls.loadSource(src);
+      hls.attachMedia(vid);
+      return () => hls.destroy();
+    }
+    vid.src = src;
+    return undefined;
+  }, [src, isHls]);
+  if (!asset || !src) {
+    return (
+      <div className="flex aspect-video w-full items-center justify-center rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black text-[11px] text-slate-400">
+        Selecciona un clip de la playlist
+      </div>
+    );
+  }
+  return (
+    <video
+      ref={ref}
+      controls
+      muted
+      playsInline
+      className="aspect-video w-full rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black object-contain"
+    />
+  );
+};
+
 export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   state,
   subTab,
@@ -250,6 +289,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
         }
   );
   const [podLibSearch, setPodLibSearch] = useState('');
+  // Clip seleccionado en la playlist de la tanda (lo muestra el monitor).
+  const [selectedPodItemId, setSelectedPodItemId] = useState<string | null>(null);
   const [podLibFilter, setPodLibFilter] = useState<'ads_promos' | 'bumpers' | 'all'>('ads_promos');
 
   useEffect(() => {
@@ -268,6 +309,11 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const overflowSec = Math.max(0, actualSec - draftPod.targetDurationSec);
     return { actualSec, slateSec, overflowSec };
   }, [draftPod]);
+
+  const selectedPodItem = draftPod.items.find((i) => i.id === selectedPodItemId) ?? null;
+  const selectedPodAsset = selectedPodItem
+    ? state.sources.find((a) => a.id === selectedPodItem.assetId)
+    : undefined;
 
   const podLibraryItems = useMemo(() => {
     const q = podLibSearch.trim().toLowerCase();
@@ -1614,8 +1660,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       {/* SCREEN 3: AD POD BUILDER (03_ad_pod_builder) */}
       {subTab === 'pods' && (
         <div className="flex-1 min-h-0 flex flex-col gap-2 lg:overflow-hidden">
-          {/* Top Full-Width Pod Timeline */}
-          <div className="shrink-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
+          {/* Top Full-Width Pod Timeline (al final visualmente, order-2) */}
+          <div className="order-2 shrink-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
             <div className="flex flex-wrap items-center justify-between gap-2 bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold text-slate-900 dark:text-slate-100 border-b border-slate-300 dark:border-[#232D3E]">
               <span className="uppercase tracking-wider">
                 Línea de Tiempo de la Tanda (00:00 - {formatDuration(draftPod.targetDurationSec)})
@@ -1708,9 +1754,67 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
           </div>
 
           {/* Bottom Split: Library + Pod Rules */}
-          <div className="flex-1 min-h-0 grid grid-cols-1 gap-2 lg:grid-cols-12 lg:overflow-hidden">
-            {/* Commercials, Promos & Slates Library */}
-            <div className="lg:col-span-6 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
+          <div className="order-1 flex-1 min-h-0 grid grid-cols-1 gap-2 lg:grid-cols-12 lg:overflow-hidden">
+            {/* Columna izquierda: playlist de la tanda + libreria */}
+            <div className="lg:col-span-6 flex flex-col gap-2 min-h-0">
+              <div className="flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100 lg:max-h-[38%]">
+                <div className="shrink-0 flex items-center justify-between bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider uppercase border-b border-slate-300 dark:border-[#232D3E]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Radio className="h-3.5 w-3.5" /> Playlist de la Tanda ({draftPod.items.length})
+                  </span>
+                  <span className="font-mono text-[10px] font-normal normal-case tabular-nums text-slate-600 dark:text-slate-400">
+                    {formatDuration(podMath.actualSec)} / {formatDuration(draftPod.targetDurationSec)}
+                  </span>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-200 dark:divide-[#1B2433]">
+                  {draftPod.items.length === 0 && (
+                    <div className="px-3 py-4 text-[11px] text-slate-500 dark:text-slate-400">
+                      La tanda está vacía: añade clips desde la librería.
+                    </div>
+                  )}
+                  {draftPod.items.map((item) => {
+                    const asset = state.sources.find((a) => a.id === item.assetId);
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => setSelectedPodItemId(item.id)}
+                        className={`flex cursor-pointer items-center gap-2 px-2.5 py-1.5 ${
+                          selectedPodItemId === item.id ? 'bg-[#2F6FED]/15' : 'hover:bg-slate-100 dark:hover:bg-[#171F2C]'
+                        }`}
+                      >
+                        <BroadcastThumbnail
+                          asset={asset}
+                          compact
+                          className="h-7 w-12 shrink-0 rounded border border-slate-400 dark:border-slate-600"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11px] font-semibold text-slate-900 dark:text-slate-100">
+                            {item.title}
+                          </div>
+                          <div className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                            {item.role} · {formatDuration(item.durationSec)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDraftPod((p) => ({ ...p, items: p.items.filter((i) => i.id !== item.id) }));
+                            if (selectedPodItemId === item.id) setSelectedPodItemId(null);
+                          }}
+                          className="rounded bg-black/10 px-1.5 text-[11px] hover:bg-red-600 hover:text-white dark:bg-white/10"
+                          title="Quitar de la tanda"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Commercials, Promos & Slates Library */}
+              <div className="flex-1 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
               <div className="shrink-0 flex items-center justify-between bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider text-slate-900 dark:text-slate-100 uppercase border-b border-slate-300 dark:border-[#232D3E]">
                 <span>Librería de Comerciales, Promos y Slates</span>
               </div>
@@ -1770,9 +1874,26 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 </div>
               </div>
             </div>
+            </div>
 
-            {/* Pod Rules & Fallback Settings */}
-            <div className="lg:col-span-6 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
+            {/* Columna derecha: monitor de la tanda + reglas */}
+            <div className="lg:col-span-6 flex flex-col gap-2 min-h-0">
+              <div className="flex flex-col overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
+                <div className="shrink-0 flex items-center justify-between gap-2 bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider uppercase border-b border-slate-300 dark:border-[#232D3E]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Tv className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" /> Monitor de la Tanda
+                  </span>
+                  <span className="truncate font-mono text-[10px] font-normal normal-case text-slate-600 dark:text-slate-400">
+                    {selectedPodItem ? selectedPodItem.title : 'sin selección'}
+                  </span>
+                </div>
+                <div className="bg-[#EDF1F7] p-2 dark:bg-[#0B0F16]">
+                  <PodItemPreview asset={selectedPodAsset} />
+                </div>
+              </div>
+
+              {/* Pod Rules & Fallback Settings */}
+            <div className="flex-1 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
               <div className="shrink-0 flex items-center justify-between bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider text-slate-900 dark:text-slate-100 uppercase border-b border-slate-300 dark:border-[#232D3E]">
                 <span>Reglas de Tanda, SCTE-35 y Respaldo</span>
               </div>
@@ -1890,6 +2011,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   )}
                 </div>
               </div>
+            </div>
             </div>
           </div>
         </div>
