@@ -1983,7 +1983,14 @@ export function buildLiveHlsManifest(params: {
       }
 
       const remainingInWindow = Math.max(0.04, Math.round((segDur - cursorOffsetInWin) * 1000) / 1000);
-      if (!item) {
+      const itemOffset = item
+        ? Math.max(0, Math.round((targetSecOfDay - itemGridStart) * 1000) / 1000)
+        : 0;
+      // El ítem puede haberse acabado aunque su slot de rejilla siga (outSec no
+      // llega a gridEnd): ese resto se rellena con slate, no con un segmento
+      // fantasma que el reproductor esperaría en vano.
+      const itemExhausted = Boolean(item && item.inSec + itemOffset >= item.outSec - 0.001);
+      if (!item || itemExhausted) {
         if (prevQueueId !== null && prevQueueId !== '__slate_gap__') {
           if (openCueEventId) {
             lines.push('#EXT-X-CUE-IN');
@@ -2015,9 +2022,8 @@ export function buildLiveHlsManifest(params: {
         break;
       }
 
-      const itemOffset = Math.max(0, Math.round((targetSecOfDay - itemGridStart) * 1000) / 1000);
       const remainingInItem = Math.max(0.04, Math.round((itemGridEnd - targetSecOfDay) * 1000) / 1000);
-      const segDuration = Math.round(Math.min(remainingInWindow, remainingInItem) * 1000) / 1000;
+      let segDuration = Math.round(Math.min(remainingInWindow, remainingInItem) * 1000) / 1000;
 
       // Check if there is a prefetched external ad spot overriding this item
       let activeTitle = item.title;
@@ -2231,6 +2237,13 @@ export function buildLiveHlsManifest(params: {
         }
       }
       const srcOut = Math.round(Math.min(item.outSec, srcStart + segDuration) * 1000) / 1000;
+      // Si el ítem se acaba antes que el bucket (cola corta de un bumper, último
+      // tramo de un programa), declarar la duración real: un EXTINF de 4 s con
+      // 3 s de contenido deja al reproductor esperando 1 s que nunca llega y la
+      // imagen se congela. El resto del bucket lo llena el siguiente ítem.
+      if (srcOut - srcStart < segDuration - 0.001) {
+        segDuration = Math.max(0.04, Math.round((srcOut - srcStart) * 1000) / 1000);
+      }
 
       // Pase directo: el bucket es exactamente un segmento entero del clip y el
       // ítem entero es pasable, así que se sirve el .ts del origen sin ffmpeg.
