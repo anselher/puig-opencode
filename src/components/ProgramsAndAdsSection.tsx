@@ -606,6 +606,30 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     vid.muted = podMuted;
   }, [podVolume, podMuted, podMonitorItem?.id]);
 
+  // Salta al inicio o al último frame del clip que hay bajo la aguja, sin
+  // arrancar reproducción. Si la aguja está en un hueco, va al clip más
+  // cercano en esa dirección.
+  const jumpToClipEdge = (edge: 'start' | 'end') => {
+    const vid = podVideoRef.current;
+    if (vid) vid.pause();
+    podAutoPlayRef.current = false;
+    const atEdge = (item: (typeof podOrderedItems)[number]) => {
+      const pos = podPositions[item.id] ?? 0;
+      return edge === 'start' ? pos : pos + item.durationSec - 1 / podFps;
+    };
+    if (podMonitorItem) {
+      setPodPlayheadSec(atEdge(podMonitorItem));
+      return;
+    }
+    const target =
+      edge === 'start'
+        ? podOrderedItems.find((x) => (podPositions[x.id] ?? 0) >= podPlayheadSec)
+        : [...podOrderedItems]
+            .reverse()
+            .find((x) => (podPositions[x.id] ?? 0) + x.durationSec <= podPlayheadSec);
+    if (target) setPodPlayheadSec(atEdge(target));
+  };
+
   // Avance/retroceso fino: frame, segundo o salto de 10 s dentro del clip que
   // hay bajo la aguja. Nunca arranca reproducción.
   const stepPod = (deltaSec: number) => {
@@ -2859,7 +2883,16 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <div className="inline-flex items-center gap-0.5 rounded-[3px] border border-slate-400 dark:border-[#2C384D] p-0.5">
-                      <button type="button" onClick={() => stepPod(-10)} disabled={!podMonitorAsset} className={stepCls} title="10 s atrás">⏪10s</button>
+                      <button
+                        type="button"
+                        onClick={() => jumpToClipEdge('start')}
+                        disabled={podOrderedItems.length === 0}
+                        className={stepCls}
+                        title="Ir al inicio del clip"
+                      >
+                        ⏮
+                      </button>
+                      <button type="button" onClick={() => stepPod(-5)} disabled={!podMonitorAsset} className={stepCls} title="5 s atrás">⏪5s</button>
                       <button type="button" onClick={() => stepPod(-1)} disabled={!podMonitorAsset} className={stepCls} title="1 s atrás">◀1s</button>
                       <button type="button" onClick={() => stepPod(-1 / podFps)} disabled={!podMonitorAsset} className={stepCls} title="Frame anterior">◀f</button>
                       <button
@@ -2872,7 +2905,16 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       </button>
                       <button type="button" onClick={() => stepPod(1 / podFps)} disabled={!podMonitorAsset} className={stepCls} title="Frame siguiente">f▶</button>
                       <button type="button" onClick={() => stepPod(1)} disabled={!podMonitorAsset} className={stepCls} title="1 s adelante">1s▶</button>
-                      <button type="button" onClick={() => stepPod(10)} disabled={!podMonitorAsset} className={stepCls} title="10 s adelante">10s⏩</button>
+                      <button type="button" onClick={() => stepPod(5)} disabled={!podMonitorAsset} className={stepCls} title="5 s adelante">5s⏩</button>
+                      <button
+                        type="button"
+                        onClick={() => jumpToClipEdge('end')}
+                        disabled={podOrderedItems.length === 0}
+                        className={stepCls}
+                        title="Ir al fin del clip"
+                      >
+                        ⏭
+                      </button>
                       <span className="mx-1 h-4 w-px bg-slate-300 dark:bg-[#2C384D]" />
                       <button
                         type="button"
