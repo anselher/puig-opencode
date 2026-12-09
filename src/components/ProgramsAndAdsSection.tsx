@@ -274,7 +274,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
         }
   );
   const [podLibSearch, setPodLibSearch] = useState('');
-  // Clip seleccionado en la playlist de la tanda (lo muestra el monitor).
+  // Clip seleccionado en la playlist de la tanda: es el que se edita (anillo,
+  // tijeras, panel derecho). No es el que muestra el monitor: ese es siempre el
+  // que queda debajo de la aguja.
   const [selectedPodItemId, setSelectedPodItemId] = useState<string | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
@@ -335,9 +337,6 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   }, [draftPod]);
 
   const selectedPodItem = draftPod.items.find((i) => i.id === selectedPodItemId) ?? null;
-  const selectedPodAsset = selectedPodItem
-    ? state.sources.find((a) => a.id === selectedPodItem.assetId)
-    : undefined;
   // Ventana de trabajo: la tanda más un minuto extra para armar y comprobar si cabe.
   const podWorkspaceSec = Math.max(draftPod.targetDurationSec + 60, 60);
   const podFps = state.metadataConfig.targetFps ?? 30;
@@ -375,22 +374,37 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     (4 / podWorkspaceSec) * 100
   }%)`;
   const selectedPodIndex = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
-  const selectedPodStartSec = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
   // Clip bajo la aguja (si no hay, la aguja está en un hueco: se ve negro).
   const podPlayheadItem =
     podOrderedItems.find((it) => {
       const p = podPositions[it.id] ?? 0;
       return podPlayheadSec >= p && podPlayheadSec < p + it.durationSec;
     }) ?? null;
+  // El monitor enseña SIEMPRE el clip que hay bajo la aguja; la selección es
+  // solo para editar. Así, pulsar un clip no mueve la línea roja ni cambia el
+  // frame que se está viendo.
+  const podMonitorItem = podPlayheadItem;
+  const podMonitorAsset = podMonitorItem
+    ? state.sources.find((a) => a.id === podMonitorItem.assetId)
+    : undefined;
+  const podMonitorStartSec = podMonitorItem ? (podPositions[podMonitorItem.id] ?? 0) : 0;
+  const podMonitorInSec = podMonitorItem?.inSec ?? 0;
+  const podMonitorDur = podMonitorItem?.durationSec ?? 0;
 
   // Pega un tiempo candidato a la aguja (si el imán está activo).
   const snapToPlayhead = (candidate: number, tolerance = 2): number =>
     podSnap && Math.abs(candidate - podPlayheadSec) < tolerance ? podPlayheadSec : candidate;
   const selectedPodInSec = selectedPodItem?.inSec ?? 0;
   const selectedPodContentDur = selectedPodItem?.durationSec ?? 0;
+  // Las tijeras cortan por la aguja: solo tienen sentido si la aguja está
+  // dentro del clip que se está editando (que ya no es el que muestra el
+  // monitor necesariamente).
+  const selectedPodPosSec = selectedPodItem ? (podPositions[selectedPodItem.id] ?? 0) : 0;
+  const podTrimReady =
+    !!selectedPodItem &&
+    podPlayheadSec >= selectedPodPosSec &&
+    podPlayheadSec <= selectedPodPosSec + selectedPodContentDur;
   const podAdvanceGuardRef = useRef(false);
-  // Punto pedido al elegir un clip (lo consume el efecto de cambio de clip).
-  const podSeekTargetRef = useRef<number | null>(null);
   // Último segundo pedido dentro del medio; se aplica en cuanto haya metadata.
   const podWantedSrcTimeRef = useRef<number | null>(null);
 
@@ -415,72 +429,59 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }, 800);
   };
 
-  // El monitor reproduce el tramo [inSec, inSec+duración]: al elegir un clip
-  // recortado se arranca en su punto de entrada, no en el frame 0.
+  // El monitor sigue a la aguja: al moverla, saltar o recortar, el video se
+  // coloca en el frame correspondiente del clip que hay debajo. Elegir otro
+  // clip para editar no dispara nada: la aguja no se mueve.
   useEffect(() => {
     const vid = podVideoRef.current;
-    if (!vid) return;
-    const pos = selectedPodItemId ? (podPositions[selectedPodItemId] ?? 0) : 0;
-    // Si la aguja pidió un punto concreto, se respeta; si no, va al inicio del clip.
-    const wanted = podSeekTargetRef.current ?? pos;
-    podSeekTargetRef.current = null;
-    setPodPlayheadSec(wanted);
-    const srcTime = selectedPodInSec + Math.max(0, wanted - pos);
-    seekVideoTo(srcTime);
+    if (!vid || !podMonitorItem) return;
+    const srcTime = podMonitorInSec + Math.max(0, podPlayheadSec - podMonitorStartSec);
+    const limit = Number.isFinite(vid.duration) ? vid.duration : Infinity;
+    const target = Math.max(0, Math.min(limit, srcTime));
+    // Reproduciendo manda el reloj del video (es él quien mueve la aguja);
+    // corregir aquí en cada timeupdate solo produciría saltos.
+    if (!vid.paused && Math.abs(vid.currentTime - target) < 0.35) return;
+    // Si ya está en ese frame no se vuelve a pedir el mismo seek.
+    if (vid.readyState >= 1 && Math.abs(vid.currentTime - target) < 1 / (podFps * 2)) return;
+    seekVideoTo(target);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPodItemId]);
+  }, [podPlayheadSec, podMonitorItem?.id, podPositions, draftPod.items]);
 
-  // Al mover o recortar clips la aguja no cambia, pero su frame sí: se recoloca
-  // el monitor en la aguja para que la vista previa corresponda a la posición.
-  useEffect(() => {
-    const vid = podVideoRef.current;
-    if (!vid) return;
-    const it = podOrderedItems.find((i) => {
-      const p = podPositions[i.id] ?? 0;
-      return podPlayheadSec >= p && podPlayheadSec < p + i.durationSec;
-    });
-    if (!it) return; // hueco: lo muestra el overlay negro
-    const srcTime = (it.inSec ?? 0) + (podPlayheadSec - (podPositions[it.id] ?? 0));
-    if (it.id !== selectedPodItemId) {
-      podPendingSeekRef.current = srcTime;
-      setSelectedPodItemId(it.id);
-    } else if (vid.readyState >= 1) {
-      vid.currentTime = Math.max(
-        0,
-        Math.min(Number.isFinite(vid.duration) ? vid.duration : Infinity, srcTime)
-      );
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [podPositions, draftPod.items]);
-
-  // Pasa al siguiente clip de la tanda (o para si era el último).
+  // Pasa al siguiente clip de la tanda (o para si era el último). Solo mueve
+  // la aguja: el clip que se está editando no cambia.
   const advancePod = (autoPlay = true) => {
     if (podAdvanceGuardRef.current) return;
     podAdvanceGuardRef.current = true;
     window.setTimeout(() => {
       podAdvanceGuardRef.current = false;
     }, 1200);
-    const idx = podOrderedItems.findIndex((i) => i.id === selectedPodItemId);
+    const idx = podOrderedItems.findIndex((i) => i.id === podPlayheadItem?.id);
     const next = podOrderedItems[idx + 1];
     if (!next) {
+      // Fin de la tanda: la aguja se queda en el último frame del último clip
+      // (no en el hueco que hay después) y el player se detiene.
+      podAutoPlayRef.current = false;
       setPodPlaying(false);
+      const vid = podVideoRef.current;
+      if (vid && !vid.paused) vid.pause();
+      if (podMonitorDur > 0) setPodPlayheadSec(podMonitorStartSec + podMonitorDur - 1 / podFps);
       return;
     }
     podAutoPlayRef.current = autoPlay;
-    podSeekTargetRef.current = podPositions[next.id] ?? 0;
-    setSelectedPodItemId(next.id);
+    // Mientras carga el clip siguiente, el reloj del video viejo no debe tocar
+    // la aguja.
+    podPendingSeekRef.current = next.inSec ?? 0;
+    setPodPlayheadSec(podPositions[next.id] ?? 0);
   };
 
   // Fuente del monitor de la tanda (mp4 directo o HLS del medio).
   useEffect(() => {
     const vid = podVideoRef.current;
     if (!vid) return undefined;
-    const src = toPlayableSrc(selectedPodAsset?.mediaUrl || selectedPodAsset?.filePath);
-    if (!src) {
-      vid.removeAttribute('src');
-      vid.load();
-      return undefined;
-    }
+    const src = toPlayableSrc(podMonitorAsset?.mediaUrl || podMonitorAsset?.filePath);
+    // Hueco bajo la aguja: se deja el último fotograma (el overlay "HUECO" tapa
+    // el video) para no recargar el medio al volver a un clip.
+    if (!src) return undefined;
     if (/\.m3u8(\?|$)/i.test(src) && Hls.isSupported()) {
       const hls = new Hls({ maxBufferLength: 20 });
       hls.loadSource(src);
@@ -492,7 +493,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     // podLeftTab: el <video> solo existe en la pestaña Editor; al cambiar de
     // pestaña hay que volver a enganchar el HLS aunque el clip no cambie.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPodAsset?.id, podLeftTab]);
+  }, [podMonitorAsset?.id, podLeftTab]);
 
   // La aguja de la timeline y el video se mantienen sincronizados.
   useEffect(() => {
@@ -504,12 +505,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       if (vid.paused) return;
       // Mientras haya un seek pendiente el reloj del video no habla de la aguja.
       if (podPendingSeekRef.current !== null) return;
-      setPodPlayheadSec(selectedPodStartSec + Math.max(0, vid.currentTime - selectedPodInSec));
+      // El video todavía puede ser el del clip anterior mientras carga este.
+      if (vid.currentTime < podMonitorInSec - 0.5) return;
+      setPodPlayheadSec(podMonitorStartSec + Math.max(0, vid.currentTime - podMonitorInSec));
       // El tramo recortado puede acabar antes que el medio: pasar al siguiente.
       if (
         !vid.paused &&
-        selectedPodContentDur > 0 &&
-        vid.currentTime >= selectedPodInSec + selectedPodContentDur - 0.05
+        podMonitorDur > 0 &&
+        vid.currentTime >= podMonitorInSec + podMonitorDur - 0.05
       ) {
         advancePod();
       }
@@ -552,13 +555,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       vid.removeEventListener('ended', onEnded);
       vid.removeEventListener('seeked', onSeeked);
     };
-  }, [selectedPodStartSec, selectedPodItemId, draftPod.items, podLeftTab]);
+  }, [podMonitorStartSec, podMonitorInSec, podMonitorDur, podMonitorItem?.id, draftPod.items, podLeftTab]);
 
-  // Si se borra el clip seleccionado, se elige el primero que quede.
+  // Si se borra el clip seleccionado, se elige el primero que quede. Si el
+  // usuario deselecciona a propósito (clic fuera de los clips), se respeta.
   useEffect(() => {
-    if (!selectedPodItemId && draftPod.items.length > 0) {
-      setSelectedPodItemId(draftPod.items[0].id);
-    }
+    if (!selectedPodItemId) return;
+    if (draftPod.items.some((i) => i.id === selectedPodItemId)) return;
+    setSelectedPodItemId(draftPod.items[0]?.id ?? null);
   }, [selectedPodItemId, draftPod.items]);
 
   // Coloca los clips en secuencia la primera vez; después conserva la posición
@@ -579,8 +583,19 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const togglePodPlay = () => {
     const vid = podVideoRef.current;
     if (!vid) return;
-    if (vid.paused) playPodVideo(vid);
-    else vid.pause();
+    if (!vid.paused) {
+      vid.pause();
+      return;
+    }
+    // Si la aguja está en un hueco, el play arranca en el siguiente clip.
+    if (!podMonitorItem) {
+      const next = podOrderedItems.find((i) => (podPositions[i.id] ?? 0) >= podPlayheadSec);
+      if (!next) return;
+      podAutoPlayRef.current = true;
+      setPodPlayheadSec(podPositions[next.id] ?? 0);
+      return;
+    }
+    playPodVideo(vid);
   };
 
   // Mantiene el volumen del monitor al cambiar de clip o de pestaña.
@@ -589,26 +604,34 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     if (!vid) return;
     vid.volume = podVolume;
     vid.muted = podMuted;
-  }, [podVolume, podMuted, selectedPodItemId]);
+  }, [podVolume, podMuted, podMonitorItem?.id]);
 
-  // Avance/retroceso fino: frame, segundo o salto de 10 s dentro del clip actual.
+  // Avance/retroceso fino: frame, segundo o salto de 10 s dentro del clip que
+  // hay bajo la aguja. Nunca arranca reproducción.
   const stepPod = (deltaSec: number) => {
     const vid = podVideoRef.current;
     if (!vid) return;
     vid.pause();
-    const slotEnd = selectedPodInSec + selectedPodContentDur;
-    const rawNext = vid.currentTime + deltaSec;
-    // El clip ocupa [inSec, inSec+duración): al pasar el último frame, se entra
-    // al siguiente clip en vez de mostrar los frames sobrantes del archivo.
-    if (selectedPodContentDur > 0 && rawNext >= slotEnd - 0.001) {
+    const it = podMonitorItem;
+    if (!it) {
+      // En un hueco: el paso salta al clip más cercano en esa dirección.
+      const target =
+        deltaSec >= 0
+          ? podOrderedItems.find((x) => (podPositions[x.id] ?? 0) >= podPlayheadSec)
+          : [...podOrderedItems].reverse().find((x) => (podPositions[x.id] ?? 0) < podPlayheadSec);
+      if (target) setPodPlayheadSec(podPositions[target.id] ?? 0);
+      return;
+    }
+    const pos = podPositions[it.id] ?? 0;
+    const slotEnd = pos + it.durationSec;
+    const next = snapFrames(podPlayheadSec + deltaSec);
+    // El clip ocupa [pos, pos+duración): al pasar el último frame, se entra al
+    // siguiente clip (en pausa) en vez de mostrar los frames sobrantes del medio.
+    if (deltaSec > 0 && next >= slotEnd - 0.001) {
       advancePod(false);
       return;
     }
-    const lower = selectedPodInSec;
-    const dur = Number.isFinite(vid.duration) ? vid.duration : slotEnd;
-    const next = Math.max(lower, Math.min(dur, rawNext));
-    seekVideoTo(next);
-    setPodPlayheadSec(selectedPodStartSec + Math.max(0, next - selectedPodInSec));
+    setPodPlayheadSec(Math.max(pos, Math.min(slotEnd - 1 / podFps, next)));
   };
 
   // Recorta el clip seleccionado hasta la aguja por el borde pedido: exacto
@@ -617,6 +640,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const item = selectedPodItem;
     if (!item) return;
     const pos = podPositions[item.id] ?? 0;
+    // Las tijeras cortan por la aguja: si la aguja no está dentro del clip
+    // seleccionado no hay nada que recortar.
+    if (podPlayheadSec < pos || podPlayheadSec > pos + item.durationSec) {
+      setPodAddNotice('La aguja debe estar dentro del clip seleccionado para recortar con las tijeras.');
+      return;
+    }
     const rel = snapFrames(Math.max(0, Math.min(item.durationSec, podPlayheadSec - pos)));
     if (edge === 'left') {
       if (rel < 1 / podFps) return;
@@ -654,25 +683,15 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const target = Math.max(0, Math.min(podWorkspaceSec, sec));
     // Un salto manual nunca debe arrancar reproducción.
     podAutoPlayRef.current = false;
+    setPodPlayheadSec(target);
+    // El monitor se coloca solo: el efecto de sincronización busca el clip que
+    // queda bajo la aguja (o la deja en negro si es un hueco).
+    const vid = podVideoRef.current;
     const hit = podOrderedItems.find((it) => {
       const p = podPositions[it.id] ?? 0;
       return target >= p && target < p + it.durationSec;
     });
-    setPodPlayheadSec(target);
-    const vid = podVideoRef.current;
-    if (!hit) {
-      // Hueco o zona sin clip: la aguja se mueve y el player se detiene.
-      if (vid && !vid.paused) vid.pause();
-      return;
-    }
-    const itemIn = hit.inSec ?? 0;
-    const srcTime = itemIn + (target - (podPositions[hit.id] ?? 0));
-    if (hit.id !== selectedPodItemId) {
-      podSeekTargetRef.current = target;
-      setSelectedPodItemId(hit.id);
-    } else if (vid) {
-      seekVideoTo(srcTime);
-    }
+    if (!hit && vid && !vid.paused) vid.pause();
   };
 
   // La aguja se agarra desde el nodo del reglo de números.
@@ -2247,6 +2266,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   // de abajo, también por encima de los clips).
                   backgroundImage: podGridBg,
                 }}
+                onPointerDown={(e) => {
+                  // Clic en el vacío de la pista (fuera de todo clip): se
+                  // deselecciona. La aguja no se mueve.
+                  if ((e.target as HTMLElement).closest('[data-pod-clip]')) return;
+                  setSelectedPodItemId(null);
+                }}
               >
                 {draftPod.items.map((item) => {
                   const asset = state.sources.find((a) => a.id === item.assetId);
@@ -2259,6 +2284,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   return (
                     <div
                       key={item.id}
+                      data-pod-clip
                       style={{
                         left: `${((podPositions[item.id] ?? 0) / podWorkspaceSec) * 100}%`,
                         width: `${(item.durationSec / podWorkspaceSec) * 100}%`,
@@ -2812,7 +2838,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     <Tv className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" /> Monitor de la Tanda
                   </span>
                   <span className="truncate font-mono text-[10px] font-normal normal-case text-slate-600 dark:text-slate-400">
-                    {selectedPodItem ? selectedPodItem.title : 'sin selección'}
+                    {podMonitorItem ? podMonitorItem.title : 'sin clip bajo la aguja'}
                   </span>
                 </div>
                 <div className="bg-[#EDF1F7] p-2 dark:bg-[#0B0F16] space-y-1.5">
@@ -2833,25 +2859,25 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <div className="inline-flex items-center gap-0.5 rounded-[3px] border border-slate-400 dark:border-[#2C384D] p-0.5">
-                      <button type="button" onClick={() => stepPod(-10)} disabled={!selectedPodAsset} className={stepCls} title="10 s atrás">⏪10s</button>
-                      <button type="button" onClick={() => stepPod(-1)} disabled={!selectedPodAsset} className={stepCls} title="1 s atrás">◀1s</button>
-                      <button type="button" onClick={() => stepPod(-1 / podFps)} disabled={!selectedPodAsset} className={stepCls} title="Frame anterior">◀f</button>
+                      <button type="button" onClick={() => stepPod(-10)} disabled={!podMonitorAsset} className={stepCls} title="10 s atrás">⏪10s</button>
+                      <button type="button" onClick={() => stepPod(-1)} disabled={!podMonitorAsset} className={stepCls} title="1 s atrás">◀1s</button>
+                      <button type="button" onClick={() => stepPod(-1 / podFps)} disabled={!podMonitorAsset} className={stepCls} title="Frame anterior">◀f</button>
                       <button
                         type="button"
                         onClick={togglePodPlay}
-                        disabled={!selectedPodAsset}
+                        disabled={!podMonitorAsset}
                         className="rounded-[3px] bg-[#2F6FED] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                       >
                         {podPlaying ? '❚❚ Pausa' : '▶ Play'}
                       </button>
-                      <button type="button" onClick={() => stepPod(1 / podFps)} disabled={!selectedPodAsset} className={stepCls} title="Frame siguiente">f▶</button>
-                      <button type="button" onClick={() => stepPod(1)} disabled={!selectedPodAsset} className={stepCls} title="1 s adelante">1s▶</button>
-                      <button type="button" onClick={() => stepPod(10)} disabled={!selectedPodAsset} className={stepCls} title="10 s adelante">10s⏩</button>
+                      <button type="button" onClick={() => stepPod(1 / podFps)} disabled={!podMonitorAsset} className={stepCls} title="Frame siguiente">f▶</button>
+                      <button type="button" onClick={() => stepPod(1)} disabled={!podMonitorAsset} className={stepCls} title="1 s adelante">1s▶</button>
+                      <button type="button" onClick={() => stepPod(10)} disabled={!podMonitorAsset} className={stepCls} title="10 s adelante">10s⏩</button>
                       <span className="mx-1 h-4 w-px bg-slate-300 dark:bg-[#2C384D]" />
                       <button
                         type="button"
                         onClick={() => trimClipToPlayhead('left')}
-                        disabled={!selectedPodItem}
+                        disabled={!podTrimReady}
                         className={stepCls}
                         title="Tijeras: recorta el inicio del clip hasta la aguja"
                       >
@@ -2860,7 +2886,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       <button
                         type="button"
                         onClick={() => trimClipToPlayhead('right')}
-                        disabled={!selectedPodItem}
+                        disabled={!podTrimReady}
                         className={stepCls}
                         title="Tijeras: recorta el final del clip hasta la aguja"
                       >
@@ -2913,8 +2939,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     </span>
                     <span className="ml-auto truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
                       {selectedPodItem
-                        ? `clip ${selectedPodIndex + 1}/${draftPod.items.length} · in ${formatDuration(selectedPodInSec)} · out ${formatDuration(selectedPodInSec + selectedPodContentDur)}`
-                        : 'sin clip'}
+                        ? `editando clip ${selectedPodIndex + 1}/${draftPod.items.length} · in ${formatDuration(selectedPodInSec)} · out ${formatDuration(selectedPodInSec + selectedPodContentDur)}`
+                        : 'sin clip seleccionado'}
                     </span>
                   </div>
                 </div>
