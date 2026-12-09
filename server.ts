@@ -50,6 +50,7 @@ import {
 } from './server/playoutStore.ts';
 import {
   MEDIA_MASTERS_DIR,
+  clearHlsCache,
   getOrEncodeHlsSegment,
   getVodHlsDir,
   probeMediaTechnicalMeta,
@@ -947,6 +948,13 @@ async function startServer(): Promise<void> {
 
   app.get('/api/hls/live.m3u8', (_req, res) => serveLivePlaylist(res, false));
   app.get('/api/hls/live-clean.m3u8', (_req, res) => serveLivePlaylist(res, true));
+
+  // Regenera los segmentos con el código actual (la caché se indexa por contenido,
+  // no por versión del motor).
+  app.post('/api/hls/clear-cache', (_req, res) => {
+    clearHlsCache();
+    res.json({ ok: true });
+  });
 
   // Precalentado por delante del borde vivo: cada 3 s se construye la ventana
   // como si fuera 24 s más tarde y se generan los .ts que el reproductor pedirá

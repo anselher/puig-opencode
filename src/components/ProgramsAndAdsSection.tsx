@@ -56,6 +56,7 @@ import {
 } from '../utils/programReconciliation';
 import type { BoundaryNodeSuggestion } from '../utils/programReconciliation';
 import { BroadcastThumbnail } from './BroadcastThumbnail';
+import { playoutApi } from '../api/playoutClient';
 import { ProgramMonitorModal } from './ProgramMonitorModal';
 import {
   ProgramMonitorPlayer,
@@ -275,6 +276,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const [podLibSearch, setPodLibSearch] = useState('');
   // Clip seleccionado en la playlist de la tanda (lo muestra el monitor).
   const [selectedPodItemId, setSelectedPodItemId] = useState<string | null>(null);
+  const [cacheBusy, setCacheBusy] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   // Posición de cada clip en la mesa de trabajo (segundos desde el inicio).
   // Los clips se pueden mover y dejar huecos; al guardar solo entran los 5 min.
   const [podPositions, setPodPositions] = useState<Record<string, number>>({});
@@ -2518,6 +2521,27 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       className="rounded bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                     >
                       Guardar Avail
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cacheBusy}
+                      onClick={async () => {
+                        if (!window.confirm('¿Limpiar la caché de segmentos HLS? Se regenerarán con el código actual.')) return;
+                        setCacheBusy(true);
+                        try {
+                          await playoutApi.clearHlsCache();
+                          setCacheNotice('Caché limpiada');
+                        } catch {
+                          setCacheNotice('No se pudo limpiar');
+                        } finally {
+                          setCacheBusy(false);
+                          window.setTimeout(() => setCacheNotice(null), 2500);
+                        }
+                      }}
+                      title="Borra los segmentos HLS generados para que se regeneren con el código actual"
+                      className="rounded border border-slate-400 dark:border-[#2C384D] px-2.5 py-1.5 font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A] disabled:opacity-50"
+                    >
+                      {cacheBusy ? 'Limpiando…' : (cacheNotice ?? 'Limpiar caché')}
                     </button>
                   </div>
 

@@ -143,6 +143,10 @@ export const playoutApi = {
     }).then((r) => handleJson<LabWorkspaceState>(r));
   },
 
+  clearHlsCache(): Promise<{ ok: boolean }> {
+    return fetch('/api/hls/clear-cache', { method: 'POST' }).then((r) => handleJson<{ ok: boolean }>(r));
+  },
+
   listPlantaSlates(): Promise<{ slates: PlantaSlateSummary[] }> {
     return fetch('/api/planta/slates').then((r) => handleJson<{ slates: PlantaSlateSummary[] }>(r));
   },
