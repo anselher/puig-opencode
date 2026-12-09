@@ -962,7 +962,11 @@ async function startServer(): Promise<void> {
   // transcodifica justo cuando el player lo pide (~4,5 s de CPU por 4 s de
   // vídeo) y la imagen se queda congelada unos instantes al entrar la tanda.
   const LIVE_WARM_INTERVAL_MS = 3000;
-  const LIVE_WARM_LOOKAHEAD_MS = 24000;
+  // 2 min de antelación: un clip recortado por la izquierda ya no se puede
+  // stream-copy (el corte cae a mitad de segmento del origen) y necesita
+  // transcodificación exacta de todos sus segmentos. Con 24 s no daba tiempo y
+  // la imagen se congelaba justo al entrar la tanda.
+  const LIVE_WARM_LOOKAHEAD_MS = 120000;
   setInterval(() => {
     const warmStartedAt = Date.now();
     try {

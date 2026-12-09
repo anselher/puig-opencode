@@ -99,8 +99,15 @@ function ensureCacheDirs(): void {
  * de precalentado. Sin esto, un precalentado en curso retrasaba 2-4 s el
  * segmento que el player necesitaba justo en ese momento y se veía el tirón.
  */
+function ffmpegSlotLimit(priority: number): number {
+  // El precalentado (prio 1) deja siempre un slot libre para el segmento que el
+  // reproductor pide en ese instante (prio 0). Sin esto, dos precargas en curso
+  // bloqueaban hasta ~4,5 s el segmento del vivo y la imagen se congelaba.
+  return priority > 0 ? Math.max(1, MAX_CONCURRENT_FFMPEG - 1) : MAX_CONCURRENT_FFMPEG;
+}
+
 function acquireFfmpegSlot(priority = 0): Promise<void> {
-  if (activeFfmpegCount < MAX_CONCURRENT_FFMPEG) {
+  if (activeFfmpegCount < ffmpegSlotLimit(priority)) {
     activeFfmpegCount++;
     return Promise.resolve();
   }
@@ -119,11 +126,13 @@ function acquireFfmpegSlot(priority = 0): Promise<void> {
 
 function releaseFfmpegSlot(): void {
   activeFfmpegCount = Math.max(0, activeFfmpegCount - 1);
-  const next = ffmpegWaiters.shift();
+  const idx = ffmpegWaiters.findIndex((w) => activeFfmpegCount < ffmpegSlotLimit(w.prio));
+  if (idx < 0) return;
+  const [next] = ffmpegWaiters.splice(idx, 1);
   if (next) next.start();
 }
 
-export function clearHlsCache(): void {
+export function clearHlsCache(options: { specs?: boolean } = {}): void {
   try {
     if (fs.existsSync(HLS_CACHE_DIR)) {
       for (const name of fs.readdirSync(HLS_CACHE_DIR)) {
@@ -132,14 +141,20 @@ export function clearHlsCache(): void {
         }
       }
     }
-    if (fs.existsSync(HLS_SPECS_DIR)) {
-      for (const name of fs.readdirSync(HLS_SPECS_DIR)) {
-        if (name.endsWith('.json')) {
-          fs.unlinkSync(path.join(HLS_SPECS_DIR, name));
+    // Los specs NO se borran por defecto: describen la geometría del segmento y
+    // permiten regenerar el .ts que un reproductor ya tiene en su manifiesto. Si
+    // se borraban ambos, ese manifiesto pedía segmentos inexistentes (404 →
+    // "Cargando segmentos FFmpeg HLS...") hasta que caducaba la ventana.
+    if (options.specs) {
+      if (fs.existsSync(HLS_SPECS_DIR)) {
+        for (const name of fs.readdirSync(HLS_SPECS_DIR)) {
+          if (name.endsWith('.json')) {
+            fs.unlinkSync(path.join(HLS_SPECS_DIR, name));
+          }
         }
       }
+      segmentSpecMemory.clear();
     }
-    segmentSpecMemory.clear();
   } catch {
     // ignore cleanup errors
   }
@@ -1390,7 +1405,9 @@ async function runSinglePresegJob(job: PresegJob): Promise<void> {
     fs.rmSync(hlsDir, { recursive: true, force: true });
   }
   fs.renameSync(tmpDir, hlsDir);
-  clearHlsCache();
+  // Aquí sí cambia el contenido del origen: los specs anteriores apuntarían a
+  // archivos que ya no existen.
+  clearHlsCache({ specs: true });
 
   // Archive complete master file from media-uploads/ to media-masters/ backup folder
   let masterBackupPath = asset.masterBackupPath;
@@ -1873,6 +1890,7 @@ export function buildLiveHlsManifest(params: {
   let prevQueueId: string | null = null;
   let prevItemIndex = -1;
   let prevItemType: string | null = null;
+  let prevInAdBlock = false;
   let openCueEventId: string | null = null;
   let prevServeDirect: boolean | null = null;
   // Posición máxima ya emitida por ítem en esta ventana: evita repetir contenido
@@ -2079,17 +2097,26 @@ export function buildLiveHlsManifest(params: {
       }
 
       const isNewItem = prevQueueId !== null && prevQueueId !== item.id;
-      // Entre dos spots seguidos de la misma tanda no se marca discontinuidad:
-      // el PTS es continuo y cada reset del reproductor se ve como microcorte.
-      const suppressDisc = item.itemType === 'ad_creative' && prevItemType === 'ad_creative';
+      // Entre dos ítems de la MISMA tanda (bumper → spot → slate, delimitada por
+      // CUE-OUT/CUE-IN) no se marca discontinuidad: el PTS es continuo y cada
+      // reset del reproductor se veía como un microcorte o un congelamiento al
+      // entrar y al cambiar de spot.
+      const suppressDisc =
+        (item.itemType === 'ad_creative' && prevItemType === 'ad_creative') ||
+        (prevInAdBlock && adBlockIdx.has(itemIndex));
       if (isNewItem) {
-        if (openCueEventId && (!item.scte35 || item.scte35.signal === 'CUE-IN')) {
+        // Solo se cierra la tanda al SALIR del bloque (o si el ítem nuevo ya no
+        // pertenece a ella). Antes se cerraba con cualquier ítem intermedio sin
+        // señal SCTE (el segundo spot), dejando la tanda marcada como terminada
+        // tras el bumper.
+        if (openCueEventId && !adBlockIdx.has(itemIndex)) {
           lines.push('#EXT-X-CUE-IN');
           openCueEventId = null;
         }
         if (!suppressDisc) lines.push('#EXT-X-DISCONTINUITY');
       }
       prevItemType = item.itemType;
+      prevInAdBlock = adBlockIdx.has(itemIndex);
 
       // Variante limpia para proveedores externos: en vez de los spots se emite
       // el slate de planta configurado (o una tarjeta con cuenta atrás si no hay).
@@ -2257,6 +2284,11 @@ export function buildLiveHlsManifest(params: {
           (sg) => Math.abs(sg.durationSec - segDur) <= 0.05
         );
         const sameGrid = alignedSegs.length / vodHls.segments.length >= 0.6;
+        // Un ítem recortado por la izquierda (inSec > 0) NO puede retroceder al
+        // inicio del segmento de origen: volvería a mostrar exactamente los
+        // frames que el operador quitó. Solo se acepta la alineación si el corte
+        // ya cae en la rejilla del origen (< 2 ms); si no, se transcode exacto.
+        const trimmedStart = (item.inSec ?? 0) > 0.001;
         if (sameGrid) {
           let bestStart = -1;
           let bestDist = 2.5;
@@ -2273,7 +2305,10 @@ export function buildLiveHlsManifest(params: {
           }
           if (bestStart >= 0 && bestStart < item.outSec - 0.04) {
             // Nunca retroceder por debajo de lo ya emitido de este ítem.
-            if (bestStart < (srcHighWater.get(item.id) ?? 0) - 0.001) {
+            if (trimmedStart && Math.abs(bestStart - srcStartRaw) > 0.002) {
+              // Recorte exacto: no se mueve el punto de entrada.
+              bestStart = -1;
+            } else if (bestStart < (srcHighWater.get(item.id) ?? 0) - 0.001) {
               bestStart = -1;
             } else if (adBlockIdx.has(itemIndex) && bestStart > srcStartRaw + 0.12) {
               // En tanda no se salta contenido: si alinear obliga a saltar hacia

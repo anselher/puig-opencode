@@ -374,13 +374,18 @@ export function recalculateProgram(
 
 export function recalculateAdPod(pod: AdPod, assets: MediaAsset[]): AdPod {
   const manualItems = pod.items.filter((i) => !i.autoFiller);
-  const actualContentSec = manualItems.reduce((acc, item) => acc + Math.max(0, Math.round(item.durationSec)), 0);
+  // Precisión de milisegundos: redondear a segundos enteros descuadraba los
+  // totales en frames (un spot de 20,5 s contaba como 21 s).
+  const actualContentSec =
+    Math.round(manualItems.reduce((acc, item) => acc + Math.max(0, item.durationSec), 0) * 1000) /
+    1000;
   const finalItems: AdPodItem[] = [...manualItems];
   let slatePaddingSec = 0;
   let overflowSec = 0;
 
   if (actualContentSec < pod.targetDurationSec) {
-    slatePaddingSec = pod.targetDurationSec - actualContentSec;
+    slatePaddingSec =
+      Math.round((pod.targetDurationSec - actualContentSec) * 1000) / 1000;
     const fallback = assets.find((a) => a.id === pod.fallbackAssetId) ?? assets.find((a) => a.kind === 'slate');
     finalItems.push({
       id: `auto-pod-fill-${pod.id}`,
@@ -391,7 +396,8 @@ export function recalculateAdPod(pod: AdPod, assets: MediaAsset[]): AdPod {
       autoFiller: true,
     });
   } else if (actualContentSec > pod.targetDurationSec) {
-    overflowSec = actualContentSec - pod.targetDurationSec;
+    overflowSec =
+      Math.round((actualContentSec - pod.targetDurationSec) * 1000) / 1000;
   }
 
   return {
@@ -1785,6 +1791,9 @@ function podsToAvails(pods: AdPod[], assets: MediaAsset[]): AdAvailTemplate[] {
         creativeId: pi.creativeId,
         title: pi.title,
         durationSec: pi.durationSec,
+        // El punto de entrada (recorte por la izquierda) forma parte del ítem:
+        // sin él, al hidratar avails los clips vuelven a empezar en el frame 0.
+        inSec: pi.inSec,
         autoFiller: pi.autoFiller,
       })),
       actualContentSec: recalculated.actualContentSec,
@@ -1972,6 +1981,7 @@ export function getWorkspaceState(): LabWorkspaceState {
       assetId: i.assetId,
       title: i.title,
       durationSec: i.durationSec,
+      inSec: i.inSec,
       autoFiller: i.autoFiller,
     })),
   }));
