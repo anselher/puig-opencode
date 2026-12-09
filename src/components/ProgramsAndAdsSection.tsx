@@ -765,6 +765,23 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       clamped.push({ ...it, durationSec: Math.round(dur * 10) / 10 });
       remaining = Math.round((remaining - dur) * 10) / 10;
     }
+    // El relleno automático no debe perderse al guardar: se repone como ítem
+    // normal (si no, cada edición le resta segundos a la tanda).
+    if (remaining > 0.04 && (draftPod.autoPadSlate ?? true)) {
+      const padAsset =
+        state.sources.find((a) => a.id === draftPod.fallbackAssetId) ??
+        state.sources.find((a) => a.id === state.metadataConfig.autoFillerAssetId) ??
+        state.sources.find((a) => a.kind === 'slate');
+      if (padAsset) {
+        clamped.push({
+          id: `pi-auto-${Date.now()}`,
+          role: 'slate',
+          assetId: padAsset.id,
+          title: `Relleno auto (${remaining.toFixed(1)}s)`,
+          durationSec: remaining,
+        });
+      }
+    }
     const pod = { ...draftPod, items: clamped };
     setDraftPod(pod);
     onSaveAvail(pod);
