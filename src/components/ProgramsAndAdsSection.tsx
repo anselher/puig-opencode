@@ -650,6 +650,43 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     setDraftPod((p) => ({ ...p, items: ordered }));
   };
 
+  // Reparte la diferencia en frames para que la suma de la tanda sea exacta
+  // (objetivo en frames = segundos × fps), respetando mínimo 1 frame por clip y
+  // el máximo que permite cada medio.
+  const fitPodToTargetFrames = () => {
+    const targetFrames = Math.round(draftPod.targetDurationSec * podFps);
+    const items = [...podOrderedItems];
+    if (items.length === 0) return;
+    const frames = items.map((i) => Math.round(i.durationSec * podFps));
+    const maxFrames = items.map((i) => {
+      const a = state.sources.find((x) => x.id === i.assetId);
+      return Math.max(1, Math.floor(((a?.durationSec ?? 3600) - (i.inSec ?? 0)) * podFps));
+    });
+    let diff = targetFrames - frames.reduce((s, f) => s + f, 0);
+    let guard = 0;
+    while (diff !== 0 && guard < 100000) {
+      let changed = false;
+      for (let k = 0; k < frames.length && diff !== 0; k++) {
+        if (diff > 0 && frames[k] < maxFrames[k]) {
+          frames[k] += 1;
+          diff -= 1;
+          changed = true;
+        } else if (diff < 0 && frames[k] > 1) {
+          frames[k] -= 1;
+          diff += 1;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+      guard++;
+    }
+    const byId = new Map(items.map((it, k) => [it.id, frames[k] / podFps]));
+    setDraftPod((p) => ({
+      ...p,
+      items: p.items.map((i) => (byId.has(i.id) ? { ...i, durationSec: byId.get(i.id)! } : i)),
+    }));
+  };
+
   // Guarda en orden de posición y recortado al objetivo: lo que quede más allá
   // de los 5 min de la mesa de trabajo no entra en la tanda.
   const savePodClamped = () => {
@@ -2430,6 +2467,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   <div className="flex items-center gap-2 font-normal normal-case">
                     <button
                       type="button"
+                      onClick={fitPodToTargetFrames}
+                      title="Reparte la diferencia en frames para cerrar exacto en el objetivo"
+                      className="rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+                    >
+                      Cerrar al frame
+                    </button>
+                    <button
+                      type="button"
                       onClick={compactClips}
                       title="Cierra los huecos: los clips quedan consecutivos desde el inicio"
                       className="rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
@@ -2437,7 +2482,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       Compactar
                     </button>
                     <span className="font-mono text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
-                      {formatDuration(podMath.actualSec)} / {formatDuration(draftPod.targetDurationSec)}
+                      {formatDuration(podMath.actualSec)} · {framesOf(podMath.actualSec)}f / {formatDuration(draftPod.targetDurationSec)} · {framesOf(draftPod.targetDurationSec)}f
                     </span>
                   </div>
                 </div>
