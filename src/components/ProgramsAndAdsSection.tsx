@@ -568,8 +568,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const vid = podVideoRef.current;
     if (!vid) return;
     vid.pause();
-    const dur = Number.isFinite(vid.duration) ? vid.duration : vid.currentTime + Math.abs(deltaSec);
-    const next = Math.max(0, Math.min(dur, vid.currentTime + deltaSec));
+    const slotEnd = selectedPodInSec + selectedPodContentDur;
+    const rawNext = vid.currentTime + deltaSec;
+    // El clip ocupa [inSec, inSec+duración): al pasar el último frame, se entra
+    // al siguiente clip en vez de mostrar los frames sobrantes del archivo.
+    if (selectedPodContentDur > 0 && rawNext >= slotEnd - 0.001) {
+      advancePod();
+      return;
+    }
+    const lower = selectedPodInSec;
+    const dur = Number.isFinite(vid.duration) ? vid.duration : slotEnd;
+    const next = Math.max(lower, Math.min(dur, rawNext));
     seekVideoTo(next);
     setPodPlayheadSec(selectedPodStartSec + Math.max(0, next - selectedPodInSec));
   };
