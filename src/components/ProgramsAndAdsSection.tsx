@@ -321,6 +321,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   // Ventana de trabajo: la tanda más un minuto extra para armar y comprobar si cabe.
   const podWorkspaceSec = Math.max(draftPod.targetDurationSec + 60, 60);
   const podFps = state.metadataConfig.targetFps ?? 30;
+  // Todo el trabajo del editor se cuantiza a frames: un clip dura un número
+  // entero de frames y su último frame termina justo en la frontera.
+  const snapFrames = (sec: number) => Math.round(sec * podFps) / podFps;
+  const framesOf = (sec: number) => Math.round(sec * podFps);
   const stepCls =
     'rounded-[3px] px-1.5 py-1 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#1F293A] disabled:opacity-40';
   const podTimecode = (sec: number) => {
@@ -2125,7 +2129,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         if (podSnap) next = snapToPlayhead(next, 2);
                         // Nunca solapar otro clip: se acota entre sus bordes.
                         const { prevEnd, nextStart } = neighborEdges(item.id, next);
-                        next = Math.max(prevEnd, Math.min(nextStart - item.durationSec, next));
+                        next = snapFrames(Math.max(prevEnd, Math.min(nextStart - item.durationSec, next)));
                         setPodPositions((p) => ({ ...p, [item.id]: Math.round(next * 10) / 10 }));
                       }}
                       onPointerUp={() => {
@@ -2193,11 +2197,15 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           const rawIn = Math.max(minIn, Math.min(maxIn, Math.round((tr.startIn + deltaSec) * 10) / 10));
                           // Imán a la aguja: el nuevo inicio se pega a la línea roja.
                           const snappedStart = snapToPlayhead(tr.startPos + (rawIn - tr.startIn));
-                          const nextIn = Math.max(
-                            minIn,
-                            Math.min(maxIn, Math.round((tr.startIn + (snappedStart - tr.startPos)) * 10) / 10)
+                          const nextIn = snapFrames(
+                            Math.max(
+                              minIn,
+                              Math.min(maxIn, Math.round((tr.startIn + (snappedStart - tr.startPos)) * 10) / 10)
+                            )
                           );
-                          const nextDur = Math.max(0.5, Math.round((tr.startDur - (nextIn - tr.startIn)) * 10) / 10);
+                          const nextDur = snapFrames(
+                            Math.max(0.5, Math.round((tr.startDur - (nextIn - tr.startIn)) * 10) / 10)
+                          );
                           setDraftPod((p) => ({
                             ...p,
                             items: p.items.map((i) =>
@@ -2257,7 +2265,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           const rawDur = Math.max(0.5, Math.min(maxDur, Math.round((tr.startDur + deltaSec) * 10) / 10));
                           // Imán a la aguja: el extremo final se pega a la línea roja.
                           const snappedEdge = snapToPlayhead(tr.startPos + rawDur);
-                          const next = Math.max(0.5, Math.min(maxDur, Math.round((snappedEdge - tr.startPos) * 10) / 10));
+                          const next = snapFrames(
+                            Math.max(0.5, Math.min(maxDur, Math.round((snappedEdge - tr.startPos) * 10) / 10))
+                          );
                           setDraftPod((p) => ({
                             ...p,
                             items: p.items.map((i) => (i.id === item.id ? { ...i, durationSec: next } : i)),
@@ -2460,7 +2470,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             {item.role} ·{' '}
                             {(item.inSec ?? 0) > 0
                               ? `${formatDuration(item.inSec ?? 0)}→${formatDuration((item.inSec ?? 0) + item.durationSec)}`
-                              : formatDuration(item.durationSec)}
+                              : formatDuration(item.durationSec)}{' '}
+                            · {framesOf(item.durationSec)}f
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-0.5">
