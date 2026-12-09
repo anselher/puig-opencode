@@ -2171,9 +2171,13 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         left: `${((podPositions[item.id] ?? 0) / podWorkspaceSec) * 100}%`,
                         width: `${(item.durationSec / podWorkspaceSec) * 100}%`,
                       }}
-                      className={`absolute top-0 bottom-0 flex min-w-0 cursor-grab select-none flex-col justify-between overflow-hidden rounded border p-1 text-[10px] font-semibold active:cursor-grabbing ${bgClass}`}
+                      className={`absolute top-0 bottom-0 flex min-w-0 cursor-grab select-none flex-col justify-between overflow-hidden rounded border p-1 text-[10px] font-semibold active:cursor-grabbing ${
+                        selectedPodItemId === item.id ? 'z-[6] ring-2 ring-inset ring-white' : ''
+                      } ${bgClass}`}
                       title={`${item.title} · ${formatDuration(item.durationSec)}`}
                       onPointerDown={(e) => {
+                        // El bloque que se toca pasa a ser el clip en edición.
+                        setSelectedPodItemId(item.id);
                         // El botón × maneja su propio gesto: si capturamos el puntero
                         // aquí, el clic de borrado nunca le llega al botón.
                         if ((e.target as HTMLElement).closest('button')) return;
