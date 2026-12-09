@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
+import { getChannelClockParts } from './src/utils/channelClock.ts';
 import {
   MEDIA_UPLOADS_DIR,
   buildEpgXml,
@@ -957,16 +958,17 @@ async function startServer(): Promise<void> {
   });
 
   // Precalentado por delante del borde vivo: cada 3 s se construye la ventana
-  // como si fuera 24 s más tarde y se generan los .ts que el reproductor pedirá
-  // en ~20 s. Sin esto, un spot cuya rejilla de origen no es de 4 s se
-  // transcodifica justo cuando el player lo pide (~4,5 s de CPU por 4 s de
-  // vídeo) y la imagen se queda congelada unos instantes al entrar la tanda.
+  // como si fuera 2 min más tarde y se generan los .ts que el reproductor pedirá
+  // en ese momento. Sin esto, un spot cuya rejilla de origen no es de 4 s se
+  // transcodifica justo cuando el player lo pide (~4 s de CPU por 4 s de vídeo)
+  // y la imagen se queda congelada unos instantes al entrar la tanda.
   const LIVE_WARM_INTERVAL_MS = 3000;
   // 2 min de antelación: un clip recortado por la izquierda ya no se puede
   // stream-copy (el corte cae a mitad de segmento del origen) y necesita
   // transcodificación exacta de todos sus segmentos. Con 24 s no daba tiempo y
   // la imagen se congelaba justo al entrar la tanda.
   const LIVE_WARM_LOOKAHEAD_MS = 120000;
+  let warmTick = 0;
   setInterval(() => {
     const warmStartedAt = Date.now();
     try {
@@ -1002,6 +1004,62 @@ async function startServer(): Promise<void> {
       }
       if (process.env.PUIG_DEBUG_ENC === '1') {
         console.log(`[warm] state=${stateMs}ms total=${Date.now() - warmStartedAt}ms`);
+      }
+
+      // === Precalentado MASIVO de la próxima tanda ===
+      // El precalentado del borde avanza al ritmo del reloj, así que solo puede
+      // fabricar un segmento por cada 4 s de contenido. Una tanda de 5 min con
+      // recortes exactos necesita ~75 segmentos transcodificados (~5 min de CPU
+      // en este equipo): si se empiezan a fabricar al ritmo del vivo, la mitad
+      // final llega tarde y la imagen se congela. Aquí se encolan TODOS los
+      // segmentos de la tanda de golpe, 9 min antes del CUE-OUT, con prioridad
+      // baja para no competir con el borde vivo.
+      if (warmTick++ % 5 === 0) {
+        try {
+          const clock = getChannelClockParts(state.metadataConfig.channelTimezone);
+          const nowSecOfDay = clock.secOfDay;
+          const queue = state.schedule.queue;
+          for (let i = 0; i < queue.length; i++) {
+            const q = queue[i];
+            if (q.scte35?.signal !== 'CUE-OUT') continue;
+            if (q.startSecOfDay < nowSecOfDay - 1) continue;
+            const leadSec = q.startSecOfDay - nowSecOfDay;
+            let blockEnd = q.endSecOfDay;
+            for (let k = i; k < queue.length && k <= i + 400; k++) {
+              blockEnd = queue[k].endSecOfDay;
+              if (queue[k].scte35?.signal === 'CUE-IN') break;
+            }
+            const blockDur = Math.max(4, blockEnd - q.startSecOfDay);
+            // La tanda necesita ~1,05 s de CPU por segundo de contenido (transcode
+            // exacto a 720p en este equipo). El margen se escala con su duración:
+            // 9 min para una tanda de 5 min, ~15 min para una de 10.
+            if (leadSec > Math.max(540, blockDur * 1.35 + 120)) break;
+            const segDur = Math.max(
+              2,
+              Math.min(10, state.metadataConfig.hlsSegmentDurationSec || 4)
+            );
+            buildHlsManifest(
+              state.schedule,
+              state.loop,
+              state.metadataConfig,
+              state.slateInfo,
+              state.sources,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              {
+                nowMsOverride: Date.now() + (blockEnd - nowSecOfDay) * 1000 + segDur * 1000,
+                warmAhead: true,
+                prewarmPriority: 2,
+                windowSegmentsOverride: Math.ceil(blockDur / segDur) + 8,
+              }
+            );
+            break;
+          }
+        } catch {
+          // El precalentado masivo tampoco debe tumbar el servidor.
+        }
       }
     } catch {
       // El precalentado nunca debe tumbar el servidor.

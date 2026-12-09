@@ -309,6 +309,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   // Imán: pega al borde de otro clip o a la aguja al mover/recortar.
   const [podSnap, setPodSnap] = useState(true);
   const [podLibFilter, setPodLibFilter] = useState<'ads_promos' | 'bumpers' | 'all'>('ads_promos');
+  // Aviso al añadir un clip: si no cabe entero, se añade recortado a lo que resta.
+  const [podAddNotice, setPodAddNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!activePod) return;
@@ -322,6 +324,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     // sin tener que hacer clic en la playlist.
     setSelectedPodItemId(activePod.items.find((i) => !i.autoFiller)?.id ?? null);
     setPodPlayheadSec(0);
+    setPodAddNotice(null);
   }, [activePod?.id]);
 
   const podMath = useMemo(() => {
@@ -866,6 +869,28 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
           : asset.kind === 'bumper'
             ? 'bumper'
             : 'slate';
+    // Si el clip no cabe entero, entra RECORTADO a lo que resta de la tanda. Antes
+    // se agregaba completo y al guardar (recorte al objetivo) se perdía o se
+    // comía el final de este clip: el operador veía desaparecer lo que añadió.
+    const usedFrames = draftPod.items.reduce(
+      (sum, i) => sum + Math.max(0, Math.round(i.durationSec * podFps)),
+      0
+    );
+    const totalFrames = Math.max(0, Math.round(draftPod.targetDurationSec * podFps));
+    const freeFrames = totalFrames - usedFrames;
+    const wantFrames = Math.max(1, Math.round(asset.durationSec * podFps));
+    const takeFrames = Math.min(wantFrames, freeFrames);
+    if (takeFrames <= 0) {
+      setPodAddNotice(
+        'La tanda ya está completa: quita o recorta un clip antes de añadir otro.'
+      );
+      return;
+    }
+    setPodAddNotice(
+      takeFrames < wantFrames
+        ? `«${asset.title}» entra recortado a ${(takeFrames / podFps).toFixed(2)} s: es lo que queda de la tanda.`
+        : null
+    );
     setDraftPod((prev) => ({
       ...prev,
       items: [
@@ -876,7 +901,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
           creativeId: creative?.id,
           assetId: asset.id,
           title: asset.title,
-          durationSec: asset.durationSec,
+          durationSec: takeFrames / podFps,
         },
       ],
     }));
@@ -2736,6 +2761,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     <option value="all">Todos los Medios</option>
                   </select>
                 </div>
+
+                {podAddNotice && (
+                  <div className="shrink-0 rounded-[3px] border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+                    {podAddNotice}
+                  </div>
+                )}
 
                 <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-200 dark:divide-[#1B2433] rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#0B0F16]">
                   {podLibraryItems.map((asset) => {

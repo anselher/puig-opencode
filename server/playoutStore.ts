@@ -928,7 +928,13 @@ export function buildHlsManifest(
     durationSec: number;
     unavailable: boolean;
   }) => void,
-  opts?: { nowMsOverride?: number; warmAhead?: boolean; replaceAdsWithSlate?: boolean }
+  opts?: {
+    nowMsOverride?: number;
+    warmAhead?: boolean;
+    replaceAdsWithSlate?: boolean;
+    prewarmPriority?: number;
+    windowSegmentsOverride?: number;
+  }
 ): string {
   const resolvedSources = (
     sources ?? readJson<MediaAsset[]>(resolveConfinedPath(LAB_DIR, 'sources.json'), [])
@@ -946,6 +952,8 @@ export function buildHlsManifest(
     nowMsOverride: opts?.nowMsOverride,
     warmAhead: opts?.warmAhead,
     replaceAdsWithSlate: opts?.replaceAdsWithSlate,
+    prewarmPriority: opts?.prewarmPriority,
+    windowSegmentsOverride: opts?.windowSegmentsOverride,
   });
 }
 

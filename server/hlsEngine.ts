@@ -28,7 +28,10 @@ export const MEDIA_MASTERS_DIR = path.resolve(WORKSPACE_ROOT, 'media-masters');
 const SERVER_VIDEO_LIBRARY_DIR =
   process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
 
-const MAX_CACHED_SEGMENTS = 240;
+// 400 segmentos ≈ 26 min. Una tanda de 5 min con transcode exacto son ~75
+// segmentos que deben seguir en caché hasta el CUE-OUT (8 min de antelación)
+// sin que el cap los borre por la actividad del vivo.
+const MAX_CACHED_SEGMENTS = 520;
 const MAX_CONCURRENT_FFMPEG = 2;
 
 export interface SegmentEncodeSpec {
@@ -163,6 +166,7 @@ export function clearHlsCache(options: { specs?: boolean } = {}): void {
 function enforceCacheCap(): void {
   try {
     if (!fs.existsSync(HLS_CACHE_DIR)) return;
+    const nowSec = Date.now() / 1000;
     const files = fs
       .readdirSync(HLS_CACHE_DIR)
       .filter((f) => f.endsWith('.ts'))
@@ -173,10 +177,19 @@ function enforceCacheCap(): void {
       })
       .sort((a, b) => a.mtimeMs - b.mtimeMs);
 
-    const excess = files.length - MAX_CACHED_SEGMENTS;
-    for (let i = 0; i < excess; i++) {
+    // Un segmento con PTS futuro es contenido que todavía no salió al aire: la
+    // tanda precalentada entera vive aquí. Si el cap lo borrase, volvería a
+    // transcodificarse justo al entrar y la imagen se congelaría.
+    const isFuture = (name: string): boolean => {
+      const spec = segmentSpecMemory.get(name);
+      if (!spec) return false;
+      return spec.ptsOffset + spec.durationSec > nowSec + 5;
+    };
+    let excess = files.length - MAX_CACHED_SEGMENTS;
+    for (let i = 0; i < files.length && excess > 0; i++) {
       const target = files[i];
-      if (!target) continue;
+      if (!target || isFuture(target.name)) continue;
+      excess--;
       try {
         fs.unlinkSync(target.full);
         const specPath = path.join(HLS_SPECS_DIR, `${target.name}.json`);
@@ -897,7 +910,11 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
     const fps = spec.targetFps > 0 ? spec.targetFps : 30;
     const gop = Math.max(2, Math.round(fps * Math.max(0.1, spec.durationSec)));
     const vsync = spec.rateMode === 'CFR' ? 'cfr' : 'vfr';
-    const scaleChain = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,fps=${fps},setsar=1`;
+    // tpad: si el origen se acaba antes que el segmento (duración real menor
+    // que la declarada, típico en spots de videoteca), se repite el último
+    // frame hasta completar. Sin esto el EXTINF promete más de lo que dura el
+    // .ts y el reproductor se queda esperando el siguiente → microcorte.
+    const scaleChain = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,fps=${fps},setsar=1,tpad=stop_mode=clone:stop_duration=2`;
 
     const makeEncodeCommonArgs = (outPath: string, offset: string) => [
       '-c:v', 'libx264',
@@ -1558,7 +1575,7 @@ export function getOrEncodeHlsSegment(segFile: string, priority = 0): Promise<Bu
   return work;
 }
 
-function prewarmSegments(segFiles: string[], warmAhead = false): void {
+function prewarmSegments(segFiles: string[], warmAhead = false, priority = 1): void {
   // Los últimos son los que el reproductor pedirá a continuación (el vivo
   // avanza hacia el final de la ventana). Precalentar los primeros solo
   // calentaba segmentos ya emitidos y el vivo seguía llegando en frío.
@@ -1574,7 +1591,7 @@ function prewarmSegments(segFiles: string[], warmAhead = false): void {
     const cachedTsPath = path.join(HLS_CACHE_DIR, segFile);
     if (fs.existsSync(cachedTsPath)) continue;
     if (inFlightEncodes.has(segFile)) continue;
-    const p = getOrEncodeHlsSegment(segFile, warmAhead ? 1 : 0);
+    const p = getOrEncodeHlsSegment(segFile, warmAhead ? priority : 0);
     if (p) p.catch(() => {});
   }
 }
@@ -1683,6 +1700,16 @@ export function buildLiveHlsManifest(params: {
   /** Precalienta todos los segmentos futuros, no solo el borde. */
   warmAhead?: boolean;
   /**
+   * Prioridad de los encodes de precalentado: 0 = vital (lo pide el player),
+   * 1 = borde vivo, 2 = tanda entera por delante. Menor número, antes se atiende.
+   */
+  prewarmPriority?: number;
+  /**
+   * Ventana más ancha que la del vivo. Se usa para encolar de golpe todos los
+   * segmentos de una tanda que entra pronto (precalentado masivo).
+   */
+  windowSegmentsOverride?: number;
+  /**
    * Sustituye los comerciales por un slate con cuenta atrás (segundos que
    * quedan de la tanda). Se usa en la playlist limpia para proveedores externos,
    * que no deben recibir los spots.
@@ -1702,7 +1729,9 @@ export function buildLiveHlsManifest(params: {
   } = params;
   const assetMap = new Map(sources.map((a) => [a.id, a]));
   const segDur = Math.max(2, Math.min(10, metadataConfig.hlsSegmentDurationSec || 4));
-  const windowSegCount = Math.max(4, Math.min(18, metadataConfig.hlsWindowSegments || 10));
+  const windowSegCount = params.windowSegmentsOverride
+    ? Math.max(4, Math.min(400, Math.round(params.windowSegmentsOverride)))
+    : Math.max(4, Math.min(18, metadataConfig.hlsWindowSegments || 10));
   const targetRes = metadataConfig.targetResolution || '1280x720';
   const targetFps = metadataConfig.targetFps || 30;
   const rateMode: 'CFR' | 'VFR' = metadataConfig.targetFrameRateMode || 'CFR';
@@ -1833,7 +1862,7 @@ export function buildLiveHlsManifest(params: {
       lines.push(`/api/hls/segments/${segFile}`);
     }
 
-    prewarmSegments(createdSegFiles, params.warmAhead);
+    prewarmSegments(createdSegFiles, params.warmAhead, params.prewarmPriority ?? 1);
     return lines.join('\n');
   }
 
@@ -1861,7 +1890,7 @@ export function buildLiveHlsManifest(params: {
       lines.push(`#EXTINF:${segDur.toFixed(3)},${slateInfo.title}`);
       lines.push(`/api/hls/segments/${segFile}`);
     }
-    prewarmSegments(createdSegFiles, params.warmAhead);
+    prewarmSegments(createdSegFiles, params.warmAhead, params.prewarmPriority ?? 1);
     return lines.join('\n');
   }
 
@@ -2424,6 +2453,6 @@ export function buildLiveHlsManifest(params: {
     }
   }
 
-  prewarmSegments(createdSegFiles, params.warmAhead);
+  prewarmSegments(createdSegFiles, params.warmAhead, params.prewarmPriority ?? 1);
   return lines.join('\n');
 }
