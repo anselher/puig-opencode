@@ -180,9 +180,20 @@ function enforceCacheCap(): void {
     // Un segmento con PTS futuro es contenido que todavía no salió al aire: la
     // tanda precalentada entera vive aquí. Si el cap lo borrase, volvería a
     // transcodificarse justo al entrar y la imagen se congelaría.
+    // Tras un reinicio la memoria de specs está vacía y el .ts precalentado
+    // seguiría en disco: se lee del spec en disco para no perder el pin.
     const isFuture = (name: string): boolean => {
-      const spec = segmentSpecMemory.get(name);
-      if (!spec) return false;
+      let spec = segmentSpecMemory.get(name);
+      if (!spec) {
+        try {
+          const specPath = path.join(HLS_SPECS_DIR, `${name}.json`);
+          if (!fs.existsSync(specPath)) return false;
+          spec = JSON.parse(fs.readFileSync(specPath, 'utf-8')) as SegmentEncodeSpec;
+          segmentSpecMemory.set(name, spec);
+        } catch {
+          return false;
+        }
+      }
       return spec.ptsOffset + spec.durationSec > nowSec + 5;
     };
     let excess = files.length - MAX_CACHED_SEGMENTS;
