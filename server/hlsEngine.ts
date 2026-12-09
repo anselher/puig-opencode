@@ -944,6 +944,17 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
       '-ac', '2',
       '-muxdelay', '0',
       '-muxpreload', '0',
+      // Cada .ts arranca su propio contador de continuidad TS. Al encadenarlos
+      // (el player los pide uno tras otro), ffmpeg/VLC ven el salto del contador
+      // como "Packet corrupt" y cortan entre spots. Marcando discontinuidad
+      // inicial, el demuxer reinicia su estado en cada segmento en vez de
+      // reportar paquetes corruptos.
+      '-mpegts_flags', '+initial_discontinuity',
+      // El PTS está anclado a una rejilla fija de 4 s, así que cada .ts debe
+      // durar EXACTAMENTE lo que declara el EXTINF. Sin este -t de salida, el
+      // último frame AAC (1024 muestras = 21,3 ms) se pasaba del corte y cada
+      // segmento acababa ~32 ms más largo que el siguiente inicio.
+      '-t', spec.durationSec.toFixed(3),
       '-output_ts_offset', offset,
       '-f', 'mpegts',
       outPath,
@@ -970,27 +981,23 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
           // Stream copy only when the requested cut lands on the source segment grid
           // (0-120 ms tolerance). On this hardware a real-time 720p transcode is not
           // possible, so aligned segments are remuxed with zero decode cost.
-          // Si el corte cae en la frontera y la ventana se pasa unos milisegundos
-          // al segmento siguiente, el concat de 2 .ts se copia igual: el transcode
-          // de 720p costaba ~4,5 s de CPU por segmento (100% de 2 núcleos) y era
-          // lo que congelaba el vivo. La copia tarda ~0,3 s. El desfase que queda
-          // (decenas de ms de solape) ya existía en la ruta de transcode.
-          const canStreamCopy = covering.length <= 2 && offsetInFirst < 0.12;
+          // Un segmento que empieza a mitad de un .ts de origen NO se puede copiar:
+          // con -c copy, -t no corta dentro de un paquete (ffmpeg solo corta en
+          // keyframe), así que se copiaba el segmento entero —hasta 188 ms de más—
+          // y se comía el inicio del spot siguiente. Eso es lo que el player
+          // externo marca como packet corrupt al cambiar de spot.
           const inputArg =
             covering.length === 1
               ? covering[0].fullPath
               : `concat:${covering.slice(0, 2).map((s) => s.fullPath).join('|')}`;
-          // Si el bucket ES el segmento completo del origen, no cortar con -t: el
-          // audio AAC arranca ~53 ms antes que el vídeo, así que un corte a 4,000
-          // incluye el frame que cruza el límite y el siguiente bucket arranca
-          // 33 ms después → un micro-hueco de un frame por segmento. Copiando el
-          // segmento entero, vídeo y audio quedan continuos entre buckets.
-          const coversWholeSegment =
+          // Copia solo si la ventana ES exactamente el segmento completo del origen.
+          const canStreamCopy =
             covering.length === 1 &&
             offsetInFirst < 0.12 &&
             winEnd >= covering[0].endSec - 0.001 &&
             spec.durationSec >= covering[0].durationSec - 0.001;
-
+          // Si el bucket ES el segmento completo del origen, la copia ya deja
+          // vídeo y audio continuos entre buckets, sin recortar con -t.
           if (canStreamCopy) {
             try {
               // Segments are read in place from the videoteca; -copyts + -start_at_zero
@@ -1003,10 +1010,10 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
                 '-copyts',
                 '-start_at_zero',
                 '-i', inputArg,
-                ...(coversWholeSegment ? [] : ['-t', spec.durationSec.toFixed(3)]),
                 '-c', 'copy',
                 '-muxdelay', '0',
                 '-muxpreload', '0',
+                '-mpegts_flags', '+initial_discontinuity',
                 '-output_ts_offset', spec.ptsOffset.toFixed(3),
                 '-f', 'mpegts',
                 tmpOut,
@@ -1183,6 +1190,7 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
               '-c', 'copy',
               '-muxdelay', '0',
               '-muxpreload', '0',
+              '-mpegts_flags', '+initial_discontinuity',
               '-output_ts_offset', spec.ptsOffset.toFixed(3),
               '-f', 'mpegts',
               tmpOut,
@@ -2196,6 +2204,21 @@ export function buildLiveHlsManifest(params: {
       if (inAdBlock) {
         const slateAsset = assetMap.get(slateInfo.activeSlateId);
         const blockEndSec = schedule.queue[adBlockEnd].endSecOfDay;
+        // El bloque de slate sustituye a los spots pero debe conservar los
+        // marcadores SCTE-35: si no, el proveedor ve el CUE-IN del final pero
+        // nunca el CUE-OUT del principio y no sabe cuándo empieza la pausa.
+        if (itemIndex === adBlockStart) {
+          const cueItem = schedule.queue[adBlockStart];
+          const evId = cueItem.scte35?.eventId || '4101';
+          if (openCueEventId !== evId) {
+            const availSec = cueItem.scte35?.availSec ?? (blockEndSec - cueItem.startSecOfDay);
+            lines.push(
+              `#EXT-X-DATERANGE:ID="scte-${evId}",START-DATE="${new Date((bucket * segDur + cursorOffsetInWin) * 1000).toISOString()}",PLANNED-DURATION=${Math.max(0, Math.round(availSec))}.0,SCTE35-OUT=0xFC3025000000000000FFFF000000000000,UPID="${cueItem.scte35?.upid ?? ''}"`
+            );
+            lines.push(`#EXT-X-CUE-OUT:${Math.max(0, Math.round(availSec))}`);
+            openCueEventId = evId;
+          }
+        }
         const remainingSec = Math.max(0, Math.round(blockEndSec - targetSecOfDay));
         const slateSegDur = Math.max(
           0.04,
