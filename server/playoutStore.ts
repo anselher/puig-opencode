@@ -4295,6 +4295,7 @@ export function saveAdAvail(availInput: AdAvailTemplate): LabWorkspaceState {
       creativeId: i.creativeId,
       title: i.title,
       durationSec: i.durationSec,
+      inSec: i.inSec,
       autoFiller: i.autoFiller,
     })),
   };
