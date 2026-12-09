@@ -16,6 +16,7 @@ import {
   Radio,
   RefreshCw,
   Save,
+  Scissors,
   Search,
   Tv,
   Zap,
@@ -581,6 +582,32 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const next = Math.max(lower, Math.min(dur, rawNext));
     seekVideoTo(next);
     setPodPlayheadSec(selectedPodStartSec + Math.max(0, next - selectedPodInSec));
+  };
+
+  // Recorta el clip seleccionado hasta la aguja por el borde pedido: exacto
+  // (cuantizado a frames) y sin tocar los demás clips.
+  const trimClipToPlayhead = (edge: 'left' | 'right') => {
+    const item = selectedPodItem;
+    if (!item) return;
+    const pos = podPositions[item.id] ?? 0;
+    const rel = snapFrames(Math.max(0, Math.min(item.durationSec, podPlayheadSec - pos)));
+    if (edge === 'left') {
+      if (rel < 1 / podFps) return;
+      const inSec = snapFrames((item.inSec ?? 0) + rel);
+      const dur = snapFrames(Math.max(1 / podFps, item.durationSec - rel));
+      setDraftPod((p) =>
+        ({ ...p, items: p.items.map((i) => (i.id === item.id ? { ...i, inSec, durationSec: dur } : i)) })
+      );
+      setPodPositions((p) => ({ ...p, [item.id]: snapFrames(pos + rel) }));
+      setPodPlayheadSec(snapFrames(pos + rel));
+    } else {
+      if (item.durationSec - rel < 1 / podFps) return;
+      const dur = snapFrames(Math.max(1 / podFps, rel));
+      setDraftPod((p) =>
+        ({ ...p, items: p.items.map((i) => (i.id === item.id ? { ...i, durationSec: dur } : i)) })
+      );
+      setPodPlayheadSec(snapFrames(pos + dur));
+    }
   };
 
   // Acepta "12", "1:05", "00:01:05" o timecode con frames "00:01:05:12".
@@ -2690,6 +2717,25 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       <button type="button" onClick={() => stepPod(1 / podFps)} disabled={!selectedPodAsset} className={stepCls} title="Frame siguiente">f▶</button>
                       <button type="button" onClick={() => stepPod(1)} disabled={!selectedPodAsset} className={stepCls} title="1 s adelante">1s▶</button>
                       <button type="button" onClick={() => stepPod(10)} disabled={!selectedPodAsset} className={stepCls} title="10 s adelante">10s⏩</button>
+                      <span className="mx-1 h-4 w-px bg-slate-300 dark:bg-[#2C384D]" />
+                      <button
+                        type="button"
+                        onClick={() => trimClipToPlayhead('left')}
+                        disabled={!selectedPodItem}
+                        className={stepCls}
+                        title="Tijeras: recorta el inicio del clip hasta la aguja"
+                      >
+                        ✂◀
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => trimClipToPlayhead('right')}
+                        disabled={!selectedPodItem}
+                        className={stepCls}
+                        title="Tijeras: recorta el final del clip hasta la aguja"
+                      >
+                        ▶✂
+                      </button>
                     </div>
                     <input
                       type="text"
