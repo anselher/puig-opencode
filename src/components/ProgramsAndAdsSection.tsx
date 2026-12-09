@@ -290,6 +290,19 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const podAutoPlayRef = useRef(false);
   const [podPlayheadSec, setPodPlayheadSec] = useState(0);
   const [podPlaying, setPodPlaying] = useState(false);
+  // Audio del monitor: antes estaba forzado a silencio y no se podía revisar
+  // el sonido de los spots recortados.
+  const [podMuted, setPodMuted] = useState(false);
+  const [podVolume, setPodVolume] = useState(0.8);
+  // Arranca el video; si el navegador bloquea el autoplay con sonido, se
+  // reintenta silenciado para no romper la reproducción.
+  const playPodVideo = (vid: HTMLVideoElement) => {
+    vid.play().catch(() => {
+      vid.muted = true;
+      setPodMuted(true);
+      vid.play().catch(() => {});
+    });
+  };
   const [podSeekInput, setPodSeekInput] = useState('');
   // Zoom horizontal de la timeline (1x = toda la tanda visible).
   const [podZoom, setPodZoom] = useState(1);
@@ -508,7 +521,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       }
       if (podAutoPlayRef.current) {
         podAutoPlayRef.current = false;
-        vid.play().catch(() => {});
+        playPodVideo(vid);
       }
     };
     // Al terminar un clip sigue con el siguiente: el play corre toda la tanda.
@@ -519,7 +532,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       podPendingSeekRef.current = null;
       if (podAutoPlayRef.current) {
         podAutoPlayRef.current = false;
-        vid.play().catch(() => {});
+        playPodVideo(vid);
       }
     };
     vid.addEventListener('timeupdate', onTime);
@@ -563,9 +576,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const togglePodPlay = () => {
     const vid = podVideoRef.current;
     if (!vid) return;
-    if (vid.paused) vid.play().catch(() => {});
+    if (vid.paused) playPodVideo(vid);
     else vid.pause();
   };
+
+  // Mantiene el volumen del monitor al cambiar de clip o de pestaña.
+  useEffect(() => {
+    const vid = podVideoRef.current;
+    if (!vid) return;
+    vid.volume = podVolume;
+    vid.muted = podMuted;
+  }, [podVolume, podMuted, selectedPodItemId]);
 
   // Avance/retroceso fino: frame, segundo o salto de 10 s dentro del clip actual.
   const stepPod = (deltaSec: number) => {
@@ -760,17 +781,20 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const ordered = [...draftPod.items].sort(
       (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
     );
-    let remaining = draftPod.targetDurationSec;
+    let remainingFrames = Math.round(draftPod.targetDurationSec * podFps);
     const clamped: typeof draftPod.items = [];
     for (const it of ordered) {
-      if (remaining <= 0.04) break;
-      const dur = Math.min(it.durationSec, remaining);
-      clamped.push({ ...it, durationSec: Math.round(dur * 10) / 10 });
-      remaining = Math.round((remaining - dur) * 10) / 10;
+      if (remainingFrames <= 0) break;
+      const itemFrames = Math.max(1, Math.round(it.durationSec * podFps));
+      const take = Math.min(itemFrames, remainingFrames);
+      if (take <= 0) break;
+      clamped.push({ ...it, durationSec: take / podFps });
+      remainingFrames -= take;
     }
     // El relleno automático no debe perderse al guardar: se repone como ítem
     // normal (si no, cada edición le resta segundos a la tanda).
-    if (remaining > 0.04 && (draftPod.autoPadSlate ?? true)) {
+    if (remainingFrames > 0 && (draftPod.autoPadSlate ?? true)) {
+      const padSec = remainingFrames / podFps;
       const padAsset =
         state.sources.find((a) => a.id === draftPod.fallbackAssetId) ??
         state.sources.find((a) => a.id === state.metadataConfig.autoFillerAssetId) ??
@@ -780,8 +804,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
           id: `pi-auto-${Date.now()}`,
           role: 'slate',
           assetId: padAsset.id,
-          title: `Relleno auto (${remaining.toFixed(1)}s)`,
-          durationSec: remaining,
+          title: `Relleno auto (${padSec.toFixed(1)}s)`,
+          durationSec: padSec,
         });
       }
     }
@@ -2764,7 +2788,6 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   <div className="relative">
                     <video
                       ref={podVideoRef}
-                      muted
                       playsInline
                       className="aspect-video w-full rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-black object-contain"
                     />
@@ -2813,6 +2836,30 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         ▶✂
                       </button>
                     </div>
+                    <span className="inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setPodMuted((m) => !m)}
+                        className={stepCls}
+                        title={podMuted ? 'Activar audio' : 'Silenciar audio'}
+                      >
+                        {podMuted || podVolume === 0 ? '🔇' : '🔊'}
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={podMuted ? 0 : podVolume}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setPodVolume(val);
+                          if (val > 0) setPodMuted(false);
+                        }}
+                        className="h-1 w-16 accent-[#2F6FED]"
+                        title={`Volumen ${Math.round((podMuted ? 0 : podVolume) * 100)}%`}
+                      />
+                    </span>
                     <input
                       type="text"
                       value={podSeekInput}
