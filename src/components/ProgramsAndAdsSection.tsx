@@ -434,7 +434,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   }, [podPositions, draftPod.items]);
 
   // Pasa al siguiente clip de la tanda (o para si era el último).
-  const advancePod = () => {
+  const advancePod = (autoPlay = true) => {
     if (podAdvanceGuardRef.current) return;
     podAdvanceGuardRef.current = true;
     window.setTimeout(() => {
@@ -446,7 +446,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       setPodPlaying(false);
       return;
     }
-    podAutoPlayRef.current = true;
+    podAutoPlayRef.current = autoPlay;
     podSeekTargetRef.current = podPositions[next.id] ?? 0;
     setSelectedPodItemId(next.id);
   };
@@ -573,7 +573,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     // El clip ocupa [inSec, inSec+duración): al pasar el último frame, se entra
     // al siguiente clip en vez de mostrar los frames sobrantes del archivo.
     if (selectedPodContentDur > 0 && rawNext >= slotEnd - 0.001) {
-      advancePod();
+      advancePod(false);
       return;
     }
     const lower = selectedPodInSec;
@@ -598,6 +598,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
 
   const seekPodTo = (sec: number) => {
     const target = Math.max(0, Math.min(podWorkspaceSec, sec));
+    // Un salto manual nunca debe arrancar reproducción.
+    podAutoPlayRef.current = false;
     const hit = podOrderedItems.find((it) => {
       const p = podPositions[it.id] ?? 0;
       return target >= p && target < p + it.durationSec;
