@@ -328,11 +328,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const stepCls =
     'rounded-[3px] px-1.5 py-1 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#1F293A] disabled:opacity-40';
   const podTimecode = (sec: number) => {
-    const s = Math.max(0, sec);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const ss = Math.floor(s % 60);
-    const f = Math.floor((s - Math.floor(s)) * podFps);
+    // El frame total manda: el timecode se deriva de él para que ambos números
+    // coincidan siempre (ej. frame 31 -> 00:00:01:01 a 30 fps).
+    const total = Math.max(0, Math.round(sec * podFps));
+    const f = total % podFps;
+    const totalSec = Math.floor(total / podFps);
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const ss = totalSec % 60;
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
   };
   const podOrderedItems = [...draftPod.items].sort(
