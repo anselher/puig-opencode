@@ -286,6 +286,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const podAutoPlayRef = useRef(false);
   const [podPlayheadSec, setPodPlayheadSec] = useState(0);
   const [podPlaying, setPodPlaying] = useState(false);
+  const [podSeekInput, setPodSeekInput] = useState('');
   // Zoom horizontal de la timeline (1x = toda la tanda visible).
   const [podZoom, setPodZoom] = useState(1);
   // Imán: pega al borde de otro clip o a la aguja al mover/recortar.
@@ -320,6 +321,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   // Ventana de trabajo: la tanda más un minuto extra para armar y comprobar si cabe.
   const podWorkspaceSec = Math.max(draftPod.targetDurationSec + 60, 60);
   const podFps = state.metadataConfig.targetFps ?? 30;
+  const stepCls =
+    'rounded-[3px] px-1.5 py-1 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#1F293A] disabled:opacity-40';
   const podTimecode = (sec: number) => {
     const s = Math.max(0, sec);
     const h = Math.floor(s / 3600);
@@ -546,10 +549,35 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     });
   }, [draftPod.items]);
 
-  const togglePodPlay = () => {    const vid = podVideoRef.current;
+  const togglePodPlay = () => {
+    const vid = podVideoRef.current;
     if (!vid) return;
     if (vid.paused) vid.play().catch(() => {});
     else vid.pause();
+  };
+
+  // Avance/retroceso fino: frame, segundo o salto de 10 s dentro del clip actual.
+  const stepPod = (deltaSec: number) => {
+    const vid = podVideoRef.current;
+    if (!vid) return;
+    vid.pause();
+    const dur = Number.isFinite(vid.duration) ? vid.duration : vid.currentTime + Math.abs(deltaSec);
+    const next = Math.max(0, Math.min(dur, vid.currentTime + deltaSec));
+    seekVideoTo(next);
+    setPodPlayheadSec(selectedPodStartSec + Math.max(0, next - selectedPodInSec));
+  };
+
+  // Acepta "12", "1:05", "00:01:05" o timecode con frames "00:01:05:12".
+  const parsePodTimecode = (raw: string): number | null => {
+    const t = raw.trim();
+    if (!t) return null;
+    if (/^\d+(\.\d+)?$/.test(t)) return Number(t);
+    const parts = t.split(':').map(Number);
+    if (parts.some((p) => Number.isNaN(p))) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 4) return parts[0] * 3600 + parts[1] * 60 + parts[2] + parts[3] / podFps;
+    return null;
   };
 
   const seekPodTo = (sec: number) => {
@@ -2571,14 +2599,35 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <button
-                      type="button"
-                      onClick={togglePodPlay}
-                      disabled={!selectedPodAsset}
-                      className="inline-flex items-center gap-1 rounded-[3px] bg-[#2F6FED] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-                    >
-                      {podPlaying ? '❚❚ Pausa' : '▶ Play'}
-                    </button>
+                    <div className="inline-flex items-center gap-0.5 rounded-[3px] border border-slate-400 dark:border-[#2C384D] p-0.5">
+                      <button type="button" onClick={() => stepPod(-10)} disabled={!selectedPodAsset} className={stepCls} title="10 s atrás">⏪10s</button>
+                      <button type="button" onClick={() => stepPod(-1)} disabled={!selectedPodAsset} className={stepCls} title="1 s atrás">◀1s</button>
+                      <button type="button" onClick={() => stepPod(-1 / podFps)} disabled={!selectedPodAsset} className={stepCls} title="Frame anterior">◀f</button>
+                      <button
+                        type="button"
+                        onClick={togglePodPlay}
+                        disabled={!selectedPodAsset}
+                        className="rounded-[3px] bg-[#2F6FED] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                      >
+                        {podPlaying ? '❚❚ Pausa' : '▶ Play'}
+                      </button>
+                      <button type="button" onClick={() => stepPod(1 / podFps)} disabled={!selectedPodAsset} className={stepCls} title="Frame siguiente">f▶</button>
+                      <button type="button" onClick={() => stepPod(1)} disabled={!selectedPodAsset} className={stepCls} title="1 s adelante">1s▶</button>
+                      <button type="button" onClick={() => stepPod(10)} disabled={!selectedPodAsset} className={stepCls} title="10 s adelante">10s⏩</button>
+                    </div>
+                    <input
+                      type="text"
+                      value={podSeekInput}
+                      onChange={(e) => setPodSeekInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return;
+                        const v = parsePodTimecode(podSeekInput);
+                        if (v !== null) seekPodTo(v);
+                      }}
+                      placeholder="ir a 00:01:05:12"
+                      className="w-32 rounded-[3px] border border-slate-400 dark:border-[#2C384D] bg-white dark:bg-[#0B0F16] px-2 py-1 font-mono text-[10px] text-slate-900 dark:text-slate-100"
+                      title="Timecode o segundos; Enter para saltar"
+                    />
                     <span className="font-mono text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
                       {podTimecode(podPlayheadSec)} / {podTimecode(draftPod.targetDurationSec)}
                     </span>
