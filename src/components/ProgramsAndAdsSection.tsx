@@ -2090,9 +2090,15 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   if (e.buttons === 1) seekFromRulerEvent(e);
                 }}
               >
-                {[0, 0.167, 0.333, 0.5, 0.667, 0.833, 1].map((frac, idx) => (
-                  <span key={idx}>{formatDuration(Math.round(podWorkspaceSec * frac))}</span>
-                ))}
+                {[0, 0.167, 0.333, 0.5, 0.667, 0.833, 1].map((frac, idx) => {
+                  const sec = Math.round(podWorkspaceSec * frac);
+                  return (
+                    <span key={idx} className="whitespace-nowrap">
+                      {formatDuration(sec)}
+                      <span className="ml-1 text-[9px] opacity-60">{framesOf(sec)}f</span>
+                    </span>
+                  );
+                })}
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute -bottom-2 z-20 h-4 w-4 -translate-x-1/2 rounded-full border-2 border-white bg-red-500 shadow-md"
