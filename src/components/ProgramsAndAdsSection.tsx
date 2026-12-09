@@ -728,6 +728,29 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     }));
   };
 
+  // Rellena con el slate negro los frames que faltan para el objetivo.
+  const fillWithBlackSlate = () => {
+    const missingFrames = Math.round(draftPod.targetDurationSec * podFps) - framesOf(podMath.actualSec);
+    if (missingFrames < 1) return;
+    const black = state.sources.find(
+      (a) => a.kind === 'slate' && /negro|black/i.test(`${a.slug ?? ''} ${a.title ?? ''}`)
+    );
+    if (!black) return;
+    setDraftPod((p) => ({
+      ...p,
+      items: [
+        ...p.items,
+        {
+          id: `pi-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          role: 'slate',
+          assetId: black.id,
+          title: black.title,
+          durationSec: missingFrames / podFps,
+        },
+      ],
+    }));
+  };
+
   // Guarda en orden de posición y recortado al objetivo: lo que quede más allá
   // de los 5 min de la mesa de trabajo no entra en la tanda.
   const savePodClamped = () => {
@@ -2516,6 +2539,14 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     <Radio className="h-3.5 w-3.5" /> Playlist de la Tanda ({draftPod.items.length})
                   </span>
                   <div className="flex items-center gap-2 font-normal normal-case">
+                    <button
+                      type="button"
+                      onClick={fillWithBlackSlate}
+                      title="Rellena con el slate negro los frames que faltan para el objetivo"
+                      className="rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
+                    >
+                      Rellenar negro
+                    </button>
                     <button
                       type="button"
                       onClick={fitPodToTargetFrames}
