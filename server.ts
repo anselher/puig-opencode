@@ -1041,9 +1041,11 @@ async function startServer(): Promise<void> {
             }
             const blockDur = Math.max(4, blockEnd - q.startSecOfDay);
             // La tanda necesita ~1,05 s de CPU por segundo de contenido (transcode
-            // exacto a 720p en este equipo). El margen se escala con su duración:
-            // 9 min para una tanda de 5 min, ~15 min para una de 10.
-            if (leadSec > Math.max(540, blockDur * 1.35 + 120)) break;
+            // exacto a 720p en este equipo). El margen se escala con su duración,
+            // con un mínimo de 15 min: con 9 min, una compilación con poco margen
+            // dejaba el final de la tanda y el slate del proveedor fabricándose
+            // cuando la pausa ya estaba al aire (ffmpeg y CPU durante la publicidad).
+            if (leadSec > Math.max(900, blockDur * 1.35 + 180)) break;
             const segDur = Math.max(
               2,
               Math.min(10, state.metadataConfig.hlsSegmentDurationSec || 4)
