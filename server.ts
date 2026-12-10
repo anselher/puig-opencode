@@ -1048,6 +1048,33 @@ async function startServer(): Promise<void> {
               2,
               Math.min(10, state.metadataConfig.hlsSegmentDurationSec || 4)
             );
+            const warmOverride = Date.now() + (blockEnd - nowSecOfDay) * 1000 + segDur * 1000;
+            const warmWindow = Math.ceil(blockDur / segDur) + 8;
+            // Primero el slate que verá el proveedor. Son copias cortas (~0,35 s
+            // cada una) y deben quedar listas antes del CUE-OUT; si se dejan al
+            // borde de live-clean (2 min antes), la pausa ya está al aire y el
+            // slate se sigue fabricando durante la tanda → ffmpeg y CPU justo
+            // cuando no debería haber ninguno.
+            if (readPlantaConfig().tandaSlateSlug) {
+              buildHlsManifest(
+                state.schedule,
+                state.loop,
+                state.metadataConfig,
+                state.slateInfo,
+                state.sources,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                {
+                  nowMsOverride: warmOverride,
+                  warmAhead: true,
+                  prewarmPriority: 2,
+                  windowSegmentsOverride: warmWindow,
+                  replaceAdsWithSlate: true,
+                }
+              );
+            }
             buildHlsManifest(
               state.schedule,
               state.loop,
@@ -1059,10 +1086,10 @@ async function startServer(): Promise<void> {
               undefined,
               undefined,
               {
-                nowMsOverride: Date.now() + (blockEnd - nowSecOfDay) * 1000 + segDur * 1000,
+                nowMsOverride: warmOverride,
                 warmAhead: true,
                 prewarmPriority: 2,
-                windowSegmentsOverride: Math.ceil(blockDur / segDur) + 8,
+                windowSegmentsOverride: warmWindow,
               }
             );
             break;
