@@ -1720,7 +1720,8 @@ export function buildLiveHlsManifest(params: {
   warmAhead?: boolean;
   /**
    * Prioridad de los encodes de precalentado: 0 = vital (lo pide el player),
-   * 1 = borde vivo, 2 = tanda entera por delante. Menor número, antes se atiende.
+   * 1 = borde vivo, 2 = tanda entera por delante, 3 = slate de la playlist
+   * limpia (proveedores). Menor número, antes se atiende.
    */
   prewarmPriority?: number;
   /**

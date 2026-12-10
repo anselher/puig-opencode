@@ -988,6 +988,10 @@ async function startServer(): Promise<void> {
       );
       // La playlist limpia (proveedores) también se precalienta: sus segmentos
       // de slate no deben generarse justo cuando el reproductor los pide.
+      // Prioridad 3 (la más baja): es un slate que solo ve el proveedor y, si
+      // compite con la tanda que entra al aire, el pod llega frío. Ese fue el
+      // motivo de que la tanda de las 20:40 entrara sin segmentos: el slate de
+      // 5 min se estaba fabricando con prioridad 1 y ganaba el único slot.
       if (readPlantaConfig().tandaSlateSlug) {
         buildHlsManifest(
           state.schedule,
@@ -999,7 +1003,7 @@ async function startServer(): Promise<void> {
           undefined,
           undefined,
           undefined,
-          { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true, replaceAdsWithSlate: true }
+          { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true, replaceAdsWithSlate: true, prewarmPriority: 3 }
         );
       }
       if (process.env.PUIG_DEBUG_ENC === '1') {
@@ -1012,8 +1016,14 @@ async function startServer(): Promise<void> {
       // recortes exactos necesita ~75 segmentos transcodificados (~5 min de CPU
       // en este equipo): si se empiezan a fabricar al ritmo del vivo, la mitad
       // final llega tarde y la imagen se congela. Aquí se encolan TODOS los
-      // segmentos de la tanda de golpe, 9 min antes del CUE-OUT, con prioridad
-      // baja para no competir con el borde vivo.
+      // segmentos de la tanda de golpe, 9 min antes del CUE-OUT.
+      //
+      // Prioridad 2: por detrás del borde vivo (1), que es lo que el player pide
+      // en los próximos 2 min, y por delante del slate de la playlist limpia
+      // (3). Si el slate de 5 min gana el único slot de precalentado, la tanda
+      // entra al aire sin un solo segmento listo (pasó a las 20:40: los 69
+      // segmentos del pod se registraron a las 20:36 pero el primer .ts no se
+      // creó hasta las 20:40:57, ya al aire).
       if (warmTick++ % 5 === 0) {
         try {
           const clock = getChannelClockParts(state.metadataConfig.channelTimezone);
