@@ -215,6 +215,13 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
                       ))}
                     </div>
                   )}
+                  {isProgram && selectedBlock.nested && !selectedBlock.itemId && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      <span className="rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[9px] text-blue-700 dark:text-blue-200">
+                        Capa interna
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -263,7 +270,9 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
               </div>
               <div className="text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
                 {isProgram
-                  ? 'Arrastra los bordes del bloque para recortar; al estirarlos recuperas material del clip anidado. El recorte es de esta instancia, no del clip original.'
+                  ? selectedBlock.nested && !selectedBlock.itemId
+                    ? 'Este bloque pertenece a una capa interna del clip. Ábrelo para ver o editar sus capítulos y tandas; para recortar la instancia, usa el bloque del programa.'
+                    : 'Arrastra los bordes del bloque para recortar; al estirarlos recuperas material del clip anidado. El recorte es de esta instancia, no del clip original.'
                   : 'Arrastra los bordes del bloque para ocultar material; al estirarlos vuelve a aparecer. El material oculto no se pinta en rojo: simplemente sale de la línea de tiempo.'}
               </div>
             </div>

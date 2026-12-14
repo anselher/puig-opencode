@@ -44,6 +44,7 @@ export interface StudioBlock {
   assetId?: string;
   segmentId?: string;
   podId?: string;
+  sourceNodeId?: string;
   sourceAssetId?: string;
   sourceStartSec?: number;
   sourceEndSec?: number;
@@ -67,8 +68,12 @@ export interface StudioMarker {
 
 export interface StudioTrack {
   id: string;
-  kind: 'content' | 'breaks' | 'clip';
+  kind: 'content' | 'breaks' | 'clip' | 'nested';
   label: string;
+  /** Subtítulo de la capa (p. ej. «3 clips · 2 tandas»). */
+  subtitle?: string;
+  parentBlockId?: string;
+  depth?: number;
   blocks: StudioBlock[];
 }
 
@@ -232,6 +237,175 @@ function isContentProgramItem(item: ProgramSlotItem): boolean {
 
 const MIN_TRIM_DURATION = 0.1;
 
+interface NestedLayerResult {
+  track: StudioTrack;
+  tandaCount: number;
+}
+
+function segmentForSource(
+  cueEntry: VodCueEntry | undefined,
+  sourceSec: number
+): VirtualSegment | undefined {
+  if (!cueEntry?.segments?.length) return undefined;
+  const segments = [...cueEntry.segments].sort((a, b) => a.inSec - b.inSec);
+  return (
+    segments.find((seg) => sourceSec >= seg.inSec - 0.04 && sourceSec < seg.outSec - 0.04) ??
+    segments[segments.length - 1]
+  );
+}
+
+/**
+ * Capa interna de un clip dentro del programa: sus capítulos y sus tandas
+ * internas, alineados en la línea de tiempo del programa. Es una vista espejo
+ * para inspeccionar/manejar el contenido anidado; el playback sigue usando los
+ * bloques principales del programa.
+ */
+function buildNestedTrack(
+  item: ProgramSlotItem,
+  blocks: ExpandedBlock[],
+  startSec: number,
+  ctx: StudioModelContext,
+  podById: Map<string, AdPod>,
+  assetById: Map<string, MediaAsset>,
+  parentBlockId: string
+): NestedLayerResult | null {
+  if (blocks.length === 0) return null;
+  const cueEntry = item.assetId ? ctx.cues[item.assetId] : undefined;
+  const asset = item.assetId ? assetById.get(item.assetId) : undefined;
+  const sortedSegments = cueEntry?.segments?.length
+    ? [...cueEntry.segments].sort((a, b) => a.inSec - b.inSec)
+    : [];
+  const childBlocks: StudioBlock[] = [];
+  let cursor = startSec;
+  let contentCount = 0;
+  let tandaCount = 0;
+  let i = 0;
+  while (i < blocks.length) {
+    const block = blocks[i];
+    if (block.sourceNodeId) {
+      const nodeId = block.sourceNodeId;
+      const group: ExpandedBlock[] = [];
+      while (i < blocks.length && blocks[i].sourceNodeId === nodeId) {
+        if (blocks[i].durationSec > 0.0005) group.push(blocks[i]);
+        i += 1;
+      }
+      const node = cueEntry?.nodes?.find((candidate) => candidate.id === nodeId);
+      const pod = node?.podId ? podById.get(node.podId) : undefined;
+      const isAd = node
+        ? node.type === 'ad_break' || (!node.type && Boolean(node.podId))
+        : true;
+      const groupDur = roundSec(group.reduce((sum, b) => sum + b.durationSec, 0));
+      if (groupDur < 0.04) continue;
+      const seg = segmentForSource(cueEntry, node?.atSec ?? block.inSec);
+      const kind: StudioBlock['kind'] = isAd ? 'pod' : 'slate';
+      if (isAd) tandaCount += 1;
+      childBlocks.push({
+        id: `nested:${item.id}:node:${nodeId}`,
+        kind,
+        title: isAd
+          ? pod
+            ? `Tanda · ${pod.name}`
+            : 'Tanda interna'
+          : node?.note || 'Slate interno',
+        subtitle: isAd
+          ? `${group.length} spots · ${formatDuration(groupDur)}`
+          : `Slate · ${formatDuration(groupDur)}`,
+        startSec: cursor,
+        durationSec: groupDur,
+        assetId: item.assetId,
+        segmentId: seg?.id,
+        podId: node?.podId,
+        sourceNodeId: nodeId,
+        nested: true,
+        trimmable: false,
+        fadeMs: node?.fadeMs,
+        badges: ['Interno'],
+      });
+      cursor = roundSec(cursor + groupDur);
+      continue;
+    }
+
+    i += 1;
+    if (block.durationSec < 0.04) continue;
+    const sourceStart = roundSec(block.inSec);
+    const sourceEnd = roundSec(block.outSec);
+    const pieces: Array<{ start: number; end: number; segment?: VirtualSegment }> = [];
+    if (sortedSegments.length === 0) {
+      pieces.push({ start: sourceStart, end: sourceEnd });
+    } else {
+      let pieceCursor = sourceStart;
+      for (const seg of sortedSegments) {
+        if (seg.outSec <= pieceCursor + 0.04) continue;
+        if (seg.inSec >= sourceEnd - 0.04) break;
+        if (seg.inSec > pieceCursor + 0.04) {
+          pieces.push({
+            start: pieceCursor,
+            end: roundSec(Math.min(seg.inSec, sourceEnd)),
+          });
+        }
+        const s = Math.max(pieceCursor, seg.inSec);
+        const e = Math.min(seg.outSec, sourceEnd);
+        if (e - s >= 0.04) {
+          pieces.push({ start: roundSec(s), end: roundSec(e), segment: seg });
+          pieceCursor = roundSec(e);
+        }
+        if (pieceCursor >= sourceEnd - 0.04) break;
+      }
+      if (pieceCursor < sourceEnd - 0.04) {
+        pieces.push({ start: pieceCursor, end: sourceEnd });
+      }
+    }
+    const totalSource = Math.max(0.04, roundSec(sourceEnd - sourceStart));
+    let remainingDur = roundSec(block.durationSec);
+    for (let pIdx = 0; pIdx < pieces.length; pIdx += 1) {
+      const piece = pieces[pIdx];
+      const isLast = pIdx === pieces.length - 1;
+      const pieceSource = Math.max(0.04, roundSec(piece.end - piece.start));
+      const pieceDur = isLast
+        ? Math.max(0.04, remainingDur)
+        : roundSec(Math.min(remainingDur, (block.durationSec * pieceSource) / totalSource));
+      remainingDur = roundSec(remainingDur - pieceDur);
+      if (pieceDur < 0.04) continue;
+      contentCount += 1;
+      childBlocks.push({
+        id: `nested:${item.id}:content:${piece.start.toFixed(3)}`,
+        kind: 'content',
+        title: piece.segment?.label ?? asset?.title ?? item.title,
+        subtitle: `${formatDuration(piece.start)} – ${formatDuration(piece.end)}`,
+        startSec: cursor,
+        durationSec: pieceDur,
+        assetId: item.assetId,
+        segmentId: piece.segment?.id,
+        sourceAssetId: block.assetId,
+        sourceStartSec: piece.start,
+        sourceEndSec: piece.end,
+        nested: true,
+        trimmable: false,
+      });
+      cursor = roundSec(cursor + pieceDur);
+    }
+  }
+  if (childBlocks.length === 0) return null;
+  const subtitle =
+    contentCount === 1 && tandaCount === 0
+      ? 'Clip completo'
+      : `${contentCount} ${contentCount === 1 ? 'clip' : 'clips'}${
+          tandaCount > 0 ? ` · ${tandaCount} ${tandaCount === 1 ? 'tanda' : 'tandas'}` : ''
+        }`;
+  return {
+    tandaCount,
+    track: {
+      id: `nested:${item.id}`,
+      kind: 'nested',
+      label: asset?.title ?? item.title,
+      subtitle,
+      parentBlockId,
+      depth: 1,
+      blocks: childBlocks,
+    },
+  };
+}
+
 export function buildProgramTimelineModel(
   program: ProgramContainer,
   ctx: StudioModelContext
@@ -253,6 +427,7 @@ export function buildProgramTimelineModel(
 
   const contentBlocks: StudioBlock[] = [];
   const breakBlocks: StudioBlock[] = [];
+  const nestedTracks: StudioTrack[] = [];
   const markers: StudioMarker[] = [{ id: 'target', atSec: targetSec, kind: 'target', label: 'Objetivo' }];
   let cursor = 0;
   let contentSec = 0;
@@ -286,6 +461,14 @@ export function buildProgramTimelineModel(
     }));
     const trimStartSec = content ? Math.max(0, roundSec(Number(item.instanceTrimStartSec) || 0)) : 0;
     const trimEndSec = content ? Math.max(0, roundSec(Number(item.instanceTrimEndSec) || 0)) : 0;
+    const shouldNest =
+      content &&
+      (item.itemType === 'asset' ||
+        blocks.some((b) => Boolean(b.sourceNodeId)) ||
+        blocks.length > 1);
+    const nestedLayer = shouldNest
+      ? buildNestedTrack(item, blocks, cursor, ctx, podById, assetById, `item:${item.id}`)
+      : null;
     const badges: string[] = [];
     if (content && (trimStartSec > 0.001 || trimEndSec > 0.001)) badges.push('Recortado');
     if (item.fadeMs && item.fadeMs > 0) badges.push(`◐ ${(item.fadeMs / 1000).toFixed(2)}s`);
@@ -294,6 +477,9 @@ export function buildProgramTimelineModel(
       if (item.sourceNodeId) badges.push('Nodo');
     }
     if (content && item.sourceNodeId) badges.push('Nodo');
+    if (nestedLayer && nestedLayer.tandaCount > 0) {
+      badges.push(`${nestedLayer.tandaCount} ${nestedLayer.tandaCount === 1 ? 'tanda' : 'tandas'}`);
+    }
     const subtitle = kind === 'pod'
       ? `${pod?.items.length ?? 0} spots · ${formatDuration(durationSec)}`
       : content
@@ -322,6 +508,7 @@ export function buildProgramTimelineModel(
     };
     if (kind === 'content') contentBlocks.push(block);
     else breakBlocks.push(block);
+    if (nestedLayer) nestedTracks.push(nestedLayer.track);
     if (kind === 'content') contentSec = roundSec(contentSec + durationSec);
     else breaksSec = roundSec(breaksSec + durationSec);
     if (item.fadeMs && item.fadeMs > 0) {
@@ -363,6 +550,7 @@ export function buildProgramTimelineModel(
     tracks: [
       { id: 'content', kind: 'content', label: 'Contenido', blocks: contentBlocks },
       { id: 'breaks', kind: 'breaks', label: 'Tandas y continuidad', blocks: breakBlocks },
+      ...nestedTracks,
     ],
     markers,
     stats: {
@@ -496,7 +684,12 @@ export function findBlockById(model: StudioTimelineModel, blockId: string | null
 }
 
 export function findActiveBlock(model: StudioTimelineModel, timeSec: number): StudioBlock | null {
-  const blocks = flattenBlocks(model).sort((a, b) => a.startSec - b.startSec);
+  // Las capas anidadas son vistas espejo de los clips internos; el playback
+  // siempre usa las pistas principales del programa/clip.
+  const blocks = model.tracks
+    .filter((track) => track.kind !== 'nested')
+    .flatMap((track) => track.blocks)
+    .sort((a, b) => a.startSec - b.startSec);
   if (blocks.length === 0) return null;
   for (const block of blocks) {
     if (timeSec >= block.startSec - 0.0005 && timeSec < block.startSec + block.durationSec - 0.0005) {

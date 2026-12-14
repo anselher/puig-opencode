@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Film, Layers, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
-import type { StudioBlock, StudioTimelineModel } from './studioModel';
+import { ChevronDown, ChevronRight, Film, Layers, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
+import type { StudioBlock, StudioTimelineModel, StudioTrack } from './studioModel';
 import { formatDuration, formatSecCompact, formatTimecode, roundSec, roundToFrame } from '../utils/formatters';
 
 interface StudioTimelineProps {
@@ -23,7 +23,7 @@ interface StudioTimelineProps {
 const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
 const RULER_H = 26;
 const MARKERS_H = 22;
-const HEADER_W = 132;
+const HEADER_W = 156;
 
 export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   model,
@@ -117,6 +117,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
 
   // Recorte no destructivo: el delta es total desde el inicio del arrastre.
   const [trimActive, setTrimActive] = useState(false);
+  const [collapsedTracks, setCollapsedTracks] = useState<Record<string, boolean>>({});
   const [trimTip, setTrimTip] = useState<{ blockId: string; edge: 'left' | 'right'; delta: number } | null>(null);
   const trimSessionRef = useRef<{ blockId: string; edge: 'left' | 'right'; startX: number; delta: number } | null>(null);
   const startTrim = (
@@ -160,9 +161,16 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   }, [trimActive]);
 
   const innerWidth = Math.max(model.durationSec * pxPerSec + 24, 80);
-  const rowHeight = (kind: StudioTimelineModel['tracks'][number]['kind']) => (kind === 'breaks' ? 30 : 38);
+  const isTrackCollapsed = (track: StudioTrack) =>
+    track.kind === 'nested' && Boolean(collapsedTracks[track.id]);
+  const rowHeightFor = (track: StudioTrack) => {
+    if (isTrackCollapsed(track)) return 22;
+    if (track.kind === 'breaks') return 30;
+    if (track.kind === 'nested') return 34;
+    return 38;
+  };
   const totalHeight =
-    RULER_H + MARKERS_H + model.tracks.reduce((sum, track) => sum + rowHeight(track.kind) + 2, 0);
+    RULER_H + MARKERS_H + model.tracks.reduce((sum, track) => sum + rowHeightFor(track) + 2, 0);
 
   const ticks = useMemo(() => {
     let step = RULER_STEPS.find((s) => s * pxPerSec >= 70) ?? 3600;
@@ -249,18 +257,49 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
             >
               Marcas
             </div>
-            {model.tracks.map((track) => (
-              <div
-                key={track.id}
-                className="flex flex-col justify-center border-b border-slate-800/70 px-2"
-                style={{ height: rowHeight(track.kind) + 2 }}
-              >
-                <span className="truncate font-semibold text-slate-200">{track.label}</span>
-                <span className="font-mono text-[9px] text-slate-500">
-                  {track.blocks.length} {track.blocks.length === 1 ? 'bloque' : 'bloques'}
-                </span>
-              </div>
-            ))}
+            {model.tracks.map((track) => {
+              const collapsed = isTrackCollapsed(track);
+              const isNested = track.kind === 'nested';
+              return (
+                <div
+                  key={track.id}
+                  className={`flex flex-col justify-center border-b border-slate-800/70 px-2 ${
+                    isNested ? 'bg-[#0E1620] pl-3' : ''
+                  }`}
+                  style={{ height: rowHeightFor(track) + 2 }}
+                >
+                  <div className="flex min-w-0 items-center gap-1">
+                    {isNested && (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setCollapsedTracks((prev) => ({ ...prev, [track.id]: !prev[track.id] }));
+                        }}
+                        title={collapsed ? 'Desplegar capa' : 'Contraer capa'}
+                        className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-700/50 hover:text-slate-200"
+                      >
+                        {collapsed ? (
+                          <ChevronRight className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                      </button>
+                    )}
+                    {isNested && <Layers className="h-2.5 w-2.5 shrink-0 text-blue-300/80" />}
+                    <span className="truncate font-semibold text-slate-200" title={track.label}>
+                      {track.label}
+                    </span>
+                  </div>
+                  {!collapsed && (
+                    <span className="truncate font-mono text-[9px] text-slate-500" title={track.subtitle}>
+                      {track.subtitle ??
+                        `${track.blocks.length} ${track.blocks.length === 1 ? 'bloque' : 'bloques'}`}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           <div ref={scrollRef} className="min-w-0 flex-1 overflow-x-auto">
@@ -319,19 +358,30 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
               </div>
 
               {/* Pistas */}
-              {model.tracks.map((track) => (
-                <div
-                  key={track.id}
-                  className="relative border-b border-slate-800/70 bg-[#0F141C]"
-                  style={{ height: rowHeight(track.kind) + 2 }}
-                  onPointerDown={startScrub}
-                >
-                  {track.blocks.length === 0 && (
-                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[10px] text-slate-600">
-                      {track.kind === 'breaks' ? 'Sin tandas ni continuidad' : 'Sin clips'}
-                    </span>
-                  )}
-                  {track.blocks.map((block) => {
+              {model.tracks.map((track) => {
+                const collapsed = isTrackCollapsed(track);
+                const isNested = track.kind === 'nested';
+                return (
+                  <div
+                    key={track.id}
+                    className={`relative border-b border-slate-800/70 ${
+                      isNested ? 'bg-[#0B1017]' : 'bg-[#0F141C]'
+                    }`}
+                    style={{ height: rowHeightFor(track) + 2 }}
+                    onPointerDown={startScrub}
+                  >
+                    {collapsed ? (
+                      <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[9px] text-slate-600">
+                        Capa contraída
+                      </span>
+                    ) : (
+                      <>
+                        {track.blocks.length === 0 && (
+                          <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[10px] text-slate-600">
+                            {track.kind === 'breaks' ? 'Sin tandas ni continuidad' : 'Sin clips'}
+                          </span>
+                        )}
+                        {track.blocks.map((block) => {
                     const left = block.startSec * pxPerSec;
                     const width = Math.max(3, block.durationSec * pxPerSec);
                     const selected = selectedBlockId === block.id;
@@ -402,8 +452,11 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                       </div>
                     );
                   })}
-                </div>
-              ))}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
 
               {/* Objetivo */}
               {model.targetSec != null && model.targetSec > 0 && (
