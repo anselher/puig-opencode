@@ -43,6 +43,8 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const autoFitRef = useRef(true);
+  const playheadSecRef = useRef(playheadSec);
+  playheadSecRef.current = playheadSec;
   const onPxRef = useRef(onPxPerSecChange);
   onPxRef.current = onPxPerSecChange;
   const pxRef = useRef(pxPerSec);
@@ -70,6 +72,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
       if (width < 80) return;
       const value = Math.max(0.02, (width - 28) / Math.max(1, modelRef.current.durationSec));
       onPxRef.current(value);
+      el.scrollLeft = 0;
     };
     fit();
     const observer = new ResizeObserver(() => {
@@ -84,6 +87,24 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
     const next = Math.min(400, Math.max(0.02, pxRef.current * factor));
     onPxRef.current(next);
   };
+
+  // Al cambiar el zoom (o al ajustar), la aguja roja debe quedar a la vista.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    if (maxScroll <= 0) {
+      if (el.scrollLeft !== 0) el.scrollLeft = 0;
+      return;
+    }
+    const anchorX = playheadSecRef.current * pxPerSec;
+    const margin = Math.min(90, Math.max(24, el.clientWidth * 0.12));
+    const left = el.scrollLeft;
+    const right = left + el.clientWidth;
+    if (anchorX < left + margin || anchorX > right - margin) {
+      el.scrollLeft = Math.min(maxScroll, Math.max(0, anchorX - el.clientWidth / 2));
+    }
+  }, [pxPerSec]);
 
   // Arrastre del cabezal.
   const [scrubbing, setScrubbing] = useState(false);
