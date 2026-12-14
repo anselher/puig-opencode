@@ -735,9 +735,7 @@ export default function App() {
       {/* Workstation Body: Collapsible Rack Drawer + Viewport-Locked Main Stage */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {sidebarOpen && (
-          <aside className={`w-56 shrink-0 border-r border-slate-300 dark:border-[#232D3E] bg-[#E8EDF4] dark:bg-[#0D1118] flex flex-col justify-between min-h-0 overflow-hidden transition-colors ${
-            isStudio ? 'xl:hidden' : ''
-          }`}>
+          <aside className="w-56 shrink-0 border-r border-slate-300 dark:border-[#232D3E] bg-[#E8EDF4] dark:bg-[#0D1118] flex flex-col justify-between min-h-0 overflow-hidden transition-colors">
             <div className="p-2.5 pb-1 shrink-0">
               <div className="rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131924] px-2.5 py-2 text-xs">
                 {editingProjectName ? (

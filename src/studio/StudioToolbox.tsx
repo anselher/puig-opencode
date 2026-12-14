@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   Clapperboard,
-  Film,
   Layers,
   Magnet,
   MousePointer2,
@@ -13,11 +12,11 @@ import {
 } from 'lucide-react';
 import type { AdPod, LabWorkspaceState, MediaAsset } from '../types/playout';
 import type { StudioDocKind, StudioDocTab } from './studioModel';
-import { clipKey, programKey } from './studioModel';
+import { programKey } from './studioModel';
 import { BroadcastThumbnail } from '../components/BroadcastThumbnail';
-import { formatDuration, formatSecCompact } from '../utils/formatters';
+import { formatDuration } from '../utils/formatters';
 
-type ToolboxTab = 'tools' | 'media' | 'pods' | 'docs';
+type ToolboxTab = 'tools' | 'programs' | 'media' | 'pods';
 
 interface StudioToolboxProps {
   state: LabWorkspaceState;
@@ -52,26 +51,19 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
 }) => {
   const [tab, setTab] = useState<ToolboxTab>('tools');
   const [query, setQuery] = useState('');
+  const [programQuery, setProgramQuery] = useState('');
 
   const orderedPrograms = useMemo(
     () => [...state.programs].sort((a, b) => a.title.localeCompare(b.title)),
     [state.programs]
   );
-  const clipAssets = useMemo(() => {
-    return [...state.sources]
-      .filter((asset) => {
-        const cue = state.cues[asset.id];
-        return (
-          asset.durationSec > 0 &&
-          (asset.kind === 'program' ||
-            asset.kind === 'long_vod' ||
-            (cue?.segments?.length ?? 0) > 0 ||
-            (cue?.nodes?.length ?? 0) > 0 ||
-            (cue?.boundaries?.length ?? 0) > 2)
-        );
-      })
-      .sort((a, b) => a.title.localeCompare(b.title));
-  }, [state.sources, state.cues]);
+  const programsFiltered = useMemo(() => {
+    const q = programQuery.trim().toLowerCase();
+    if (!q) return orderedPrograms;
+    return orderedPrograms.filter((program) =>
+      `${program.title} ${program.id} ${program.category} ${program.rating}`.toLowerCase().includes(q)
+    );
+  }, [orderedPrograms, programQuery]);
   const mediaAssets = useMemo(() => {
     const q = query.trim().toLowerCase();
     return [...state.sources]
@@ -81,15 +73,6 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
       })
       .sort((a, b) => a.title.localeCompare(b.title));
   }, [state.sources, query]);
-  const docsFiltered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const match = (title: string, extra?: string) =>
-      !q || `${title} ${extra ?? ''}`.toLowerCase().includes(q);
-    return {
-      programs: orderedPrograms.filter((p) => match(p.title, p.id)),
-      clips: clipAssets.filter((a) => match(a.title, `${a.slug} ${a.id}`)),
-    };
-  }, [orderedPrograms, clipAssets, query]);
 
   const tabButton = (id: ToolboxTab, label: string) => (
     <button
@@ -115,9 +98,9 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-1">
           {tabButton('tools', 'Herramientas')}
+          {tabButton('programs', 'Programas')}
           {tabButton('media', 'Medios')}
           {tabButton('pods', 'Tandas')}
-          {tabButton('docs', 'Documentos')}
         </div>
       </div>
 
@@ -281,70 +264,67 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
           </div>
         )}
 
-        {tab === 'docs' && (
+        {tab === 'programs' && (
           <div className="space-y-2">
             <label className="relative block">
               <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
               <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Buscar documento…"
+                value={programQuery}
+                onChange={(e) => setProgramQuery(e.target.value)}
+                placeholder="Buscar programa…"
                 className="w-full rounded border border-slate-300 bg-white py-1 pl-7 pr-2 text-[10px] text-slate-800 outline-none focus:border-blue-500 dark:border-[#2C384D] dark:bg-[#0F141C] dark:text-slate-200"
               />
             </label>
-            <div>
-              <div className="mb-1 flex items-center gap-1.5 text-[9px] font-bold uppercase tracking-wider text-slate-500">
+            <div className="mb-1 flex items-center justify-between text-[9px] font-bold uppercase tracking-wider text-slate-500">
+              <span className="flex items-center gap-1.5">
                 <Clapperboard className="h-3 w-3" /> Programas
-              </div>
-              <div className="space-y-0.5">
-                {docsFiltered.programs.map((program) => {
-                  const key = programKey(program.id);
-                  return (
-                    <button
-                      key={program.id}
-                      type="button"
-                      onClick={() => onOpenProgram(program.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-[10px] ${
-                        activeKey === key
-                          ? 'bg-[#2F6FED]/15 font-semibold text-blue-700 dark:text-blue-200'
-                          : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1B2433]'
-                      }`}
-                    >
-                      <span className="truncate">{program.title}</span>
-                      <span className="shrink-0 font-mono text-[9px] text-slate-500">
-                        {formatDuration(program.targetMinutes * 60)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              </span>
+              <span className="font-mono normal-case">
+                {programsFiltered.length}/{orderedPrograms.length}
+              </span>
             </div>
-            <div>
-              <div className="mb-1 mt-2 flex items-center gap-1.5 text-[9px] font-bold uppercase tracking-wider text-slate-500">
-                <Film className="h-3 w-3" /> Clips
-              </div>
-              <div className="space-y-0.5">
-                {docsFiltered.clips.map((asset) => {
-                  const key = clipKey(asset.id);
-                  return (
-                    <button
-                      key={asset.id}
-                      type="button"
-                      onClick={() => onOpenClip(asset.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-[10px] ${
-                        activeKey === key
-                          ? 'bg-[#2F6FED]/15 font-semibold text-blue-700 dark:text-blue-200'
-                          : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1B2433]'
-                      }`}
-                    >
-                      <span className="truncate">{asset.title}</span>
-                      <span className="shrink-0 font-mono text-[9px] text-slate-500">
-                        {formatSecCompact(asset.durationSec)}
+            <div className="space-y-0.5">
+              {programsFiltered.map((program) => {
+                const key = programKey(program.id);
+                const inGrid = state.grid.some((slot) => slot.programId === program.id);
+                const isOpen = docs.some((doc) => doc.key === key);
+                return (
+                  <button
+                    key={program.id}
+                    type="button"
+                    onClick={() => onOpenProgram(program.id)}
+                    className={`flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-[10px] ${
+                      activeKey === key
+                        ? 'bg-[#2F6FED]/15 font-semibold text-blue-700 dark:text-blue-200'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1B2433]'
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{program.title}</span>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-1 font-mono text-[9px] text-slate-500">
+                        <span>{formatDuration(program.targetMinutes * 60)}</span>
+                        <span className="truncate">· {program.category}</span>
+                        {inGrid && (
+                          <span className="rounded bg-emerald-500/15 px-1 text-emerald-700 dark:text-emerald-300">
+                            En parrilla
+                          </span>
+                        )}
+                        {isOpen && (
+                          <span className="rounded bg-blue-500/15 px-1 text-blue-700 dark:text-blue-300">
+                            Abierto
+                          </span>
+                        )}
                       </span>
-                    </button>
-                  );
-                })}
-              </div>
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-slate-400">›</span>
+                  </button>
+                );
+              })}
+              {programsFiltered.length === 0 && (
+                <div className="rounded border border-dashed border-slate-300 p-2 text-[10px] text-slate-500 dark:border-[#2C384D]">
+                  Sin programas que coincidan con «{programQuery}».
+                </div>
+              )}
             </div>
             {docs.length > 0 && (
               <div className="rounded border border-slate-200 p-2 text-[10px] text-slate-500 dark:border-[#232D3E] dark:text-slate-400">
