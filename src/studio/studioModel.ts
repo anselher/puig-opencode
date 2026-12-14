@@ -11,6 +11,7 @@ import type {
   VodCueMap,
 } from '../types/playout';
 import { expandProgram, type ExpandedBlock } from '../utils/programExpansion';
+import { isAdBreakNode } from '../utils/cueNodes';
 import { formatDuration, formatSecCompact, mergeHiddenRanges, roundSec, roundToFrame } from '../utils/formatters';
 
 export type StudioDocKind = 'program' | 'clip';
@@ -291,9 +292,7 @@ function buildNestedTrack(
       }
       const node = cueEntry?.nodes?.find((candidate) => candidate.id === nodeId);
       const pod = node?.podId ? podById.get(node.podId) : undefined;
-      const isAd = node
-        ? node.type === 'ad_break' || (!node.type && Boolean(node.podId))
-        : true;
+      const isAd = node ? isAdBreakNode(node) : true;
       const groupDur = roundSec(group.reduce((sum, b) => sum + b.durationSec, 0));
       if (groupDur < 0.04) continue;
       const seg = segmentForSource(cueEntry, node?.atSec ?? block.inSec);
@@ -651,8 +650,8 @@ export function buildClipTimelineModel(asset: MediaAsset, draft: ClipDraft): Stu
       id: `node-${node.id}`,
       atSec,
       kind: 'node',
-      label: node.note || (node.type === 'ad_break' ? 'Ad Break' : 'Slate'),
-      color: node.type === 'ad_break' ? '#f59e0b' : '#2dd4bf',
+      label: node.note || (isAdBreakNode(node) ? 'Ad Break' : 'Slate'),
+      color: isAdBreakNode(node) ? '#f59e0b' : '#2dd4bf',
     });
     if (node.fadeMs && node.fadeMs > 0) {
       markers.push({ id: `nodefade-${node.id}`, atSec, kind: 'fade', label: `◐ ${(node.fadeMs / 1000).toFixed(2)}s` });

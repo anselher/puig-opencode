@@ -80,6 +80,7 @@ import {
   syncAnchoredNodes,
 } from '../utils/partition';
 import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
+import { isAdBreakNode, normalizeCueNode } from '../utils/cueNodes';
 
 function isM3u8Src(url?: string | null): boolean {
   if (!url) return false;
@@ -568,7 +569,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     () => state.cues[markerAsset?.id ?? '']?.segments ?? []
   );
   const [draftNodes, setDraftNodes] = useState<CueNode[]>(
-    () => state.cues[markerAsset?.id ?? '']?.nodes ?? []
+    () => (state.cues[markerAsset?.id ?? '']?.nodes ?? []).map(normalizeCueNode)
   );
   const [draftHiddenRanges, setDraftHiddenRanges] = useState<HiddenRange[]>(
     () => state.cues[markerAsset?.id ?? '']?.hiddenRanges ?? []
@@ -692,7 +693,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
       lastSyncedCueStampRef.current = stamp;
       lastSentMarkerSignatureRef.current = '';
       setDraftSegments(entry?.segments ?? []);
-      setDraftNodes(entry?.nodes ?? []);
+      setDraftNodes((entry?.nodes ?? []).map(normalizeCueNode));
       setDraftHiddenRanges(entry?.hiddenRanges ?? []);
       setDraftBoundaries(entry?.boundaries ?? null);
       setSelectedBoundaryIndex(1);
@@ -714,7 +715,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     if (stamp !== lastSyncedCueStampRef.current && !isMarkerDirtyRef.current && !dragOpRef.current) {
       lastSyncedCueStampRef.current = stamp;
       setDraftSegments(entry?.segments ?? []);
-      setDraftNodes(entry?.nodes ?? []);
+      setDraftNodes((entry?.nodes ?? []).map(normalizeCueNode));
       setDraftHiddenRanges(entry?.hiddenRanges ?? []);
       setDraftBoundaries(entry?.boundaries ?? null);
     }
@@ -4540,7 +4541,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                     {/* Live Ad Break / Black / Slate Visualization Overlay */}
                     {activeBreakState && (() => {
                       const isBlack =
-                        activeBreakState.node.type === 'ad_break' && breakVisualMode === 'black';
+                        isAdBreakNode(activeBreakState.node) && breakVisualMode === 'black';
                       const pod = state.ad.pods.find((p) => p.id === activeBreakState.node.podId);
                       const totalBreak = Math.max(1, activeBreakState.node.durationSec);
                       const elapsedPct = Math.min(
@@ -4576,14 +4577,14 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               className={`rounded px-2 py-0.5 font-mono font-bold ${
                                 isBlack
                                   ? 'bg-zinc-900 text-amber-400 border border-zinc-700'
-                                  : activeBreakState.node.type === 'ad_break'
+                                  : isAdBreakNode(activeBreakState.node)
                                     ? 'bg-amber-500 text-slate-950'
                                     : 'bg-teal-400 text-slate-950'
                               }`}
                             >
                               {isBlack
                                 ? 'ESPACIO EN NEGRO · AD BREAK'
-                                : activeBreakState.node.type === 'ad_break'
+                                : isAdBreakNode(activeBreakState.node)
                                   ? 'SLATE ESPACIO PUBLICITARIO'
                                   : 'SLATE / FILLER TÉCNICO'}
                             </span>
@@ -5295,7 +5296,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                 : 'Arrastra horizontalmente para reubicar este corte'
                             }
                             className={`-translate-x-1/2 absolute top-1 inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap shadow cursor-grab active:cursor-grabbing ${
-                              node.type === 'ad_break'
+                              isAdBreakNode(node)
                                 ? 'bg-amber-500 text-slate-950'
                                 : 'bg-teal-400 text-slate-950'
                             } ${isSel ? 'ring-2 ring-white z-20' : 'z-10'}`}
@@ -5496,7 +5497,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                             key={`line-${node.id}`}
                             style={{ left: `${leftPct}%` }}
                             className={`pointer-events-none absolute top-0 bottom-0 z-20 w-1 ${
-                              node.type === 'ad_break' ? 'bg-amber-400' : 'bg-teal-400'
+                              isAdBreakNode(node) ? 'bg-amber-400' : 'bg-teal-400'
                             }`}
                           />
                         );
@@ -5688,15 +5689,15 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                             <div className="flex items-center gap-2.5">
                               <div
                                 className={`flex h-9 w-16 items-center justify-center rounded font-mono text-[11px] font-bold text-slate-950 shrink-0 ${
-                                  entry.node.type === 'ad_break' ? 'bg-amber-400' : 'bg-teal-400'
+                                  isAdBreakNode(entry.node) ? 'bg-amber-400' : 'bg-teal-400'
                                 }`}
                               >
-                                {entry.node.type === 'ad_break' ? 'AD NODE' : 'SLATE'}
+                                {isAdBreakNode(entry.node) ? 'AD NODE' : 'SLATE'}
                               </div>
                               <div>
                                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                                   Nodo @ {formatTimecode(entry.node.atSec, markerFps)} (
-                                  {entry.node.type === 'ad_break' ? 'Ad Break' : 'Slate/Filler'} ·{' '}
+                                  {isAdBreakNode(entry.node) ? 'Ad Break' : 'Slate/Filler'} ·{' '}
                                   {entry.node.durationSec}s)
                                 </div>
                                 <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
@@ -6045,7 +6046,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       <div className="flex items-center justify-between gap-3">
                         <span className="font-semibold text-slate-800 dark:text-slate-200">Tipo de Nodo:</span>
                         <select
-                          value={selectedNode.type}
+                          value={isAdBreakNode(selectedNode) ? 'ad_break' : 'slate_filler'}
                           onChange={(e) => {
                             const nextType = e.target.value as CueNode['type'];
                             setDraftNodes((prev) =>
@@ -6059,7 +6060,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                         </select>
                       </div>
 
-                      {selectedNode.type === 'ad_break' && (
+                      {isAdBreakNode(selectedNode) && (
                         <div className="flex items-center justify-between gap-3">
                           <span className="font-semibold text-slate-800 dark:text-slate-200">Tanda Comercial:</span>
                           <select

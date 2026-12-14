@@ -40,6 +40,7 @@ import type {
 } from '../types/playout';
 import { computeEditedClipStats, formatDuration } from '../utils/formatters';
 import { expandProgram } from '../utils/programExpansion';
+import { isAdBreakNode } from '../utils/cueNodes';
 import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 import {
   findClipStretchLimit,
@@ -1735,9 +1736,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       normalizeFadeMs(node.fadeMs) || normalizeFadeMs(state.metadataConfig.adBreakFadeDefaultMs);
     // Un nodo con podId pero sin `type` (dato viejo) es una tanda. Si no, se
     // insertaba un slate de 300 s en vez del bloque comercial.
-    const nodeType = (node as { type?: string }).type;
-    const treatAsAdBreak =
-      nodeType === 'ad_break' || (nodeType === undefined && Boolean(node.podId));
+    const treatAsAdBreak = isAdBreakNode(node);
     const nextItem: ProgramSlotItem =
       treatAsAdBreak && pod
         ? {

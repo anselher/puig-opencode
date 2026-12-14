@@ -10,6 +10,7 @@ import type {
   ProgramSlotItem,
   VodCueMap,
 } from '../types/playout.ts';
+import { isAdBreakNode } from './cueNodes.ts';
 
 export type ExpandedBlockState =
   | 'active'
@@ -260,7 +261,7 @@ export function resolveSourceNodePod(
   for (const [assetId, entry] of entries) {
     const node = entry?.nodes.find((candidate) => candidate.id === item.sourceNodeId);
     if (!node) continue;
-    if (node.type !== 'ad_break' || !node.podId) return null;
+    if (!isAdBreakNode(node) || !node.podId) return null;
     const pod = pods.find((candidate) => candidate.id === node.podId);
     return pod ? { assetId, node, pod } : null;
   }
@@ -332,14 +333,6 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
 
   const addDiagnostic = (block: ExpandedBlock, groupTitle: string): void => {
     addBlock(block, groupTitle, false);
-  };
-
-  // Datos viejos o creados por una ruta sin `type`: un nodo con `podId` es una
-  // tanda, no un slate de la misma duración. Sin esto, un nodo de 300 s se
-  // emitía como 300 s de imagen de planta.
-  const isAdBreakNode = (node: CueNode): boolean => {
-    const type = (node as { type?: string }).type;
-    return type === 'ad_break' || (!type && Boolean(node.podId));
   };
 
   const makeNodeStateBlock = (

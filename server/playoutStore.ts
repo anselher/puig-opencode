@@ -84,6 +84,7 @@ import {
   reconcileBoundaryPodItems,
   type ExpansionContext,
 } from '../src/utils/programExpansion.ts';
+import { isAdBreakNode, normalizeCueNodeType } from '../src/utils/cueNodes.ts';
 import {
   type PresegStatusPatch,
   MEDIA_MASTERS_DIR,
@@ -799,7 +800,7 @@ export function compileLinearSchedule(params: {
               }
             }
 
-            if (node.type === 'ad_break' && node.podId && podMap.has(node.podId)) {
+            if (isAdBreakNode(node) && node.podId && podMap.has(node.podId)) {
               const pod = podMap.get(node.podId)!;
               for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
                 const podItem = pod.items[pIdx];
@@ -2225,6 +2226,23 @@ function reconcileCuesFromSidecars(cues: VodCueMap, sources: MediaAsset[]): VodC
     }
   }
 
+  // Migración de datos viejos: un nodo guardado solo con `podId` es una tanda.
+  // Se deja el `type` explícito para que editor, programas y cola coincidan.
+  for (const [assetId, entry] of Object.entries(reconciled)) {
+    if (!entry || !Array.isArray(entry.nodes) || entry.nodes.length === 0) continue;
+    let entryChanged = false;
+    const normalizedNodes = entry.nodes.map((node) => {
+      const type = normalizeCueNodeType(node);
+      if (node.type === type) return node;
+      entryChanged = true;
+      return { ...node, type };
+    });
+    if (entryChanged) {
+      reconciled[assetId] = { ...entry, nodes: normalizedNodes };
+      changed = true;
+    }
+  }
+
   if (changed) {
     writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), reconciled);
   }
@@ -2735,7 +2753,7 @@ function syncProgramsToAdModule(state: LabWorkspaceState): void {
         if (!assetId || seenAssets.has(assetId)) continue;
         seenAssets.add(assetId);
         for (const n of state.cues[assetId]?.nodes ?? []) {
-          if (n.type !== 'ad_break') continue;
+          if (!isAdBreakNode(n)) continue;
           // El corte que ya entró como bloque de tanda no se cuenta dos veces.
           if (n.podId && explicitPods.has(String(n.podId))) continue;
           nodes += 1;
@@ -4989,8 +5007,7 @@ export function saveVodCues(
           : undefined;
       const { fadeMs: _fade, boundaryIndex: _anchor, ...rest } = n;
       // Un nodo con tanda es un Ad Break aunque el dato viejo no traiga tipo.
-      const nodeType: CueNode['type'] =
-        n.type === 'slate_filler' || (!n.type && !n.podId) ? 'slate_filler' : 'ad_break';
+      const nodeType: CueNode['type'] = normalizeCueNodeType(n);
       return {
         ...rest,
         type: nodeType,

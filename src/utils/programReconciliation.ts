@@ -6,6 +6,7 @@ import type {
   ProgramSlotItem,
   VodCueMap,
 } from '../types/playout';
+import { isAdBreakNode } from './cueNodes';
 
 const EPS = 0.04;
 
@@ -248,7 +249,7 @@ export function buildWorkspaceReconciliation(state: LabWorkspaceState): Workspac
 
       if (isContentItem(item) && entry) {
         for (const node of entry.nodes) {
-          if (node.type !== 'ad_break' || !node.podId) continue;
+          if (!isAdBreakNode(node) || !node.podId) continue;
           if (podById.has(node.podId)) continue;
           const hasOverride = item.nodeStates
             ? Object.prototype.hasOwnProperty.call(item.nodeStates, node.id)
