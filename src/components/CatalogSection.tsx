@@ -20,12 +20,14 @@ import {
   GripVertical,
   Link2,
   Lock,
+  Magnet,
   MoveHorizontal,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Scissors,
   Search,
   SkipBack,
@@ -59,14 +61,65 @@ import {
   formatTimecode,
   formatTimecodeMs,
   mediaKindLabel,
+  mergeHiddenRanges,
   roundSec,
 } from '../utils/formatters';
 import { findSegmentOverlaps, insertSegmentWithoutOverlap } from '../utils/segments';
 import { BroadcastThumbnail } from './BroadcastThumbnail';
+import {
+  alignBoundariesToGrid,
+  boundariesFromSegments,
+  isOnGrid,
+  moveBoundary,
+  normalizeBoundaries,
+  normalizeGrid,
+  resizePartition,
+  roundMs,
+  segmentsFromBoundaries,
+  snapToGrid,
+  syncAnchoredNodes,
+} from '../utils/partition';
+import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 
 function isM3u8Src(url?: string | null): boolean {
   if (!url) return false;
   return url.split(/[?#]/)[0].trim().toLowerCase().endsWith('.m3u8');
+}
+
+/**
+ * Fuente reproducible en el navegador para un asset. El motor de PUIG lee la
+ * videoteca desde disco, pero el navegador no puede pedir el HLS de :9000
+ * desde otro origen: se prefiere el proxy /api/vod-hls/<slug>/<archivo>, que
+ * sirve el mismo material aunque el servidor :9000 esté apagado.
+ */
+function assetSrc(
+  asset?: {
+    mediaUrl?: string;
+    hlsPlaylistUrl?: string;
+    externalMediaUrl?: string;
+    filePath?: string;
+    slug?: string;
+  } | null
+): string {
+  if (!asset) return '';
+  const raw = asset.mediaUrl || asset.externalMediaUrl || asset.filePath || asset.hlsPlaylistUrl || '';
+  if (raw && !raw.startsWith('/')) {
+    try {
+      const u = new URL(raw, window.location.href);
+      // La carpeta real sale de la URL: un asset revinculado puede tener un
+      // slug amigable distinto del nombre físico de la carpeta.
+      if (u.port === '9000') {
+        const parts = u.pathname.split('/').filter(Boolean);
+        if (parts[0]) return `/api/vod-hls/${encodeURIComponent(parts[0])}/index.m3u8`;
+      }
+      return raw;
+    } catch {
+      return raw;
+    }
+  }
+  const local = asset.hlsPlaylistUrl;
+  if (local && local.startsWith('/')) return local;
+  return raw;
 }
 
 const HlsSmartVideo: React.FC<{ src: string; className?: string }> = ({ src, className }) => {  const ref = useRef<HTMLVideoElement | null>(null);
@@ -197,13 +250,8 @@ interface CatalogSectionProps {
     assetId: string,
     segments: VirtualSegment[],
     nodes: CueNode[],
-    hiddenRanges?: HiddenRange[]
-  ) => Promise<void>;
-  onAutoSaveCues?: (
-    assetId: string,
-    segments: VirtualSegment[],
-    nodes: CueNode[],
-    hiddenRanges?: HiddenRange[]
+    hiddenRanges?: HiddenRange[],
+    boundaries?: number[]
   ) => Promise<void>;
   busy: boolean;
 }
@@ -233,7 +281,6 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
   onRenameAsset,
   onNormalizeProfile,
   onSaveCues,
-  onAutoSaveCues,
   busy,
 }) => {
   // Shared selection
@@ -508,6 +555,15 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     () => state.sources.find((a) => a.id === markerAssetId) ?? longAssets[0] ?? state.sources[0],
     [state.sources, longAssets, markerAssetId]
   );
+  const markerAssetUsage = useMemo(
+    () =>
+      state.programs.reduce(
+        (acc, program) =>
+          acc + ((program.items ?? []).some((item) => item.assetId === markerAsset?.id) ? 1 : 0),
+        0
+      ),
+    [state.programs, markerAsset?.id]
+  );
   const [draftSegments, setDraftSegments] = useState<VirtualSegment[]>(
     () => state.cues[markerAsset?.id ?? '']?.segments ?? []
   );
@@ -530,6 +586,14 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     state.cues[markerAsset?.id ?? '']?.hiddenRanges?.[0]?.id ?? ''
   );
   const [nonDestructiveLock, setNonDestructiveLock] = useState(true);
+  // Editor de fronteras inline en la línea de tiempo del marcador.
+  const [draftBoundaries, setDraftBoundaries] = useState<number[] | null>(
+    () => state.cues[markerAsset?.id ?? '']?.boundaries ?? null
+  );
+  const [selectedBoundaryIndex, setSelectedBoundaryIndex] = useState<number>(1);
+  const [boundarySnap, setBoundarySnap] = useState<boolean>(true);
+  const [boundaryInput, setBoundaryInput] = useState<string>('');
+  const [partitionSaving, setPartitionSaving] = useState<boolean>(false);
 
   // Step 2 real-time player + interactive timeline drag/resize state
   const [playheadSec, setPlayheadSec] = useState<number>(0);
@@ -552,6 +616,9 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     };
   }, []);
   const [markInSec, setMarkInSec] = useState<number | null>(null);
+  // Imán: al arrastrar un tramo oculto cerca de la línea roja, su borde se pega
+  // a la pausa (evita abrir el inspector y pulsar "Usar Pausa").
+  const [magnetToPlayhead, setMagnetToPlayhead] = useState(true);
   const [timelineZoom, setTimelineZoom] = useState<1 | 2 | 5 | 10 | 25>(1);
   const [activeBreakState, setActiveBreakState] = useState<{
     node: CueNode;
@@ -574,10 +641,13 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
         startX: number;
         origAt: number;
       }
+    | {
+        kind: 'boundary';
+        index: number;
+        startX: number;
+        origSec: number;
+      }
   >(null);
-
-  const [autoSavingMarker, setAutoSavingMarker] = useState(false);
-  const [autoSaveMarkerError, setAutoSaveMarkerError] = useState<string | null>(null);
 
   const markerVideoRef = useRef<HTMLVideoElement | null>(null);
   const markerTimelineRef = useRef<HTMLDivElement | null>(null);
@@ -587,60 +657,29 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
   const lastTriggeredNodeIdRef = useRef<string | null>(null);
   const draftHiddenRef = useRef<HiddenRange[]>(draftHiddenRanges);
   const draftNodesRef = useRef<CueNode[]>(draftNodes);
+  const draftBoundariesRef = useRef<number[] | null>(draftBoundaries);
+  const boundarySnapRef = useRef<boolean>(boundarySnap);
+  const lastBoundarySeekRef = useRef<number>(0);
+  const cutPreviewUntilRef = useRef<number | null>(null);
   const previewEditedRef = useRef<boolean>(previewEditedMode);
   const markerAssetRef = useRef<MediaAsset | undefined>(markerAsset);
   const dragOpRef = useRef<boolean>(false);
+  const magnetToPlayheadRef = useRef<boolean>(magnetToPlayhead);
   const isMarkerDirtyRef = useRef<boolean>(false);
   const lastLoadedMarkerAssetIdRef = useRef<string>(markerAsset?.id ?? '');
   const lastSyncedCueStampRef = useRef<string>(
     markerAsset ? `${markerAsset.id}:${state.cues[markerAsset.id]?.updatedAt ?? 'none'}` : ''
   );
   const lastSentMarkerSignatureRef = useRef<string>('');
-  const onAutoSaveCuesRef = useRef(onAutoSaveCues);
-  const onSaveCuesRef = useRef(onSaveCues);
-  const latestMarkerSnapshotRef = useRef<{
-    assetId: string;
-    segments: VirtualSegment[];
-    nodes: CueNode[];
-    hiddenRanges: HiddenRange[];
-    dirty: boolean;
-    signature: string;
-  }>({
-    assetId: markerAsset?.id ?? '',
-    segments: draftSegments,
-    nodes: draftNodes,
-    hiddenRanges: draftHiddenRanges,
-    dirty: false,
-    signature: '',
-  });
 
   draftHiddenRef.current = draftHiddenRanges;
   draftNodesRef.current = draftNodes;
+  draftBoundariesRef.current = draftBoundaries;
+  boundarySnapRef.current = boundarySnap;
   previewEditedRef.current = previewEditedMode;
   markerAssetRef.current = markerAsset;
   dragOpRef.current = Boolean(dragOp);
-  onAutoSaveCuesRef.current = onAutoSaveCues;
-  onSaveCuesRef.current = onSaveCues;
-
-  const flushPendingMarkerSave = (snapshot = latestMarkerSnapshotRef.current) => {
-    if (!snapshot.dirty || !snapshot.assetId) return;
-    if (snapshot.signature && snapshot.signature === lastSentMarkerSignatureRef.current) return;
-    const saver = onAutoSaveCuesRef.current ?? onSaveCuesRef.current;
-    lastSentMarkerSignatureRef.current = snapshot.signature;
-    latestMarkerSnapshotRef.current = { ...snapshot, dirty: false };
-    setAutoSavingMarker(true);
-    setAutoSaveMarkerError(null);
-    void saver(snapshot.assetId, snapshot.segments, snapshot.nodes, snapshot.hiddenRanges)
-      .catch((err) => {
-        if (lastSentMarkerSignatureRef.current === snapshot.signature) {
-          lastSentMarkerSignatureRef.current = '';
-        }
-        setAutoSaveMarkerError((err as Error)?.message || 'No se pudo auto-guardar');
-      })
-      .finally(() => {
-        setAutoSavingMarker(false);
-      });
-  };
+  magnetToPlayheadRef.current = magnetToPlayhead;
 
   useEffect(() => {
     if (!markerAsset) return;
@@ -649,15 +688,14 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     const assetChanged = lastLoadedMarkerAssetIdRef.current !== markerAsset.id;
 
     if (assetChanged) {
-      if (latestMarkerSnapshotRef.current.dirty && latestMarkerSnapshotRef.current.assetId) {
-        flushPendingMarkerSave(latestMarkerSnapshotRef.current);
-      }
       lastLoadedMarkerAssetIdRef.current = markerAsset.id;
       lastSyncedCueStampRef.current = stamp;
       lastSentMarkerSignatureRef.current = '';
       setDraftSegments(entry?.segments ?? []);
       setDraftNodes(entry?.nodes ?? []);
       setDraftHiddenRanges(entry?.hiddenRanges ?? []);
+      setDraftBoundaries(entry?.boundaries ?? null);
+      setSelectedBoundaryIndex(1);
       setSelectedNodeId(entry?.nodes[0]?.id ?? '');
       setSelectedSegId(entry?.segments[0]?.id ?? '');
       setSelectedHiddenId(entry?.hiddenRanges?.[0]?.id ?? '');
@@ -669,7 +707,6 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
       playheadRef.current = 0;
       prevPlayheadRef.current = 0;
       lastTriggeredNodeIdRef.current = null;
-      setAutoSaveMarkerError(null);
       return;
     }
 
@@ -679,6 +716,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
       setDraftSegments(entry?.segments ?? []);
       setDraftNodes(entry?.nodes ?? []);
       setDraftHiddenRanges(entry?.hiddenRanges ?? []);
+      setDraftBoundaries(entry?.boundaries ?? null);
     }
   }, [markerAsset?.id, state.cues]);
 
@@ -686,39 +724,8 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     if (subTab !== 'marker') {
       setMarkerPlaying(false);
       setActiveBreakState(null);
-      if (latestMarkerSnapshotRef.current.dirty) {
-        flushPendingMarkerSave(latestMarkerSnapshotRef.current);
-      }
     }
   }, [subTab]);
-
-  useEffect(() => {
-    const handleBeforeUnload = () => {
-      const snap = latestMarkerSnapshotRef.current;
-      if (!snap.dirty || !snap.assetId) return;
-      try {
-        void fetch(`/api/cues/${encodeURIComponent(snap.assetId)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            segments: snap.segments,
-            nodes: snap.nodes,
-            hiddenRanges: snap.hiddenRanges,
-          }),
-          keepalive: true,
-        });
-      } catch {
-        // ignore keepalive failure on unload
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      if (latestMarkerSnapshotRef.current.dirty) {
-        flushPendingMarkerSave(latestMarkerSnapshotRef.current);
-      }
-    };
-  }, []);
 
   const [markerVideoError, setMarkerVideoError] = useState<string | null>(null);
   const playPromiseRef = useRef<Promise<void> | null>(null);
@@ -789,7 +796,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
   // Attach direct MP4 or hls.js stream onto Step 2 preview player
   useEffect(() => {
     const vid = markerVideoRef.current;
-    const url = markerAsset?.mediaUrl;
+    const url = assetSrc(markerAsset);
     if (subTab !== 'marker' || !vid || !url) return;
 
     if (!isM3u8Src(url)) {
@@ -883,6 +890,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     }
 
     setMarkerPlaying(false);
+    cutPreviewUntilRef.current = null;
     if (vid && asset?.mediaUrl) {
       safePauseVideo(vid);
     }
@@ -945,12 +953,15 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
         // Check if playback crossed any Ad Break / Slate node
         const sortedNodes = [...draftNodesRef.current].sort((a, b) => a.atSec - b.atSec);
-        const crossedNode = sortedNodes.find(
-          (n) =>
-            n.atSec > prevPlayheadRef.current &&
-            n.atSec <= nextSec &&
-            lastTriggeredNodeIdRef.current !== n.id
-        );
+        const crossedNode =
+          cutPreviewUntilRef.current === null
+            ? sortedNodes.find(
+                (n) =>
+                  n.atSec > prevPlayheadRef.current &&
+                  n.atSec <= nextSec &&
+                  lastTriggeredNodeIdRef.current !== n.id
+              )
+            : undefined;
         if (crossedNode) {
           playheadRef.current = crossedNode.atSec;
           prevPlayheadRef.current = crossedNode.atSec;
@@ -981,6 +992,19 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
         return;
       }
 
+      if (cutPreviewUntilRef.current !== null && nextSec >= cutPreviewUntilRef.current) {
+        cutPreviewUntilRef.current = null;
+        playheadRef.current = nextSec;
+        prevPlayheadRef.current = nextSec;
+        setPlayheadSec(nextSec);
+        setMarkerPlaying(false);
+        if (vid && asset.mediaUrl) {
+          suppressNextPauseSyncRef.current = true;
+          safePauseVideo(vid);
+        }
+        return;
+      }
+
       if (lastTriggeredNodeIdRef.current) {
         const lastNode = draftNodesRef.current.find((n) => n.id === lastTriggeredNodeIdRef.current);
         if (!lastNode || nextSec - lastNode.atSec > 1) {
@@ -999,6 +1023,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
   const seekMarker = (targetSec: number) => {
     const asset = markerAssetRef.current;
     if (!asset) return;
+    cutPreviewUntilRef.current = null;
     const clamped = roundSec(Math.max(0, Math.min(asset.durationSec, targetSec)));
     playheadRef.current = clamped;
     prevPlayheadRef.current = clamped;
@@ -1028,6 +1053,113 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     const target = roundSec(baseSec + deltaFrames * frameDur);
     seekMarker(target);
   };
+
+  // --- Editor de fronteras inline: la misma línea de tiempo del marcador ---
+  const applyPartition = (nextBounds: number[], labels?: VirtualSegment[]) => {
+    const asset = markerAssetRef.current;
+    if (!asset) return;
+    const normalized = normalizeBoundaries(nextBounds, asset.durationSec);
+    setDraftBoundaries(normalized);
+    setDraftSegments((prev) => segmentsFromBoundaries(normalized, labels ?? prev));
+    // Los nodos anclados a una frontera se mueven con ella: el corte y el
+    // material insertado nunca se separan.
+    setDraftNodes((prev) => syncAnchoredNodes(prev, normalized));
+    setSelectedBoundaryIndex((index) => Math.max(1, Math.min(normalized.length - 2, index)));
+  };
+
+  const createPartition = () => {
+    const asset = markerAssetRef.current;
+    if (!asset) return;
+    const duration = roundMs(asset.durationSec);
+    const fromSegments = boundariesFromSegments(draftSegments, duration);
+    const segmentOuts = [...draftSegments]
+      .sort((a, b) => a.inSec - b.inSec)
+      .map((segment) => segment.outSec)
+      .filter((value) => value > 0.002 && value < duration - 0.002);
+    const next = fromSegments ?? normalizeBoundaries([0, ...segmentOuts, duration], duration);
+    setDraftBoundaries(next);
+    setDraftSegments(segmentsFromBoundaries(next, draftSegments));
+    setSelectedBoundaryIndex(1);
+    setSelectedMarkerKind('none');
+  };
+
+  const commitBoundary = (index: number, rawValue: number, snapOverride?: boolean) => {
+    const asset = markerAssetRef.current;
+    const current = draftBoundariesRef.current;
+    if (!asset || !current || index <= 0 || index >= current.length - 1) return;
+    const next = moveBoundary(current, index, rawValue, {
+      grid: asset.segmentDurationSec,
+      snap: snapOverride ?? boundarySnapRef.current,
+    });
+    applyPartition(next);
+    seekMarker(next[index]);
+  };
+
+  const changeDivisionCount = (count: number) => {
+    const asset = markerAssetRef.current;
+    const current = draftBoundariesRef.current;
+    if (!asset || !current) return;
+    applyPartition(resizePartition(current, count));
+  };
+
+  const alignAllBoundaries = () => {
+    const asset = markerAssetRef.current;
+    const current = draftBoundariesRef.current;
+    if (!asset || !current) return;
+    applyPartition(alignBoundariesToGrid(current, asset.segmentDurationSec));
+  };
+
+  const revertPartition = () => {
+    if (!markerAsset) return;
+    const saved = state.cues[markerAsset.id];
+    setDraftBoundaries(saved?.boundaries ?? null);
+    setDraftSegments(saved?.segments ?? []);
+    setSelectedBoundaryIndex(1);
+  };
+
+  const savePartition = async () => {
+    const asset = markerAssetRef.current;
+    const bounds = draftBoundariesRef.current;
+    if (!asset || !bounds) return;
+    setPartitionSaving(true);
+    try {
+      lastSentMarkerSignatureRef.current = draftSignature;
+      await onSaveCues(asset.id, draftSegments, draftNodes, draftHiddenRanges, bounds);
+    } finally {
+      setPartitionSaving(false);
+    }
+  };
+
+  const previewCutAt = (value: number) => {
+    const asset = markerAssetRef.current;
+    if (!asset) return;
+    const from = Math.max(0, value - 2.5);
+    const until = Math.min(asset.durationSec, value + 2.5);
+    seekMarker(from);
+    cutPreviewUntilRef.current = until;
+    setMarkerPlaying(true);
+  };
+
+  const commitBoundaryInput = () => {
+    const current = draftBoundariesRef.current;
+    if (!current) return;
+    const parsed = Number(boundaryInput.replace(',', '.'));
+    const currentValue = current[selectedBoundaryIndex] ?? 0;
+    if (!Number.isFinite(parsed)) {
+      setBoundaryInput(roundMs(currentValue).toFixed(3));
+      return;
+    }
+    if (Math.abs(parsed - currentValue) < 0.0005) {
+      setBoundaryInput(roundMs(currentValue).toFixed(3));
+      return;
+    }
+    commitBoundary(selectedBoundaryIndex, parsed, false);
+  };
+
+  useEffect(() => {
+    const value = draftBoundaries?.[selectedBoundaryIndex];
+    setBoundaryInput(Number.isFinite(value) ? roundMs(value as number).toFixed(3) : '');
+  }, [draftBoundaries, selectedBoundaryIndex]);
 
   // Keyboard shortcuts in Step 2: ArrowLeft/ArrowRight (±1 frame), Shift+Arrow (±1s), Space (Play/Pause)
   useEffect(() => {
@@ -1082,26 +1214,66 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
       const deltaSec = roundSec(((e.clientX - dragOp.startX) / rect.width) * dur);
 
+      // Umbral del imán en segundos equivalente a ~8 px de la regla, acotado
+      // para que a zoom alto no pegue demasiado lejos.
+      const snapThresholdSec = Math.min(0.5, Math.max(0.02, (8 / rect.width) * dur));
+      const snapEdge = (value: number): number => {
+        if (!magnetToPlayheadRef.current) return value;
+        const ph = playheadRef.current;
+        return Math.abs(value - ph) <= snapThresholdSec ? roundSec(ph) : value;
+      };
+
       if (dragOp.kind === 'hidden') {
         setDraftHiddenRanges((prev) =>
           prev.map((h) => {
             if (h.id !== dragOp.id) return h;
             if (dragOp.mode === 'move') {
               const span = Math.max(0.05, dragOp.origEnd - dragOp.origStart);
-              const startSec = roundSec(Math.max(0, Math.min(dur - span, dragOp.origStart + deltaSec)));
+              let startSec = roundSec(Math.max(0, Math.min(dur - span, dragOp.origStart + deltaSec)));
+              if (magnetToPlayheadRef.current) {
+                const ph = playheadRef.current;
+                if (Math.abs(startSec - ph) <= snapThresholdSec) {
+                  startSec = roundSec(Math.max(0, Math.min(dur - span, ph)));
+                } else if (Math.abs(startSec + span - ph) <= snapThresholdSec) {
+                  startSec = roundSec(Math.max(0, Math.min(dur - span, ph - span)));
+                }
+              }
               return { ...h, startSec, endSec: roundSec(startSec + span) };
             }
             if (dragOp.mode === 'left') {
-              const startSec = roundSec(Math.max(0, Math.min(dragOp.origEnd - 0.05, dragOp.origStart + deltaSec)));
+              const startSec = roundSec(
+                Math.max(0, Math.min(dragOp.origEnd - 0.05, snapEdge(dragOp.origStart + deltaSec)))
+              );
               return { ...h, startSec };
             }
-            const endSec = roundSec(Math.max(dragOp.origStart + 0.05, Math.min(dur, dragOp.origEnd + deltaSec)));
+            const endSec = roundSec(
+              Math.max(dragOp.origStart + 0.05, Math.min(dur, snapEdge(dragOp.origEnd + deltaSec)))
+            );
             return { ...h, endSec };
           })
         );
       } else if (dragOp.kind === 'node') {
         const atSec = roundSec(Math.max(0.05, Math.min(Math.max(0.1, dur - 0.05), dragOp.origAt + deltaSec)));
         setDraftNodes((prev) => prev.map((n) => (n.id === dragOp.id ? { ...n, atSec } : n)));
+      } else if (dragOp.kind === 'boundary') {
+        const current = draftBoundariesRef.current;
+        if (!current) return;
+        const next = moveBoundary(current, dragOp.index, dragOp.origSec + deltaSec, {
+          grid: asset.segmentDurationSec,
+          snap: boundarySnapRef.current,
+        });
+        const value = next[dragOp.index];
+        if (value === current[dragOp.index]) return;
+        setDraftBoundaries(next);
+        setDraftSegments((prev) => segmentsFromBoundaries(next, prev));
+        setDraftNodes((prev) => syncAnchoredNodes(prev, next));
+        // El monitor sigue la frontera mientras se arrastra: se ve el frame exacto
+        // donde cortará. Se limita la frecuencia para no saturar el HLS.
+        const now = performance.now();
+        if (now - lastBoundarySeekRef.current > 150) {
+          lastBoundarySeekRef.current = now;
+          seekMarker(value);
+        }
       }
     };
 
@@ -1110,6 +1282,12 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
         setDraftHiddenRanges((prev) => [...prev].sort((a, b) => a.startSec - b.startSec));
       } else if (dragOp.kind === 'node') {
         setDraftNodes((prev) => [...prev].sort((a, b) => a.atSec - b.atSec));
+      } else if (dragOp.kind === 'boundary') {
+        const current = draftBoundariesRef.current;
+        if (current) {
+          setSelectedBoundaryIndex(dragOp.index);
+          seekMarker(current[dragOp.index]);
+        }
       }
       setDragOp(null);
     };
@@ -1710,12 +1888,14 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
     const savedSegs = saved?.segments ?? [];
     const savedNodes = saved?.nodes ?? [];
     const savedHidden = saved?.hiddenRanges ?? [];
+    const savedBounds = saved?.boundaries ?? null;
     return (
       JSON.stringify(draftSegments) !== JSON.stringify(savedSegs) ||
       JSON.stringify(draftNodes) !== JSON.stringify(savedNodes) ||
-      JSON.stringify(draftHiddenRanges) !== JSON.stringify(savedHidden)
+      JSON.stringify(draftHiddenRanges) !== JSON.stringify(savedHidden) ||
+      JSON.stringify(draftBoundaries) !== JSON.stringify(savedBounds)
     );
-  }, [markerAsset?.id, state.cues, draftSegments, draftNodes, draftHiddenRanges]);
+  }, [markerAsset?.id, state.cues, draftSegments, draftNodes, draftHiddenRanges, draftBoundaries]);
 
   const draftSignature = useMemo(
     () =>
@@ -1724,48 +1904,19 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
         segments: draftSegments,
         nodes: draftNodes,
         hiddenRanges: draftHiddenRanges,
+        boundaries: draftBoundaries,
       }),
-    [markerAsset?.id, draftSegments, draftNodes, draftHiddenRanges]
+    [markerAsset?.id, draftSegments, draftNodes, draftHiddenRanges, draftBoundaries]
   );
 
   // While switching assets, the drafts still belong to the previous clip for one render.
-  // Do not stamp them with the new asset id (that would save clip A's cuts into clip B),
-  // and let the asset-change effect below flush the previous snapshot untouched.
+  // Do not stamp them with the new asset id (that would save clip A's cuts into clip B).
   const markerAssetJustChanged = lastLoadedMarkerAssetIdRef.current !== (markerAsset?.id ?? '');
   const hasUnsavedMarkerChanges =
     !markerAssetJustChanged && isMarkerDirty && draftSignature !== lastSentMarkerSignatureRef.current;
   if (!markerAssetJustChanged) {
     isMarkerDirtyRef.current = hasUnsavedMarkerChanges;
-    latestMarkerSnapshotRef.current = {
-      assetId: markerAsset?.id ?? '',
-      segments: draftSegments,
-      nodes: draftNodes,
-      hiddenRanges: draftHiddenRanges,
-      dirty: hasUnsavedMarkerChanges,
-      signature: draftSignature,
-    };
   }
-
-  // Automatic debounced persistence whenever user adds, moves, resizes, edits, or deletes cuts/hidden ranges
-  useEffect(() => {
-    if (subTab !== 'marker' || !markerAsset || !hasUnsavedMarkerChanges || dragOp) return;
-    const targetAssetId = markerAsset.id;
-    const segs = draftSegments;
-    const nodes = draftNodes;
-    const hidden = draftHiddenRanges;
-    const sig = draftSignature;
-    const timer = window.setTimeout(() => {
-      flushPendingMarkerSave({
-        assetId: targetAssetId,
-        segments: segs,
-        nodes: nodes,
-        hiddenRanges: hidden,
-        dirty: true,
-        signature: sig,
-      });
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [subTab, markerAsset?.id, hasUnsavedMarkerChanges, dragOp, draftSignature]);
 
   const addQuickNode = (atOverrideSec?: number, nodeType: CueNode['type'] = 'ad_break') => {
     if (!markerAsset) return;
@@ -2154,36 +2305,17 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
           )}
           {subTab === 'marker' && markerAsset && (
             <>
-              <span
-                className={`rounded px-2 py-1 font-mono text-[11px] font-semibold ${
-                  autoSaveMarkerError
-                    ? 'bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-300 border border-red-400/70'
-                    : autoSavingMarker
-                      ? 'bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-400/70'
-                      : hasUnsavedMarkerChanges
-                        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-400/70'
-                        : 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-400/50'
-                }`}
-                title={autoSaveMarkerError ?? undefined}
-              >
-                {autoSaveMarkerError
-                  ? 'Error al guardar'
-                  : autoSavingMarker
-                    ? 'Guardando...'
-                    : hasUnsavedMarkerChanges
-                      ? 'Pendiente de guardar'
-                      : 'Guardado automático ✓'}
-              </span>
+              {hasUnsavedMarkerChanges && (
+                <span className="rounded px-2 py-1 font-mono text-[11px] font-semibold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-400/70">
+                  Cambios sin guardar
+                </span>
+              )}
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => {
                   lastSentMarkerSignatureRef.current = draftSignature;
-                  latestMarkerSnapshotRef.current = {
-                    ...latestMarkerSnapshotRef.current,
-                    dirty: false,
-                  };
-                  void onSaveCues(markerAsset.id, draftSegments, draftNodes, draftHiddenRanges);
+                  void onSaveCues(markerAsset.id, draftSegments, draftNodes, draftHiddenRanges, draftBoundaries ?? undefined);
                 }}
                 className="rounded bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap"
               >
@@ -2195,11 +2327,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                 onClick={async () => {
                   if (hasUnsavedMarkerChanges) {
                     lastSentMarkerSignatureRef.current = draftSignature;
-                    latestMarkerSnapshotRef.current = {
-                      ...latestMarkerSnapshotRef.current,
-                      dirty: false,
-                    };
-                    await onSaveCues(markerAsset.id, draftSegments, draftNodes, draftHiddenRanges);
+                    await onSaveCues(markerAsset.id, draftSegments, draftNodes, draftHiddenRanges, draftBoundaries ?? undefined);
                   }
                   onGoNextStep();
                 }}
@@ -3231,7 +3359,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       ) : selectedAsset.mediaUrl ? (
                         <HlsSmartVideo
                           key={`${selectedAsset.id}:${selectedAsset.mediaUrl}`}
-                          src={selectedAsset.mediaUrl}
+                          src={assetSrc(selectedAsset)}
                           className="h-full w-full object-contain bg-black"
                         />
                       ) : (
@@ -4112,7 +4240,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                         ) : selectedAsset.mediaUrl ? (
                           <HlsSmartVideo
                             key={`${selectedAsset.id}:${selectedAsset.mediaUrl}`}
-                            src={selectedAsset.mediaUrl}
+                            src={assetSrc(selectedAsset)}
                             className="h-full w-full object-cover"
                           />
                         ) : (
@@ -4181,6 +4309,34 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
         const markerFps = markerAsset.fps > 0 && Number.isFinite(markerAsset.fps) ? markerAsset.fps : 30;
         const exactPlayhead = roundSec(playheadSec);
         const frameNum = Math.round(exactPlayhead * markerFps);
+        // Tiempo restante del clip en la vista final: lo que queda por delante del
+        // cabezal descontando los tramos ocultos (y sumando los nodos, igual que
+        // el total editado). Se recalcula mientras se arrastra u oculta material.
+        const mergedHiddenForPlayhead = mergeHiddenRanges(markerAsset.durationSec, draftHiddenRanges);
+        const hiddenBeforePlayhead = mergedHiddenForPlayhead.reduce(
+          (acc, h) => (exactPlayhead <= h.startSec ? acc : acc + Math.max(0, Math.min(exactPlayhead, h.endSec) - h.startSec)),
+          0
+        );
+        const breaksBeforePlayhead = draftNodes.reduce(
+          (acc, n) =>
+            n.atSec < exactPlayhead && !mergedHiddenForPlayhead.some((h) => n.atSec > h.startSec && n.atSec < h.endSec)
+              ? acc + Math.max(0, n.durationSec)
+              : acc,
+          0
+        );
+        const remainingEditedSec = Math.max(
+          0,
+          roundSec(
+            hiddenStats.totalProgramSpanSec -
+              Math.max(0, exactPlayhead - hiddenBeforePlayhead) -
+              breaksBeforePlayhead
+          )
+        );
+        // Frames realmente vistos en la vista final hasta el cabezal (ocultos
+        // descontados, nodos sumados): el contador de frames del clip completo
+        // no sirve cuando se oculta material.
+        const visibleElapsedSec = Math.max(0, roundSec(hiddenStats.totalProgramSpanSec - remainingEditedSec));
+        const visibleFrameNum = Math.round(visibleElapsedSec * markerFps);
         const playheadInsideHidden = draftHiddenRanges.find(
           (h) => playheadSec >= h.startSec && playheadSec < h.endSec
         );
@@ -4253,7 +4409,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
         );
 
         return (
-          <div className="flex-1 min-h-0 flex flex-col gap-2 lg:grid lg:grid-cols-12 lg:grid-rows-[minmax(0,10fr)_minmax(0,10fr)] lg:gap-2 lg:overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col gap-2 lg:grid lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto] lg:gap-2 lg:overflow-hidden">
             {/* Top Split: Player (right) + Segments/Inspector card (left) */}
             <div className="grid grid-cols-1 gap-2 min-h-0 lg:contents">
               {/* Left: Real-Time Preview Player + Exact Pause Marking Controls */}
@@ -4292,7 +4448,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
                 <div className="p-2.5 space-y-2 flex-1 min-h-0 overflow-y-auto flex flex-col justify-between bg-[#0B0E14] text-slate-100">
                   {/* Video / Black / Slate Monitor Stage */}
-                  <div className="relative aspect-video max-h-[200px] xl:max-h-[240px] w-full mx-auto shrink-0 overflow-hidden rounded-[3px] border border-slate-700 bg-black">
+                  <div className="relative aspect-video max-h-[200px] w-full mx-auto shrink-0 overflow-hidden rounded-[3px] border border-slate-700 bg-black lg:aspect-auto lg:max-h-none lg:min-h-0 lg:flex-1">
                     {markerAsset.mediaMissing ? (
                       <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#1B1216] p-4 text-center">
                         <AlertTriangle className="h-7 w-7 text-red-400" />
@@ -4559,9 +4715,32 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       <div className="text-xs font-bold text-emerald-300">
                         {formatTimecode(exactPlayhead, markerFps)}{' '}
                         <span className="text-slate-400 font-normal">/ {formatDuration(markerAsset.durationSec)}</span>
+                        {Math.abs(hiddenStats.totalProgramSpanSec - markerAsset.durationSec) >= 0.05 && (
+                          <span
+                            className="ml-2 rounded bg-[#2E8B57] px-1.5 py-0.5 text-[11px] font-semibold text-white"
+                            title="Duración final con los cambios actuales (tramos ocultos y nodos), en vivo"
+                          >
+                            Final: {formatTimecodeMs(hiddenStats.totalProgramSpanSec)} (
+                            {hiddenStats.totalProgramSpanSec < markerAsset.durationSec ? '-' : '+'}
+                            {formatSecCompact(Math.abs(hiddenStats.totalProgramSpanSec - markerAsset.durationSec))})
+                          </span>
+                        )}
+                        {hiddenStats.isEdited && (
+                          <span
+                            className="ml-1 rounded bg-slate-700 px-1.5 py-0.5 text-[11px] font-semibold text-slate-100"
+                            title="Tiempo que queda por delante del cabezal en la vista final (descontando lo oculto)"
+                          >
+                            Queda: {formatTimecodeMs(remainingEditedSec)}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[10px] text-slate-400">
-                        {exactPlayhead.toFixed(3)}s · Frame #{frameNum} @ {markerFps}fps
+                        {exactPlayhead.toFixed(2)}s · Frame #{frameNum} @ {markerFps}fps
+                        {hiddenStats.isEdited && (
+                          <span className="ml-1 font-semibold text-emerald-600 dark:text-emerald-400">
+                            · visible #{visibleFrameNum} ({visibleElapsedSec.toFixed(2)}s)
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -4754,6 +4933,23 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       >
                         <ChevronsRight className="h-3.5 w-3.5" />
                       </button>
+                      <span className="mx-0.5 h-4 w-px bg-rose-400/50" />
+                      <button
+                        type="button"
+                        onClick={() => setMagnetToPlayhead((v) => !v)}
+                        title={
+                          magnetToPlayhead
+                            ? 'Imán activo: al arrastrar un tramo oculto cerca de la línea roja, se pega a la pausa'
+                            : 'Imán desactivado (pulsa para pegar los tramos ocultos a la línea roja)'
+                        }
+                        className={`rounded-[2px] p-1 ${
+                          magnetToPlayhead
+                            ? 'bg-rose-600 text-white'
+                            : 'text-rose-600 dark:text-rose-300 hover:bg-rose-200/70 dark:hover:bg-rose-900/70'
+                        }`}
+                      >
+                        <Magnet className="h-3.5 w-3.5" />
+                      </button>
                     </div>
 
                     <div className="inline-flex items-center rounded-[3px] border border-slate-400/60 dark:border-[#263244] bg-white dark:bg-[#0B0F16] p-0.5 text-[10px] font-mono">
@@ -4775,6 +4971,194 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {draftBoundaries ? (() => {
+                  const grid = normalizeGrid(markerAsset.segmentDurationSec);
+                  const internalBounds = draftBoundaries.slice(1, -1);
+                  const offGrid = internalBounds.filter((value) => !isOnGrid(value, grid));
+                  const bakedList = state.cues[markerAsset.id]?.baked ?? [];
+                  const bakedCount = offGrid.filter((value) =>
+                    bakedList.some((baked) => Math.abs(baked - value) <= 0.02)
+                  ).length;
+                  const freshOff = offGrid.length - bakedCount;
+                  const boundaryValue = draftBoundaries[selectedBoundaryIndex] ?? 0;
+                  const boundarySelected =
+                    selectedBoundaryIndex > 0 && selectedBoundaryIndex < draftBoundaries.length - 1;
+                  const savedBounds = state.cues[markerAsset.id]?.boundaries ?? null;
+                  const partitionDirty =
+                    JSON.stringify(draftBoundaries) !== JSON.stringify(savedBounds) ||
+                    JSON.stringify(draftSegments) !== JSON.stringify(state.cues[markerAsset.id]?.segments ?? []);
+                  const actionBtn =
+                    'rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono hover:bg-slate-100 disabled:opacity-40 dark:border-[#2C384D] dark:bg-[#131924] dark:hover:bg-[#1A2230]';
+                  return (
+                    <div className="shrink-0 flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-emerald-300/80 bg-emerald-50 px-2 py-1 text-[10px] text-slate-700 dark:border-emerald-900/60 dark:bg-emerald-950/25 dark:text-slate-200">
+                      <span className="inline-flex items-center gap-1 font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                        <Brackets className="h-3 w-3" />
+                        Fronteras
+                      </span>
+                      <span className="font-mono text-slate-500 dark:text-slate-400">
+                        {draftBoundaries.length - 1} seg · {draftBoundaries.length - 2} corte(s)
+                      </span>
+                      <label className="flex items-center gap-1">
+                        <span className="text-slate-500 dark:text-slate-400">Divisiones</span>
+                        <select
+                          value={draftBoundaries.length - 1}
+                          onChange={(event) => changeDivisionCount(Number(event.target.value))}
+                          className="rounded border border-slate-300 bg-white px-1 py-0.5 font-mono dark:border-[#2C384D] dark:bg-[#131924]"
+                        >
+                          {Array.from(
+                            { length: Math.max(12, draftBoundaries.length - 1) },
+                            (_, i) => i + 1
+                          ).map((count) => (
+                            <option key={count} value={count}>
+                              {count}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={boundarySnap}
+                          onChange={(event) => setBoundarySnap(event.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>Imán {grid}s</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={alignAllBoundaries}
+                        title="Lleva todas las fronteras internas a la rejilla de segmentos"
+                        className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-semibold hover:bg-slate-100 dark:border-[#2C384D] dark:bg-[#131924] dark:hover:bg-[#1A2230]"
+                      >
+                        Alinear todo
+                      </button>
+                      <span className="mx-0.5 h-3 w-px bg-slate-300 dark:bg-[#2C384D]" />
+                      <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
+                        F{selectedBoundaryIndex}
+                      </span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min={0}
+                        max={markerAsset.durationSec}
+                        value={boundaryInput}
+                        onChange={(event) => setBoundaryInput(event.target.value)}
+                        onBlur={commitBoundaryInput}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            commitBoundaryInput();
+                          }
+                        }}
+                        disabled={!boundarySelected}
+                        className="w-20 rounded border border-slate-300 bg-white px-1 py-0.5 font-mono dark:border-[#2C384D] dark:bg-[#0B0F16]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!boundarySelected}
+                        onClick={() => commitBoundary(selectedBoundaryIndex, boundaryValue - 1 / markerFps, false)}
+                        className={actionBtn}
+                      >
+                        −1f
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!boundarySelected}
+                        onClick={() => commitBoundary(selectedBoundaryIndex, boundaryValue + 1 / markerFps, false)}
+                        className={actionBtn}
+                      >
+                        +1f
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!boundarySelected}
+                        onClick={() => commitBoundary(selectedBoundaryIndex, snapToGrid(boundaryValue, grid), true)}
+                        className={actionBtn}
+                      >
+                        → {grid}s
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!boundarySelected}
+                        onClick={() => previewCutAt(boundaryValue)}
+                        title="Reproduce ±2.5 s alrededor de esta frontera para ver el corte en movimiento"
+                        className="inline-flex items-center gap-1 rounded border border-blue-400/70 bg-blue-600/15 px-1.5 py-0.5 font-semibold text-blue-700 hover:bg-blue-600/25 disabled:opacity-40 dark:text-blue-300"
+                      >
+                        <Play className="h-3 w-3" />
+                        Ver corte
+                      </button>
+                      {freshOff > 0 ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
+                          <AlertTriangle className="h-3 w-3" />
+                          {freshOff} fuera de rejilla
+                        </span>
+                      ) : (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${
+                            bakedCount > 0
+                              ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                              : 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          <Check className="h-3 w-3" />
+                          {bakedCount > 0 ? `${bakedCount} horneada(s)` : 'todo en frontera'}
+                        </span>
+                      )}
+                      {markerAssetUsage > 0 && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300"
+                          title="Al guardar, la duración de los programas que usan este clip se recalcula desde las fronteras. Los frames ocultos se descuentan y los nodos/tandas se suman."
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          usado por {markerAssetUsage} programa(s)
+                        </span>
+                      )}
+                      <span className="ml-auto flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={revertPartition}
+                          disabled={!partitionDirty}
+                          title="Descarta los cambios de fronteras y vuelve a la partición guardada"
+                          className={actionBtn}
+                        >
+                          <RotateCcw className="mr-0.5 inline h-3 w-3" />
+                          Revertir
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void savePartition()}
+                          disabled={partitionSaving || !partitionDirty}
+                          className="inline-flex items-center gap-1 rounded bg-[#2E8B57] px-2 py-0.5 font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
+                        >
+                          <Save className="h-3 w-3" />
+                          {partitionSaving ? 'Guardando…' : 'Guardar partición'}
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })() : (
+                  <div className="shrink-0 flex flex-wrap items-center gap-2 border-b border-slate-300 bg-[#E8EDF4] px-2 py-1 text-[10px] text-slate-600 dark:border-[#232D3E] dark:bg-[#161D28] dark:text-slate-300">
+                    <span className="inline-flex items-center gap-1 font-bold uppercase tracking-wider">
+                      <Brackets className="h-3 w-3" />
+                      Fronteras
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Sin partición: los segmentos actuales no forman una partición exacta.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={createPartition}
+                      title="Convierte este clip a partición por fronteras a partir de sus segmentos"
+                      className="rounded border border-emerald-500/60 bg-emerald-600/15 px-2 py-0.5 font-bold text-emerald-700 hover:bg-emerald-600/25 dark:text-emerald-300"
+                    >
+                      Capitular este clip
+                    </button>
+                    <span className="ml-auto text-slate-400 dark:text-slate-500">
+                      Clic en una frontera para fijar el monitor en ese corte.
+                    </span>
+                  </div>
+                )}
 
                 {segmentOverlaps.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-2 py-1 text-[11px] dark:border-amber-800 dark:bg-amber-950/30">
@@ -4801,7 +5185,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
                 <div className="bg-[#0E131B] px-2 py-1.5 flex-1 min-h-0 flex flex-col gap-1.5 select-none">
                   {/* Unified Zoomable Timeline Track Coordinate Surface */}
-                  <div ref={timelineScrollRef} className="w-full flex-1 min-h-[190px] overflow-x-auto overflow-y-hidden pb-0.5">
+                  <div ref={timelineScrollRef} className="w-full flex-1 min-h-[122px] overflow-x-auto overflow-y-hidden pb-0.5">
                     <div
                       ref={markerTimelineRef}
                       style={{ width: `${timelineZoom * 100}%` }}
@@ -4873,6 +5257,11 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       {draftNodes.map((node, i) => {
                         const leftPct = Math.min(96, Math.max(4, (node.atSec / markerAsset.durationSec) * 100));
                         const isSel = selectedMarkerKind === 'node' && selectedNode?.id === node.id;
+                        const anchored =
+                          node.boundaryIndex != null &&
+                          draftBoundaries != null &&
+                          draftBoundaries[node.boundaryIndex] != null;
+                        const fadeMs = normalizeFadeMs(node.fadeMs);
                         return (
                           <div
                             key={node.id}
@@ -4880,6 +5269,18 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               e.stopPropagation();
                               setSelectedMarkerKind('node');
                               setSelectedNodeId(node.id);
+                              if (anchored && draftBoundaries) {
+                                // Anclado: arrastrar mueve la frontera (y con
+                                // ella el nodo), no lo despega del capítulo.
+                                setMarkerPlaying(false);
+                                setDragOp({
+                                  kind: 'boundary',
+                                  index: node.boundaryIndex as number,
+                                  startX: e.clientX,
+                                  origSec: draftBoundaries[node.boundaryIndex as number],
+                                });
+                                return;
+                              }
                               setDragOp({
                                 kind: 'node',
                                 id: node.id,
@@ -4888,7 +5289,11 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               });
                             }}
                             style={{ left: `${leftPct}%` }}
-                            title="Arrastra horizontalmente para reubicar este corte"
+                            title={
+                              anchored
+                                ? `Anclado a la frontera F${node.boundaryIndex}: arrastra para mover el corte`
+                                : 'Arrastra horizontalmente para reubicar este corte'
+                            }
                             className={`-translate-x-1/2 absolute top-1 inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap shadow cursor-grab active:cursor-grabbing ${
                               node.type === 'ad_break'
                                 ? 'bg-amber-500 text-slate-950'
@@ -4899,6 +5304,15 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                             <span>
                               N{i + 1} @ {formatTimecode(node.atSec, markerFps)} ({node.durationSec}s)
                             </span>
+                            {anchored && <Lock className="h-2.5 w-2.5 opacity-80" />}
+                            {fadeMs > 0 && (
+                              <span
+                                className="rounded bg-slate-950/70 px-1 font-mono text-[9px] text-white"
+                                title={`Fundido a negro ${(fadeMs / 1000).toFixed(2)}s`}
+                              >
+                                ◐ {(fadeMs / 1000).toFixed(2)}s
+                              </span>
+                            )}
                           </div>
                         );
                       })}
@@ -4908,7 +5322,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                     <div
                       onPointerDown={() => setSelectedMarkerKind('none')}
                       title="Clip maestro fijo e intacto: clic en un segmento o tramo para seleccionarlo; clic en el fondo para deseleccionar"
-                      className="relative flex-1 min-h-[84px] w-full rounded border border-blue-400/60 bg-[#2F5597] overflow-hidden"
+                      className="relative h-[50px] shrink-0 w-full rounded border border-blue-400/60 bg-[#2F5597] overflow-hidden"
                     >
                       {/* Fixed Full-Width Master Clip Header */}
                       <div className="relative z-10 flex items-center justify-between bg-[#25447A]/95 px-2.5 py-0.5 text-[10px] font-semibold text-white border-b border-blue-300/30">
@@ -4962,7 +5376,71 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                         );
                       })}
 
-                      {/* Interactive hidden ranges: drag to move, drag either edge to resize */}
+                      {/* Fronteras de capítulo: arrastrarlas mueve el corte y el monitor sigue el punto exacto */}
+                      {draftBoundaries?.map((value, index) => {
+                        if (index === 0 || index === draftBoundaries.length - 1) return null;
+                        const grid = normalizeGrid(markerAsset.segmentDurationSec);
+                        const leftPct = Math.min(
+                          100,
+                          Math.max(0, (value / Math.max(1, markerAsset.durationSec)) * 100)
+                        );
+                        const aligned = isOnGrid(value, grid);
+                        const bakedHere =
+                          !aligned &&
+                          (state.cues[markerAsset.id]?.baked ?? []).some(
+                            (baked) => Math.abs(baked - value) <= 0.02
+                          );
+                        const isSel = selectedBoundaryIndex === index;
+                        const color = isSel
+                          ? 'bg-blue-400'
+                          : aligned
+                            ? 'bg-emerald-400'
+                            : bakedHere
+                              ? 'bg-violet-400'
+                              : 'bg-amber-400';
+                        return (
+                          <div
+                            key={`boundary-${index}`}
+                            style={{ left: `${leftPct}%` }}
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setMarkerPlaying(false);
+                              if (markerVideoRef.current) safePauseVideo(markerVideoRef.current);
+                              setSelectedMarkerKind('none');
+                              setSelectedBoundaryIndex(index);
+                              seekMarker(value);
+                              setDragOp({
+                                kind: 'boundary',
+                                index,
+                                startX: e.clientX,
+                                origSec: value,
+                              });
+                            }}
+                            title={`Frontera F${index} en ${value.toFixed(3)}s (${formatTimecode(
+                              value,
+                              markerFps
+                            )}). Arrastra para mover el corte; la salida del capítulo anterior y la entrada del siguiente se mueven juntas.`}
+                            className="group absolute top-0 bottom-0 z-30 w-3 -translate-x-1/2 cursor-col-resize touch-none"
+                          >
+                            <div
+                              className={`mx-auto h-full w-0.5 ${color} ${
+                                isSel ? 'shadow-[0_0_8px_rgba(96,165,250,0.95)]' : ''
+                              }`}
+                            />
+                            <div
+                              className={`absolute left-1/2 top-0 h-3 w-3 -translate-x-1/2 rotate-45 rounded-[1px] border border-white shadow dark:border-[#0B0F16] ${color}`}
+                            />
+                            <span
+                              className={`pointer-events-none absolute left-1/2 top-3.5 -translate-x-1/2 whitespace-nowrap rounded bg-slate-950/90 px-1 py-0.5 font-mono text-[9px] text-white ${
+                                isSel ? '' : 'hidden group-hover:block'
+                              }`}
+                            >
+                              F{index} · {formatTimecode(value, markerFps)}
+                            </span>
+                          </div>
+                        );
+                      })}
                       {draftHiddenRanges.map((h) => {
                         const leftPct = (h.startSec / markerAsset.durationSec) * 100;
                         const widthPct = Math.max(
@@ -5030,7 +5508,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                   {/* Summary Strip */}
                   <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     <div className="text-[10px] text-slate-400">
-                      Regla o tirador rojo: mueve el cabezal · clic en un segmento o tramo del maestro para seleccionar · clic en el fondo o la regla para deseleccionar · bloque rojo: arrastra o tira de sus bordes · ←/→ ±1f.
+                      Regla o tirador rojo: mueve el cabezal · frontera (diamante): arrástrala para mover el corte y el monitor lo sigue · clic en un segmento o tramo del maestro para seleccionar · bloque rojo: arrastra o tira de sus bordes · ←/→ ±1f.
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold tabular-nums">
                       <span className="rounded bg-slate-700 px-2 py-0.5 text-slate-200" title={`${markerAsset.durationSec}s`}>
@@ -5060,6 +5538,17 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
               {markerPanelTab === 'list' ? (
               <div className="lg:col-span-5 lg:col-start-1 lg:row-start-1 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
                 {markerPanelTabs}
+
+                {(state.cues[markerAsset?.id ?? '']?.boundaries?.length ?? 0) > 0 && (
+                  <div className="flex items-center gap-2 border-b border-emerald-300 bg-emerald-50 px-3 py-1.5 text-[11px] text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+                    <Brackets className="h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1">
+                      Este clip usa <strong>partición por fronteras</strong>: arrastra las fronteras en la
+                      línea de tiempo de arriba para mover un corte y verlo en el monitor. Aquí solo se ven
+                      nodos y tramos ocultos.
+                    </span>
+                  </div>
+                )}
 
                 <div className="flex-1 min-h-0 divide-y divide-slate-200 dark:divide-[#1B2433] bg-white dark:bg-[#0B0F16] overflow-y-auto">
                   {combinedTimelineItems.length === 0 ? (
@@ -5422,6 +5911,14 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                     </div>
                   ) : selectedMarkerKind === 'node' && selectedNode ? (
                     <div className="space-y-3">
+                      {(() => {
+                        const anchoredAt =
+                          selectedNode.boundaryIndex != null && draftBoundaries
+                            ? draftBoundaries[selectedNode.boundaryIndex]
+                            : null;
+                        const isAnchored = anchoredAt != null;
+                        return (
+                          <>
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-slate-800 dark:text-slate-200">
                           Marca ({formatTimecode(selectedNode.atSec, markerFps)}):
@@ -5429,6 +5926,8 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
+                            disabled={isAnchored}
+                            title={isAnchored ? 'Anclado a una frontera: se mueve con ella' : undefined}
                             onClick={() => {
                               const val = roundSec(
                                 Math.max(0.04, Math.min(markerAsset.durationSec - 0.04, exactPlayhead))
@@ -5439,7 +5938,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                   .sort((a, b) => a.atSec - b.atSec)
                               );
                             }}
-                            className="rounded bg-amber-500 hover:bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950"
+                            className="rounded bg-amber-500 hover:bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950 disabled:opacity-40"
                           >
                             Fijar en Pausa
                           </button>
@@ -5448,6 +5947,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                             step="0.001"
                             min={0.04}
                             max={markerAsset.durationSec - 0.04}
+                            disabled={isAnchored}
                             value={selectedNode.atSec}
                             onChange={(e) => {
                               const val = roundSec(Number(e.target.value) || 0.04);
@@ -5455,10 +5955,92 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                 prev.map((n) => (n.id === selectedNode.id ? { ...n, atSec: val } : n))
                               );
                             }}
-                            className="w-28 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 text-right font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums"
+                            className="w-28 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 text-right font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums disabled:opacity-50"
                           />
                         </div>
                       </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <span
+                          className="font-semibold text-slate-800 dark:text-slate-200"
+                          title="Un nodo anclado se mueve con la frontera del capítulo: el corte y el material nunca se separan"
+                        >
+                          Ancla:
+                        </span>
+                        <select
+                          value={selectedNode.boundaryIndex ?? ''}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            if (raw === '') {
+                              setDraftNodes((prev) =>
+                                prev.map((n) => {
+                                  if (n.id !== selectedNode.id) return n;
+                                  const { boundaryIndex: _drop, ...rest } = n;
+                                  return rest;
+                                })
+                              );
+                              return;
+                            }
+                            const index = Number(raw);
+                            const target = draftBoundaries?.[index];
+                            if (target == null) return;
+                            setDraftNodes((prev) =>
+                              prev.map((n) =>
+                                n.id === selectedNode.id
+                                  ? { ...n, boundaryIndex: index, atSec: roundMs(target) }
+                                  : n
+                              )
+                            );
+                          }}
+                          className="w-48 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 text-slate-900 dark:text-slate-100"
+                        >
+                          <option value="">Libre (posición propia)</option>
+                          {(draftBoundaries ?? []).slice(1, -1).map((value, idx) => (
+                            <option key={idx} value={idx + 1}>
+                              Frontera F{idx + 1} · {value.toFixed(2)}s
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {isAnchored && (
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                          Anclado a F{selectedNode.boundaryIndex} ({anchoredAt!.toFixed(2)}s). Al arrastrar
+                          la frontera, este corte se mueve con ella.
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          Fundido a negro:
+                        </span>
+                        <select
+                          value={normalizeFadeMs(selectedNode.fadeMs)}
+                          onChange={(e) => {
+                            const fadeMs = normalizeFadeMs(Number(e.target.value));
+                            setDraftNodes((prev) =>
+                              prev.map((n) =>
+                                n.id === selectedNode.id
+                                  ? { ...n, fadeMs: fadeMs > 0 ? fadeMs : undefined }
+                                  : n
+                              )
+                            );
+                          }}
+                          className="w-48 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1 font-medium text-slate-900 dark:text-slate-100"
+                        >
+                          {FADE_OPTIONS_MS.map((ms) => (
+                            <option key={ms} value={ms}>
+                              {ms === 0 ? 'Corte duro' : `${(ms / 1000).toFixed(2)} s`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                        El dip va al grupo contiguo de interrupciones: una entrada y una salida. Si este
+                        bloque queda pegado a otro, no hay fundido entre ellos.
+                      </p>
+                          </>
+                        );
+                      })()}
 
                       <div className="flex items-center justify-between gap-3">
                         <span className="font-semibold text-slate-800 dark:text-slate-200">Tipo de Nodo:</span>
@@ -5811,7 +6393,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                   ) : metaAsset?.mediaUrl ? (
                     <HlsSmartVideo
                       key={`${metaAsset.id}:${metaAsset.mediaUrl}`}
-                      src={metaAsset.mediaUrl}
+                      src={assetSrc(metaAsset)}
                       className="h-full w-full bg-black object-contain"
                     />
                   ) : metaAsset ? (
@@ -6108,6 +6690,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
           </div>
         </div>
       )}
+
     </div>
   );
 };

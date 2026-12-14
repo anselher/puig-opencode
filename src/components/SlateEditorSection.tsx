@@ -127,8 +127,9 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
   const [bgObjectUrl, setBgObjectUrl] = useState<string | null>(null);
   // null = modo edición; slug = modo player reproduciendo ese slate.
   const [playerSlug, setPlayerSlug] = useState<string | null>(null);
-  // Slate elegido para la tanda limpia que reciben los proveedores.
+  // Slate legacy de la tanda (proveedores) y slate neutro del player oficial.
   const [tandaSlug, setTandaSlug] = useState<string | null>(null);
+  const [playerSlateSlug, setPlayerSlateSlug] = useState<string | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -172,15 +173,34 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
     void loadSlates();
     playoutApi
       .getPlantaConfig()
-      .then((c) => setTandaSlug(c.tandaSlateSlug))
+      .then((c) => {
+        setTandaSlug(c.tandaSlateSlug);
+        setPlayerSlateSlug(c.playerSlateSlug);
+      })
       .catch(() => {});
   }, []);
 
   const chooseTandaSlate = async (slug: string | null) => {
     try {
-      const c = await playoutApi.savePlantaConfig(slug);
+      const c = await playoutApi.savePlantaConfig({ tandaSlateSlug: slug });
       setTandaSlug(c.tandaSlateSlug);
+      setPlayerSlateSlug(c.playerSlateSlug);
       onNotify?.(slug ? `Slate de la tanda: ${slug}` : 'Tanda sin slate asignado');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const choosePlayerSlate = async (slug: string | null) => {
+    try {
+      const c = await playoutApi.savePlantaConfig({ playerSlateSlug: slug });
+      setTandaSlug(c.tandaSlateSlug);
+      setPlayerSlateSlug(c.playerSlateSlug);
+      onNotify?.(
+        slug
+          ? `Slate del player: ${slug} (sin contador grabado)`
+          : 'Player sin slate propio: usa el de la tanda'
+      );
     } catch (err) {
       setError((err as Error).message);
     }
@@ -353,6 +373,9 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
       <div className="flex flex-wrap items-center gap-2 rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131924] px-3 py-2">
         <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">Editor de Slates</span>
         <span className="text-slate-300 dark:text-slate-600">|</span>
+        <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+          Tanda = proveedores · Player = neutro, el contador lo dibuja el player
+        </span>
         <input
           type="text"
           value={draft.name}
@@ -412,6 +435,16 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
         >
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <MonitorPlay className="h-3.5 w-3.5" />}
           {busy ? 'Generando…' : 'Generar Slate'}
+        </button>
+        <button
+          type="button"
+          disabled={importing}
+          onClick={() => hlsInputRef.current?.click()}
+          title="Sube un HLS ya renderizado externamente (index.m3u8 + segmentos)"
+          className="inline-flex items-center gap-1.5 rounded-[3px] border border-slate-400 dark:border-[#3A4354] px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A] disabled:opacity-50"
+        >
+          {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+          {importing ? 'Subiendo…' : 'Subir HLS externo'}
         </button>
       </div>
 
@@ -875,7 +908,7 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
                 {s.slug} · {s.durationSec}s · {s.segmentCount} segs
               </div>
               <div className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">{s.playlistUrl}</div>
-              <div className="mt-1 flex items-center gap-1">
+              <div className="mt-1 flex flex-wrap items-center gap-1">
                 <button
                   type="button"
                   disabled={s.segmentCount === 0}
@@ -895,14 +928,20 @@ export default function SlateEditorSection({ onNotify }: { onNotify?: (msg: stri
                 >
                   <Star className="h-3 w-3" /> {tandaSlug === s.slug ? 'En la tanda' : 'Usar en la tanda'}
                 </button>
+                <button
+                  type="button"
+                  disabled={s.segmentCount === 0}
+                  onClick={() => void choosePlayerSlate(playerSlateSlug === s.slug ? null : s.slug)}
+                  title="Slate neutro del player oficial; el contador lo dibuja el player"
+                  className={`inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[10px] font-semibold disabled:opacity-40 ${
+                    playerSlateSlug === s.slug
+                      ? 'border-emerald-500 bg-emerald-500 text-emerald-950'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  <Star className="h-3 w-3" /> {playerSlateSlug === s.slug ? 'En el player' : 'Usar en el player'}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setPlayerSlug(s.slug)}
-                className="mt-1 inline-flex items-center gap-1 rounded-[3px] border border-slate-400 dark:border-[#2C384D] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F293A]"
-              >
-                <Play className="h-3 w-3" /> Ver
-              </button>
             </div>
           ))}
           {slates.length === 0 && (

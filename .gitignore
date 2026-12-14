@@ -15,3 +15,6 @@ lab/*.tmp
 
 # Segmentos HLS generados por el presegmentador; se reconstruyen desde el master
 vod-lab/*/hls/*.ts
+
+# Exportaciones locales de conversación (no son código)
+conversaciones*

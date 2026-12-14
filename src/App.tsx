@@ -220,7 +220,7 @@ export default function App() {
     if (activeScreen !== 'monitor') return;
     const t = window.setInterval(() => {
       void loadWorkspace();
-    }, 20000);
+    }, 60000);
     return () => window.clearInterval(t);
   }, [activeScreen, loadWorkspace]);
 
@@ -380,37 +380,17 @@ export default function App() {
       'Perfil normalizado y pre-segmentación HLS del catálogo en curso.'
     );
 
-  const cueSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
-
   const handleSaveCues = (
     assetId: string,
     segments: VirtualSegment[],
     nodes: CueNode[],
-    hiddenRanges: HiddenRange[] = []
+    hiddenRanges: HiddenRange[] = [],
+    boundaries?: number[]
   ) =>
     runAction(
-      () => playoutApi.saveCues(assetId, segments, nodes, hiddenRanges),
+      () => playoutApi.saveCues(assetId, segments, nodes, hiddenRanges, boundaries),
       'Nodos, segmentos y tramos ocultos guardados en lab/cues.json.'
     );
-
-  const handleAutoSaveCues = useCallback(
-    (
-      assetId: string,
-      segments: VirtualSegment[],
-      nodes: CueNode[],
-      hiddenRanges: HiddenRange[] = []
-    ): Promise<void> => {
-      const nextTask = cueSaveQueueRef.current
-        .catch(() => {})
-        .then(async () => {
-          const updated = await playoutApi.saveCues(assetId, segments, nodes, hiddenRanges);
-          setWorkspace(updated);
-        });
-      cueSaveQueueRef.current = nextTask;
-      return nextTask;
-    },
-    []
-  );
 
   const handleSaveProgram = async (
     program: ProgramContainer,
@@ -556,24 +536,24 @@ export default function App() {
     {
       groupLabel: '1. Catálogo y Medios',
       items: [
-        { id: 'ingest', label: 'Paso 1: Ingesta y Metadatos', icon: FolderPlus },
+        { id: 'ingest', label: 'Ingesta y Metadatos', icon: FolderPlus },
         { id: 'library', label: 'Videoteca Indexada', icon: Film },
-        { id: 'marker', label: 'Paso 2: Marcador Clip Largo', icon: Scissors },
+        { id: 'marker', label: 'Marcador Clip Largo', icon: Scissors },
       ],
     },
     {
       groupLabel: '2. Programas y Publicidad',
       items: [
-        { id: 'pods', label: 'Paso 3: Ventanas Avail', icon: Tv },
-        { id: 'programs', label: 'Paso 4: Programa y SCTE-35', icon: Layers },
+        { id: 'pods', label: 'Ventanas Avail', icon: Tv },
+        { id: 'programs', label: 'Programa y SCTE-35', icon: Layers },
         { id: 'campaigns', label: 'Conector Ad y Triggers', icon: Radio },
       ],
     },
     {
       groupLabel: '3. Parrilla y Aire',
       items: [
-        { id: 'grid', label: 'Paso 5: Parrilla Horaria', icon: CalendarClock },
-        { id: 'monitor', label: 'Paso 6: Monitor .m3u8 y Cola', icon: Tv },
+        { id: 'grid', label: 'Parrilla Horaria', icon: CalendarClock },
+        { id: 'monitor', label: 'Monitor .m3u8 y Cola', icon: Tv },
         { id: 'contingency', label: 'Contingencia / Loop', icon: ShieldAlert },
       ],
     },
@@ -974,7 +954,6 @@ export default function App() {
                   onRenameAsset={handleRenameAsset}
                   onNormalizeProfile={handleNormalizeProfile}
                   onSaveCues={handleSaveCues}
-                  onAutoSaveCues={handleAutoSaveCues}
                   busy={busy}
                 />
               )}
@@ -1017,6 +996,7 @@ export default function App() {
                   onChangeSubTab={(tab) => setActiveScreen(tab)}
                   onSaveSettings={handleSaveSettings}
                   onRenameProject={handleRenameProject}
+                  onSaveAdConnector={handleSaveAdConnector}
                   onNormalizeProfile={handleNormalizeProfile}
                   onCreateCheckpoint={handleCreateCheckpoint}
                   onRestoreBackup={handleRestoreBackup}

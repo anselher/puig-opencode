@@ -363,27 +363,51 @@ export async function renderPlantaSlate(input: unknown): Promise<SlateSummary & 
 const PLANTA_CONFIG_PATH = path.join(WORKSPACE_ROOT, 'lab', 'planta-config.json');
 
 export interface PlantaConfig {
+  /** Slate legacy de la playlist limpia / proveedores (puede llevar contador grabado). */
   tandaSlateSlug: string | null;
+  /** Slate del player oficial: neutro, el contador lo dibuja el player. */
+  playerSlateSlug: string | null;
+}
+
+function normalizeSlateSlug(raw: unknown): string | null {
+  const slug = raw ? String(raw).trim() : '';
+  return slug && /^[a-z0-9-]+$/.test(slug) ? slug : null;
 }
 
 export function readPlantaConfig(): PlantaConfig {
   try {
-    const raw = JSON.parse(fs.readFileSync(PLANTA_CONFIG_PATH, 'utf-8')) as { tandaSlateSlug?: unknown };
-    const slug = raw.tandaSlateSlug ? String(raw.tandaSlateSlug) : null;
-    return { tandaSlateSlug: slug && /^[a-z0-9-]+$/.test(slug) ? slug : null };
+    const raw = JSON.parse(fs.readFileSync(PLANTA_CONFIG_PATH, 'utf-8')) as {
+      tandaSlateSlug?: unknown;
+      playerSlateSlug?: unknown;
+    };
+    return {
+      tandaSlateSlug: normalizeSlateSlug(raw.tandaSlateSlug),
+      playerSlateSlug: normalizeSlateSlug(raw.playerSlateSlug),
+    };
   } catch {
-    return { tandaSlateSlug: null };
+    return { tandaSlateSlug: null, playerSlateSlug: null };
   }
 }
 
 export function savePlantaConfig(input: unknown): PlantaConfig {
-  const raw = (input ?? {}) as { tandaSlateSlug?: unknown };
-  const slug = String(raw.tandaSlateSlug ?? '').trim();
-  if (slug && !/^[a-z0-9-]+$/.test(slug)) throw new Error('Slug de slate inválido.');
-  if (slug && !fs.existsSync(path.join(PLANTA_CONT_DIR, slug, 'index.m3u8'))) {
-    throw new Error(`El slate "${slug}" no existe en planta/cont.`);
+  const raw = (input ?? {}) as { tandaSlateSlug?: unknown; playerSlateSlug?: unknown };
+  const current = readPlantaConfig();
+  const hasTanda = Object.prototype.hasOwnProperty.call(raw, 'tandaSlateSlug');
+  const hasPlayer = Object.prototype.hasOwnProperty.call(raw, 'playerSlateSlug');
+  const check = (value: unknown) => {
+    const text = value ? String(value).trim() : '';
+    if (text && !/^[a-z0-9-]+$/.test(text)) throw new Error('Slug de slate inválido.');
+  };
+  if (hasTanda) check(raw.tandaSlateSlug);
+  if (hasPlayer) check(raw.playerSlateSlug);
+  const tanda = hasTanda ? normalizeSlateSlug(raw.tandaSlateSlug) : current.tandaSlateSlug;
+  const player = hasPlayer ? normalizeSlateSlug(raw.playerSlateSlug) : current.playerSlateSlug;
+  for (const slug of [tanda, player]) {
+    if (slug && !fs.existsSync(path.join(PLANTA_CONT_DIR, slug, 'index.m3u8'))) {
+      throw new Error(`El slate "${slug}" no existe en planta/cont.`);
+    }
   }
-  const cfg: PlantaConfig = { tandaSlateSlug: slug || null };
+  const cfg: PlantaConfig = { tandaSlateSlug: tanda, playerSlateSlug: player };
   fs.mkdirSync(path.dirname(PLANTA_CONFIG_PATH), { recursive: true });
   fs.writeFileSync(PLANTA_CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
   return cfg;

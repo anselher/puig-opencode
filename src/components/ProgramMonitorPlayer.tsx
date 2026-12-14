@@ -72,12 +72,36 @@ function resolveMediaUrl(asset?: MediaAsset): string | null {
   if (!asset) return null;
   const candidates = [asset.mediaUrl, asset.hlsPlaylistUrl, asset.externalMediaUrl];
   for (const candidate of candidates) {
-    if (candidate && (/^https?:\/\//i.test(candidate) || candidate.startsWith('/'))) {
-      return candidate;
+    if (!candidate) continue;
+    if (/^https?:\/\//i.test(candidate) || candidate.startsWith('/')) {
+      return toPlayableSrc(candidate);
     }
   }
-  if (asset.filePath && /^https?:\/\//i.test(asset.filePath)) return asset.filePath;
+  if (asset.filePath && /^https?:\/\//i.test(asset.filePath)) return toPlayableSrc(asset.filePath);
   return null;
+}
+
+/**
+ * El motor de PUIG lee la videoteca desde disco, pero el navegador no puede
+ * pedir el HLS de :9000 desde otro origen. Se reescribe al proxy de PUIG
+ * (/api/vod-hls/<slug>/<archivo>), que sirve el mismo material desde disco y
+ * sigue funcionando aunque el servidor :9000 esté apagado.
+ */
+function toPlayableSrc(raw: string): string {
+  if (raw.startsWith('/')) return raw;
+  try {
+    const u = new URL(raw, window.location.href);
+    if (u.port === '9000') {
+      // La carpeta física, no el slug amigable del asset (pueden diferir tras
+      // una revinculación).
+      const parts = u.pathname.split('/').filter(Boolean);
+      return `/api/vod-hls/${encodeURIComponent(parts[0])}/index.m3u8`;
+    }
+    if (u.origin === window.location.origin) return u.pathname + u.search;
+    return raw;
+  } catch {
+    return raw;
+  }
 }
 
 function blockStateLabel(block: ExpandedBlock): string | null {

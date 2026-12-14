@@ -147,6 +147,21 @@ export interface CueNode {
   note?: string;
   /** Default state for future occurrences. undefined/true = active. */
   enabledByDefault?: boolean;
+  /**
+   * Fundido a negro (dip to black) alrededor de esta interrupción, en ms de
+   * rampa: ese tiempo para llegar a negro antes del corte y el mismo para
+   * recuperar imagen después. El material no se atenúa, entra y sale en negro.
+   * 0/undefined = corte duro. Se emite una sola vez por grupo contiguo: dos
+   * bloques pegados comparten una entrada y una salida, nunca un dip en medio.
+   */
+  fadeMs?: number;
+  /**
+   * Ancla el nodo a la frontera `boundaries[boundaryIndex]` de la partición del
+   * clip. Cuando existe, `atSec` se deriva de la frontera: mover la frontera
+   * mueve el nodo y el corte no se desincroniza. El índice 0 y el último (los
+   * extremos del clip) no se usan como ancla.
+   */
+  boundaryIndex?: number;
 }
 
 export interface HiddenRange {
@@ -161,6 +176,16 @@ export interface VodCueEntry {
   segments: VirtualSegment[];
   nodes: CueNode[];
   hiddenRanges?: HiddenRange[];
+  /**
+   * Fronteras de la partición del clip (N+1 valores). Cuando existe, es la
+   * fuente de verdad de la capitulación y `segments` debe ser su derivación.
+   */
+  boundaries?: number[];
+  /**
+   * Fronteras aceptadas fuera de la rejilla de segmentos. Se hornean una vez
+   * (re-encode del borde) y luego salen de caché; no se vuelven a pedir.
+   */
+  baked?: number[];
   updatedAt: string;
 }
 
@@ -182,6 +207,16 @@ export interface ProgramSlotItem {
   scteEventId?: string;
   /** Set when this explicit pod/slate block was created from a cue node on a segment boundary. */
   sourceNodeId?: string;
+  /** Clip del que sale `sourceNodeId`; permite resolver la tanda actual del nodo. */
+  sourceAssetId?: string;
+  /**
+   * Fundido a negro (dip to black) en las puntas de este bloque, en ms de
+   * rampa (tiempo para llegar a negro y el mismo para recuperar imagen).
+   * Si dos bloques de interrupción quedan pegados (p. ej. tanda SCTE ON seguida
+   * de imagen de planta SCTE OFF) forman un solo grupo: una entrada y una
+   * salida, sin dip entre ellos.
+   */
+  fadeMs?: number;
   /** Per-appearance node on/off overrides. key = CueNode.id; false = disabled for this program occurrence. */
   nodeStates?: Record<string, boolean>;
 }
@@ -263,6 +298,8 @@ export interface AdPod {
   exactLock?: boolean;
   autoPadSlate?: boolean;
   scte35: AdPodScte35;
+  /** Endpoint de decisión propio de esta ventana (módulo externo). */
+  decisionUrl?: string;
   updatedAt: string;
 }
 
@@ -300,6 +337,8 @@ export interface AdAvailTemplate {
   exactLock?: boolean;
   autoPadSlate?: boolean;
   scte35: AdPodScte35;
+  /** Endpoint de decisión propio de esta ventana. Si falta, usa el del conector. */
+  decisionUrl?: string;
   updatedAt: string;
 }
 
@@ -324,7 +363,14 @@ export interface ExternalAdSpotResponse {
   title: string;
   mediaUrl: string;
   durationSec: number;
+  inSec?: number;
   creativeUpid?: string;
+  campaignId?: string;
+  decisionId?: string;
+  role?: string;
+  /** 'hosted' = media propia; 'vast' = tag externo (Google Ads, etc.). */
+  kind?: 'hosted' | 'vast';
+  vastTagUrl?: string;
 }
 
 export interface ExternalAdDecisionResult {
@@ -434,9 +480,22 @@ export interface PlayoutQueueItem {
     eventId?: string;
     upid?: string;
     availSec?: number;
+    /**
+     * Pool/ventana al que pertenece la pausa. Es el `podId` del programa o el
+     * `availId`; el player lo usa para pedir anuncios del pool correcto.
+     */
+    poolId?: string;
   };
   trimmed?: boolean;
   assetArchived?: boolean;
+  /**
+   * Bloque de interrupción que originó este ítem (nodo del clip o ítem del
+   * programa). Solo lo llevan los bloques que cortan contenido; sirve para
+   * agrupar interrupciones contiguas y calcular un único dip por grupo.
+   */
+  blockId?: string;
+  /** Fundido a negro configurado para ese bloque, en ms totales. */
+  fadeMs?: number;
 }
 
 export interface CompiledSchedule {
@@ -447,6 +506,30 @@ export interface CompiledSchedule {
   validGrid: boolean;
   issues: GridValidationIssue[];
   queue: PlayoutQueueItem[];
+  /** Dips a negro derivados de los bloques de interrupción. */
+  transitions?: PlayoutTransition[];
+  /** Grupos contiguos de interrupción detectados en la cola (diagnóstico). */
+  interruptClusters?: InterruptCluster[];
+}
+
+/** Un grupo contiguo de bloques de interrupción: una entrada y una salida. */
+export interface InterruptCluster {
+  startSecOfDay: number;
+  endSecOfDay: number;
+  /** Duración del dip en ms, tomada del bloque que la configure más larga. */
+  fadeMs: number;
+  blockIds: string[];
+}
+
+/**
+ * Rampa de fundido que el player aplica sobre el video. `atSecOfDay` es el
+ * instante del corte: las rampas de salida y entrada se centran en él.
+ */
+export interface PlayoutTransition {
+  atSecOfDay: number;
+  fadeMs: number;
+  dir: 'to_black' | 'from_black';
+  blockIds: string[];
 }
 
 export interface LoopItem {
@@ -488,12 +571,165 @@ export interface LiveNowState {
   updatedAt: string;
 }
 
+/** Programa al aire tal como lo consume el player público. */
+export interface OnAirProgram {
+  id: string;
+  title: string;
+  category: string;
+  rating: ContentRating;
+  startClock: string;
+  endClock: string;
+  startSecOfDay: number;
+  endSecOfDay: number;
+  /** ISO de inicio/fin para que el player interpole sin depender del reloj del cliente. */
+  startsAtIso: string;
+  endsAtIso: string;
+  elapsedSec: number;
+  remainingSec: number;
+}
+
+/** Pausa vigente o la próxima, delimitada por CUE-OUT / CUE-IN. */
+export interface OnAirBreak {
+  active: boolean;
+  startsInSec: number | null;
+  durationSec: number | null;
+  elapsedSec: number | null;
+  remainingSec: number | null;
+  startsAtIso: string | null;
+  endsAtIso: string | null;
+  eventId: string | null;
+  poolId: string | null;
+  upid: string | null;
+}
+
+/** Spot decidido para la pausa. En Fase 1 siempre vacío salvo caché externa. */
+export interface OnAirAdSpot {
+  spotId: string;
+  title: string;
+  mediaUrl: string;
+  durationSec: number;
+  /** Punto de entrada dentro del clip (recorte por la izquierda). */
+  inSec?: number;
+  creativeUpid?: string;
+  campaignId?: string;
+  decisionId?: string;
+  role?: string;
+  /** 'hosted' = media propia; 'vast' = tag externo que el player resuelve. */
+  kind?: 'hosted' | 'vast';
+  vastTagUrl?: string;
+}
+
+/**
+ * Estado que sirve `GET /api/onair`. Se calcula desde el estado ya compilado,
+ * sin escribir archivos ni construir manifiestos HLS.
+ */
+export interface OnAirState {
+  channel: string;
+  mode: 'linear' | 'break' | 'contingency_loop' | 'off_air';
+  hlsUrl: string;
+  nowIso: string;
+  clock: string;
+  program: OnAirProgram | null;
+  nextProgram: { title: string; startClock: string; startSecOfDay: number } | null;
+  break: OnAirBreak;
+  ads: OnAirAdSpot[];
+  /**
+   * Cómo avanza la barra amarilla de la pausa en el player:
+   * `per_clip` reinicia en cada anuncio (comportamiento histórico) y
+   * `per_break` la extiende uniforme a toda la tanda.
+   */
+  adProgressMode?: 'per_clip' | 'per_break';
+  /**
+   * Rampas de fundido a negro cercanas al instante de la consulta. El player
+   * las usa para dibujar el velo con su propio reloj de video, sin depender de
+   * `break.active` ni del instante exacto del sondeo.
+   */
+  transitions?: OnAirTransition[];
+  /**
+   * Nodo de continuidad al aire (relleno de parrilla, sin tanda). Sirve para
+   * que el player pueda sustituir el slate negro del feed por una tarjeta de
+   * marca cuando el operador lo pide en los ajustes.
+   */
+  continuity?: OnAirContinuity | null;
+  /** Cómo avanza la rotación de spots. `feed` = reloj del video (histórico). */
+  adClockMode?: AdClockMode;
+  /** Qué hacer cuando hls.js reporta un error fatal en un creativo. */
+  adRecovery?: AdRecoveryMode;
+  /** Segundos sin avance del video antes de recargar el spot. 0 = desactivado. */
+  adStallWatchdogSec?: number;
+  /** Muestra el panel de diagnóstico de la tanda (también con `?debug=ads`). */
+  adDebug?: boolean;
+  /** Qué se muestra en un nodo de continuidad: feed, tarjeta de marca o cuenta atrás. */
+  continuityMode?: ContinuityMode;
+  updatedAt: string;
+}
+
+export type AdClockMode = 'feed' | 'spot';
+export type AdRecoveryMode = 'none' | 'retry' | 'skip';
+export type ContinuityMode = 'feed' | 'brand' | 'countdown';
+
+/** Nodo de continuidad (slate de relleno) que está al aire en este instante. */
+export interface OnAirContinuity {
+  active: boolean;
+  title: string;
+  startsAtIso: string;
+  endsAtIso: string;
+  remainingSec: number;
+}
+
+/** Fundido a negro visto por el player, con instantes absolutos. */
+export interface OnAirTransition {
+  /** Instante del corte (negro completo en `to_black`, inicio de la subida en `from_black`). */
+  atIso: string;
+  fadeMs: number;
+  dir: 'to_black' | 'from_black';
+  blockIds?: string[];
+}
+
+/** Entrada de la EPG en JSON (misma fuente que epg.xml). */
+export interface EpgJsonEntry {
+  programId: string;
+  dateIso: string;
+  title: string;
+  category: string;
+  rating: ContentRating;
+  startClock: string;
+  endClock: string;
+  startSecOfDay: number;
+  endSecOfDay: number;
+  startsAtIso: string;
+  endsAtIso: string;
+}
+
+export interface EpgJson {
+  channelId: string;
+  displayName: string;
+  language: string;
+  timezone: string;
+  updatedAt: string;
+  programs: EpgJsonEntry[];
+}
+
 export interface MetadataConfig {
   channelName: string;
   channelSlug: string;
   internalBaseName?: string;
   channelTimezone?: string;
   showServerClock?: boolean;
+  /** Barra de progreso de la pausa en el player: por clip o toda la tanda. */
+  adProgressMode?: 'per_clip' | 'per_break';
+  /** Reloj que avanza la rotación de spots. `feed` = histórico. */
+  adClockMode?: AdClockMode;
+  /** Recuperación ante errores del creativo. `none` = histórico. */
+  adRecovery?: AdRecoveryMode;
+  /** Watchdog de video congelado, en segundos. `0` = desactivado. */
+  adStallWatchdogSec?: number;
+  /** Diagnóstico visible de la tanda en el player. */
+  adDebug?: boolean;
+  /** Qué mostrar en un nodo de continuidad sin tanda. */
+  continuityMode?: ContinuityMode;
+  /** Fundido a negro sugerido para tandas nuevas, en ms. `0` = sin fundido. */
+  adBreakFadeDefaultMs?: number;
   enforceFiveMinBoundaries: boolean;
   preventOverlaps?: boolean;
   autoFillGapsWithSlate?: boolean;
@@ -530,6 +766,13 @@ export interface ServerSystemStats {
   ramUsedMb: number;
   ramTotalMb: number;
   uptimeSec: number;
+  /** Actividad real de ffmpeg; no confundir con reintentos de red del HLS. */
+  encoder?: {
+    active: number;
+    queued: number;
+    inFlight: number;
+    at: number;
+  };
 }
 
 export interface TechnicalProfileIssue {
@@ -655,4 +898,36 @@ export interface PlantaSlateSummary {
   segmentCount: number;
   playlistUrl: string;
   updatedAt: string;
+}
+
+/** Un clip tal como está posicionado en la tanda (editor o módulo). */
+export interface AdPoolSyncItem {
+  id: string;
+  title: string;
+  durationSec: number;
+}
+
+/** Comparación del orden del editor con el pool del módulo de publicidad. */
+export interface AdPoolSyncEntry {
+  id: string;
+  name: string;
+  /** El pool existe en el módulo. */
+  found: boolean;
+  mode: 'ordered' | 'rotation' | null;
+  /** Mismo orden, mismo número de clips y sin huecos en ambos lados. */
+  synced: boolean;
+  expected: AdPoolSyncItem[];
+  module: AdPoolSyncItem[];
+  /** Clips del editor que el módulo aún no tiene (falta importar el bundle). */
+  missingInModule: string[];
+  /** Clips que el módulo conserva y ya no están en el editor. */
+  extraInModule: string[];
+  syncedAt: string | null;
+}
+
+export interface AdPoolSyncStatus {
+  reachable: boolean;
+  reason?: string;
+  at: string;
+  pools: AdPoolSyncEntry[];
 }

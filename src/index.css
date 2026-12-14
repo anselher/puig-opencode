@@ -111,3 +111,64 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   border-radius: 3px;
 }
 
+
+/* ==== Estática de TV antigua (pantalla sin programación) ==== */
+.tv-static {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: #05070a;
+  pointer-events: none;
+}
+.tv-static__noise {
+  position: absolute;
+  inset: -60%;
+  background-image: url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 240px 240px;
+  opacity: 0.55;
+  animation: tv-static-jitter 0.35s steps(6) infinite;
+  mix-blend-mode: screen;
+}
+.tv-static__bands {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.06) 0px,
+    rgba(255, 255, 255, 0.06) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  animation: tv-static-roll 6s linear infinite;
+}
+.tv-static__flicker {
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  opacity: 0.04;
+  animation: tv-static-flicker 0.12s steps(2) infinite;
+}
+.tv-static__vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 40%, rgba(0, 0, 0, 0.78) 100%);
+}
+@keyframes tv-static-jitter {
+  0% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-3%, 2%, 0); }
+  40% { transform: translate3d(2%, -3%, 0); }
+  60% { transform: translate3d(-2%, -2%, 0); }
+  80% { transform: translate3d(3%, 1%, 0); }
+  100% { transform: translate3d(0, 0, 0); }
+}
+@keyframes tv-static-roll {
+  from { background-position-y: 0; }
+  to { background-position-y: 24px; }
+}
+@keyframes tv-static-flicker {
+  0% { opacity: 0.02; }
+  100% { opacity: 0.07; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tv-static__noise, .tv-static__bands, .tv-static__flicker { animation: none; }
+}

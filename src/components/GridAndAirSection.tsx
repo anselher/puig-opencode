@@ -31,6 +31,7 @@ import { getChannelClockParts } from '../utils/channelClock';
 import { formatDuration } from '../utils/formatters';
 import { BroadcastThumbnail } from './BroadcastThumbnail';
 import { ProgramMonitorModal } from './ProgramMonitorModal';
+import { TvStatic } from './TvStatic';
 
 interface GridSaveOptions {
   date?: string;
@@ -420,7 +421,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   // Qué feed se ve en el reproductor del monitor: el normal (con comerciales) o
   // el limpio que reciben los proveedores (slate en vez de spots).
-  const [feedMode, setFeedMode] = useState<'normal' | 'clean'>('normal');
+  const [feedMode, setFeedMode] = useState<'normal' | 'clean' | 'player'>('player');
   const [vuLevel, setVuLevel] = useState(14);
   const hlsVideoRef = useRef<HTMLVideoElement | null>(null);
   const hlsInstanceRef = useRef<Hls | null>(null);
@@ -430,12 +431,62 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   // El manifiesto vivo avanza cada segDur: se pide aparte del workspace para que
   // el fragmento .m3u8 se refresque solo aunque no haya ninguna accion del usuario.
   const [manifestPreview, setManifestPreview] = useState<string>(state.hlsManifestPreview);
+  const [encoderStatus, setEncoderStatus] = useState<{
+    active: number;
+    queued: number;
+    inFlight: number;
+    at: number;
+  } | null>(null);
+
+  // Fuera de aire no se pide HLS: el monitor queda en negro estático. El feed
+  // nativo sigue disponible para proveedores, pero el monitor no lo reproduce.
+  const monitorClock = getChannelClockParts(
+    state.metadataConfig.channelTimezone || 'UTC',
+    nowTick
+  );
+  const monitorHasItem = state.schedule.queue.some(
+    (item) =>
+      monitorClock.secOfDay >= item.startSecOfDay &&
+      monitorClock.secOfDay < item.endSecOfDay
+  );
+  const monitorOffAir = !state.loop.active && !monitorHasItem;
 
   useEffect(() => {
+    if (subTab !== 'monitor') return;
     let cancelled = false;
+    const loadEncoder = async () => {
+      try {
+        const res = await fetch('/api/system/stats', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { encoder?: typeof encoderStatus };
+        if (!cancelled) setEncoderStatus(data.encoder ?? null);
+      } catch {
+        // sin red: se conserva el último estado
+      }
+    };
+    void loadEncoder();
+    const timer = window.setInterval(loadEncoder, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [subTab]);
+
+  useEffect(() => {
+    if (monitorOffAir) {
+      setManifestPreview('');
+      return;
+    }
+    let cancelled = false;
+    const previewPath =
+      feedMode === 'clean'
+        ? '/api/hls/live-clean.m3u8'
+        : feedMode === 'player'
+          ? '/api/hls/live-player.m3u8'
+          : '/api/hls/live.m3u8';
     const loadPreview = async () => {
       try {
-        const res = await fetch('/api/hls/live.m3u8', { cache: 'no-store' });
+        const res = await fetch(previewPath, { cache: 'no-store' });
         if (!res.ok) return;
         const text = await res.text();
         if (!cancelled) setManifestPreview(text);
@@ -449,7 +500,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [feedMode, monitorOffAir]);
 
   useEffect(() => {
     const t = window.setInterval(() => {
@@ -459,20 +510,46 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
     return () => window.clearInterval(t);
   }, []);
 
+  // El aviso de red no debe quedarse pegado si el video ya avanza. Si el video
+  // se detiene, el timeupdate deja de limpiarlo y el aviso vuelve a ser visible.
   useEffect(() => {
-    if (subTab !== 'monitor') {
+    const video = hlsVideoRef.current;
+    if (!video) return;
+    const clearWhenPlaying = () => {
+      if (!video.paused && video.readyState >= 3) {
+        setHlsStatus('playing');
+        setHlsError(null);
+      }
+    };
+    video.addEventListener('timeupdate', clearWhenPlaying);
+    video.addEventListener('playing', clearWhenPlaying);
+    return () => {
+      video.removeEventListener('timeupdate', clearWhenPlaying);
+      video.removeEventListener('playing', clearWhenPlaying);
+    };
+  }, [subTab, feedMode]);
+
+  useEffect(() => {
+    if (subTab !== 'monitor' || monitorOffAir) {
       if (hlsInstanceRef.current) {
         hlsInstanceRef.current.destroy();
         hlsInstanceRef.current = null;
       }
       setHlsStatus('idle');
+      setHlsError(null);
       return;
     }
 
     const videoEl = hlsVideoRef.current;
     if (!videoEl) return;
 
-    const streamUrl = `${feedMode === 'clean' ? '/api/hls/live-clean.m3u8' : '/api/hls/live.m3u8'}?v=${encodeURIComponent(
+    const streamUrl = `${
+      feedMode === 'clean'
+        ? '/api/hls/live-clean.m3u8'
+        : feedMode === 'player'
+          ? '/api/hls/live-player.m3u8'
+          : '/api/hls/live.m3u8'
+    }?v=${encodeURIComponent(
       `${feedMode}-${state.schedule.compiledAt}-${state.loop.active ? 'loop' : 'lin'}-${state.metadataConfig.channelTimezone || ''}-${hlsRetryNonce}`
     )}`;
 
@@ -509,7 +586,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          setHlsError('Cargando segmentos FFmpeg HLS...');
+          setHlsError('Reconectando HLS...');
           hls.startLoad();
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           hls.recoverMediaError();
@@ -540,6 +617,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   }, [
     subTab,
     feedMode,
+    monitorOffAir,
     state.schedule.compiledAt,
     state.loop.active,
     state.metadataConfig.channelTimezone,
@@ -1198,7 +1276,10 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   const nextBoundaryMin = Math.ceil((liveMinOfDay + 0.1) / 30) * 30;
   const fullHlsUrl = `${window.location.origin}/api/hls/live.m3u8`;
   const fullCleanUrl = `${window.location.origin}/api/hls/live-clean.m3u8`;
+  const fullPlayerFeedUrl = `${window.location.origin}/api/hls/live-player.m3u8`;
+  const fullPlayerPageUrl = `${window.location.origin}/`;
   const fullEpgUrl = `${window.location.origin}/api/hls/epg.xml`;
+  const fullEpgJsonUrl = `${window.location.origin}/api/epg`;
 
   // navigator.clipboard solo existe en contextos seguros (https o localhost) y la
   // UI se sirve por http en la LAN: sin este respaldo el boton no copiaba nada.
@@ -2452,10 +2533,25 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                       : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
                   }`}
                 >
-                  Proveedores (sin comerciales)
+                  Sin comerciales ni cues
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedMode('player')}
+                  className={`rounded-[3px] border px-2 py-0.5 ${
+                    feedMode === 'player'
+                      ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                      : 'border-slate-400 dark:border-[#2C384D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1F293A]'
+                  }`}
+                >
+                  Player (pausa + cues)
                 </button>
                 <span className="ml-auto font-mono text-[9px] text-slate-500 dark:text-slate-400">
-                  {feedMode === 'clean' ? '/api/hls/live-clean.m3u8' : '/api/hls/live.m3u8'}
+                  {feedMode === 'clean'
+                    ? '/api/hls/live-clean.m3u8'
+                    : feedMode === 'player'
+                      ? '/api/hls/live-player.m3u8'
+                      : '/api/hls/live.m3u8'}
                 </span>
               </div>
 
@@ -2471,13 +2567,24 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                       playsInline
                       className="h-full w-full object-contain bg-black"
                     />
+                    {monitorOffAir && (
+                      <div className="absolute inset-0 z-0 flex flex-col items-center justify-center gap-1 bg-black text-center">
+                        <TvStatic />
+                        <span className="relative z-10 font-mono text-[10px] font-bold tracking-[0.25em] text-slate-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+                          SIN PROGRAMACIÓN
+                        </span>
+                        <span className="relative z-10 text-[10px] text-slate-400 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">No hay bloque al aire</span>
+                      </div>
+                    )}
                     <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-1.5 rounded bg-red-700/90 px-2 py-0.5 font-mono text-[10px] font-bold text-white">
                       <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
                       {state.loop.active
                         ? 'SLATE / LOOP HLS'
                         : feedMode === 'clean'
-                          ? 'HLS PROVEEDORES · SIN ADS'
-                          : 'HLS LIVE · MPEG-TS'}
+                          ? 'HLS SIN ADS NI CUES'
+                          : feedMode === 'player'
+                            ? 'HLS PLAYER · PAUSA + CUES'
+                            : 'HLS LIVE · MPEG-TS'}
                     </div>
                     <div className="pointer-events-none absolute right-2.5 top-2.5 flex items-center gap-1.5">
                       <span
@@ -2500,6 +2607,19 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                       <span className="rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-bold text-white">
                         {activeQueueItem?.rating ?? state.metadataConfig.defaultRating}
                       </span>
+                      {encoderStatus && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                            encoderStatus.active > 0
+                              ? 'bg-red-700/90 text-white'
+                              : 'bg-slate-800/85 text-slate-300'
+                          }`}
+                          title="Procesos ffmpeg reales del motor (no reintentos de red)"
+                        >
+                          FFmpeg {encoderStatus.active}
+                          {encoderStatus.queued > 0 ? ` +${encoderStatus.queued}` : ''}
+                        </span>
+                      )}
                     </div>
                     {hlsError && (
                       <div className="pointer-events-none absolute inset-x-2 bottom-10 rounded bg-black/80 px-2.5 py-1 text-center font-mono text-[10px] text-amber-300">
@@ -2534,8 +2654,11 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                   <div className="font-semibold text-slate-800 dark:text-slate-200">URLs para Players (HLS y EPG):</div>
                   {[
                     { key: 'hls', label: 'HLS en vivo (.m3u8)', value: fullHlsUrl },
-                    { key: 'clean', label: 'HLS sin SCTE-35 (proveedores)', value: fullCleanUrl },
+                    { key: 'playerfeed', label: 'HLS del player (pausa + cues)', value: fullPlayerFeedUrl },
+                    { key: 'clean', label: 'HLS sin ads ni cues', value: fullCleanUrl },
+                    { key: 'player', label: 'Player oficial (página)', value: fullPlayerPageUrl },
                     { key: 'epg', label: 'Guía EPG (XML)', value: fullEpgUrl },
+                    { key: 'epgjson', label: 'Guía EPG (JSON)', value: fullEpgJsonUrl },
                   ].map((row) => (
                     <div key={row.key} className="flex items-center gap-1.5">
                       <span className="w-44 shrink-0 text-[11px] font-semibold text-slate-600 dark:text-slate-400">{row.label}</span>

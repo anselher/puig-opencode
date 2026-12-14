@@ -193,6 +193,72 @@ function buildGroups(blocks: ExpandedBlock[], titles: Map<string, string>): Expa
   return groups;
 }
 
+export interface ResolvedSourcePod {
+  assetId: string;
+  node: CueNode;
+  pod: AdPod;
+}
+
+/**
+ * Un bloque `ad_pod` creado desde un nodo de frontera debe seguir la tanda que
+ * el nodo tiene ahora. El bloque guardaba una copia de `podId`/duración al
+ * insertarse; si después se cambia la tanda del nodo, la copia quedaba vieja y
+ * la parrilla seguía emitiendo la tanda anterior. Aquí se resuelve el nodo real.
+ */
+export function resolveSourceNodePod(
+  item: ProgramSlotItem,
+  cues: VodCueMap,
+  pods: AdPod[]
+): ResolvedSourcePod | null {
+  if (!item.sourceNodeId) return null;
+  const entries: Array<[string, VodCueMap[string]]> = item.sourceAssetId && cues[item.sourceAssetId]
+    ? [[item.sourceAssetId, cues[item.sourceAssetId]]]
+    : Object.entries(cues);
+  for (const [assetId, entry] of entries) {
+    const node = entry?.nodes.find((candidate) => candidate.id === item.sourceNodeId);
+    if (!node) continue;
+    if (node.type !== 'ad_break' || !node.podId) return null;
+    const pod = pods.find((candidate) => candidate.id === node.podId);
+    return pod ? { assetId, node, pod } : null;
+  }
+  return null;
+}
+
+/** Actualiza los bloques de frontera para que apunten a la tanda actual del nodo. */
+export function reconcileBoundaryPodItems(
+  program: ProgramContainer,
+  cues: VodCueMap,
+  pods: AdPod[]
+): ProgramContainer {
+  let changed = false;
+  const items = (program.items ?? []).map((item) => {
+    if (item.itemType !== 'ad_pod' || !item.sourceNodeId) return item;
+    const linked = resolveSourceNodePod(item, cues, pods);
+    if (!linked) return item;
+    const noteIsSlate = Boolean(linked.node.note && /slate|relleno/i.test(linked.node.note));
+    const title = noteIsSlate ? linked.pod.name : linked.node.note ?? linked.pod.name;
+    const next: ProgramSlotItem = {
+      ...item,
+      podId: linked.pod.id,
+      durationSec: linked.pod.targetDurationSec,
+      title,
+      scteEventId: String(linked.pod.scte35.spliceEventId),
+      sourceAssetId: item.sourceAssetId ?? linked.assetId,
+    };
+    if (
+      next.podId !== item.podId ||
+      next.durationSec !== item.durationSec ||
+      next.title !== item.title ||
+      next.scteEventId !== item.scteEventId ||
+      next.sourceAssetId !== item.sourceAssetId
+    ) {
+      changed = true;
+    }
+    return next;
+  });
+  return changed ? { ...program, items } : program;
+}
+
 export function expandProgram(program: ProgramContainer, ctx: ExpansionContext): ExpandedProgram {
   const assetMap = new Map(ctx.assets.map((asset) => [asset.id, asset]));
   const podMap = new Map(ctx.pods.map((pod) => [pod.id, pod]));
@@ -225,13 +291,21 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     addBlock(block, groupTitle, false);
   };
 
+  // Datos viejos o creados por una ruta sin `type`: un nodo con `podId` es una
+  // tanda, no un slate de la misma duración. Sin esto, un nodo de 300 s se
+  // emitía como 300 s de imagen de planta.
+  const isAdBreakNode = (node: CueNode): boolean => {
+    const type = (node as { type?: string }).type;
+    return type === 'ad_break' || (!type && Boolean(node.podId));
+  };
+
   const makeNodeStateBlock = (
     item: ProgramSlotItem,
     node: CueNode,
     state: ExpandedBlockState
   ): ExpandedBlock => {
     const pod =
-      node.type === 'ad_break' && node.podId ? podMap.get(node.podId) : undefined;
+      isAdBreakNode(node) && node.podId ? podMap.get(node.podId) : undefined;
     return {
       id: `${item.id}-state-${node.id}`,
       groupId: `group-node-${item.id}-${node.id}`,
@@ -255,7 +329,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
 
   const emitNodeBlocks = (item: ProgramSlotItem, node: CueNode): void => {
     const groupId = `group-node-${item.id}-${node.id}`;
-    if (node.type === 'ad_break' && node.podId && podMap.has(node.podId)) {
+    if (isAdBreakNode(node) && node.podId && podMap.has(node.podId)) {
       const pod = podMap.get(node.podId)!;
       const groupTitle = node.note ?? pod.name ?? 'Nodo Tanda';
       for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
@@ -320,7 +394,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     const actualDur = applyTrim(node.durationSec);
     if (actualDur < 0.04) return;
 
-    const adBreakFallback = node.type === 'ad_break';
+    const adBreakFallback = isAdBreakNode(node);
     if (adBreakFallback) {
       issues.push({
         code: 'missing_pod',
@@ -463,7 +537,8 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     if (trim && remainingNow() <= 0) break;
 
     if (item.itemType === 'ad_pod') {
-      const pod = item.podId ? podMap.get(item.podId) : undefined;
+      const linked = resolveSourceNodePod(item, ctx.cues, ctx.pods);
+      const pod = linked?.pod ?? (item.podId ? podMap.get(item.podId) : undefined);
       if (!pod) {
         const code: ProgramIssueCode = item.podId ? 'missing_pod' : 'invalid_pod_block';
         issues.push({
@@ -533,14 +608,24 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
             signal !== 'NONE'
               ? {
                   signal,
-                  eventId: item.scteEventId ?? String(pod.scte35.spliceEventId),
+                  eventId: linked
+                    ? String(pod.scte35.spliceEventId)
+                    : item.scteEventId ?? String(pod.scte35.spliceEventId),
                   upid: pod.scte35.upid,
                   availSec: pod.targetDurationSec,
                 }
               : undefined,
           trimmed: dur < podItem.durationSec,
         };
-        addBlock(block, item.title, true);
+        addBlock(
+          block,
+          linked
+            ? linked.node.note && !/slate|relleno/i.test(linked.node.note)
+              ? linked.node.note
+              : linked.pod.name
+            : item.title,
+          true
+        );
         if (!asset) {
           issues.push({
             code: 'missing_asset',
@@ -559,8 +644,17 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     const cueEntry = item.assetId ? ctx.cues[item.assetId] : undefined;
     const virtualSeg =
       item.segmentId && cueEntry ? cueEntry.segments.find((segment) => segment.id === item.segmentId) : undefined;
-    const inSec = roundSec(item.inSec ?? virtualSeg?.inSec ?? 0);
-    const rawOutSec = roundSec(item.outSec ?? virtualSeg?.outSec ?? inSec + item.durationSec);
+    // Con partición por fronteras, el capítulo manda sobre cualquier recorte
+    // propio del ítem (evita que el programa contradiga a la capitulación).
+    const partitionLocked = Boolean(cueEntry?.boundaries?.length && virtualSeg);
+    const inSec = roundSec(
+      partitionLocked ? virtualSeg!.inSec : item.inSec ?? virtualSeg?.inSec ?? 0
+    );
+    const rawOutSec = roundSec(
+      partitionLocked
+        ? virtualSeg!.outSec
+        : item.outSec ?? virtualSeg?.outSec ?? inSec + item.durationSec
+    );
 
     if (item.assetId && !asset) {
       issues.push({
@@ -813,14 +907,18 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
   const contentSec = roundSec(
     blocks.filter((block) => block.groupKind === 'content').reduce((sum, block) => sum + block.durationSec, 0)
   );
+  // Un bloque de tanda insertado como frontera también lleva `sourceNodeId`,
+  // pero es una tanda: no debe aparecer como "Nodo" en el resumen.
+  const isBoundaryNodeSlate = (block: (typeof blocks)[number]) =>
+    Boolean(block.sourceNodeId) && block.groupKind !== 'pod';
   const nodesSec = roundSec(
-    blocks.filter((block) => block.sourceNodeId).reduce((sum, block) => sum + block.durationSec, 0)
+    blocks.filter(isBoundaryNodeSlate).reduce((sum, block) => sum + block.durationSec, 0)
   );
   const breaksSec = roundSec(
     blocks
       .filter(
         (block) =>
-          !block.sourceNodeId &&
+          !isBoundaryNodeSlate(block) &&
           (block.groupKind === 'pod' ||
             block.groupKind === 'slate' ||
             block.groupKind === 'bumper' ||

@@ -2,24 +2,33 @@ import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { getChannelClockParts } from './src/utils/channelClock.ts';
 import {
   MEDIA_UPLOADS_DIR,
+  LAB_DIR,
+  buildEpgJson,
   buildEpgXml,
   buildExternalAdBundle,
   buildHlsManifest,
   archiveMediaAsset,
   createCheckpoint,
   deleteMediaAsset,
+  ensurePlayerAdDecision,
   forgetMediaAsset,
   getAssetReferences,
+  getAdPoolSyncStatus,
+  getCachedWorkspaceState,
   getServerClockInfo,
   getWorkspaceState,
+  onAirStateAt,
   ingestMediaAsset,
   ingestPresegmentedHlsPackage,
   ingestRemoteMediaAsset,
+  getLibraryHealth,
   importServerVodLibrary,
   listServerLocalMediaFiles,
   listServerVodLibrary,
@@ -46,12 +55,17 @@ import {
   saveVodCues,
   scanRemoteMediaFolder,
   simulateAdRotationServe,
+  syncAdPoolOrderNow,
   testExternalAdDecision,
   triggerAssetPresegmentation,
 } from './server/playoutStore.ts';
 import {
   MEDIA_MASTERS_DIR,
+  buildNativePlayerManifest,
   clearHlsCache,
+  countReadySegments,
+  getDirectSegmentPath,
+  getEncoderStatus,
   getOrEncodeHlsSegment,
   getVodHlsDir,
   probeMediaTechnicalMeta,
@@ -68,6 +82,152 @@ import {
 import type { ServerSystemStats } from './src/types/playout.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
+
+// === Autenticación del admin ===
+// Cookie firmada con HMAC (httpOnly, SameSite=Lax). Sin dependencias nuevas:
+// node:crypto basta y el secreto se persiste para que las sesiones sobrevivan
+// a un reinicio. La contraseña sale de PUIG_ADMIN_PASSWORD; si no está definida,
+// se genera una y se guarda en lab/admin-password.txt (se imprime la ruta).
+const ADMIN_COOKIE = 'puig_admin';
+const ADMIN_SESSION_MS = 12 * 60 * 60 * 1000;
+
+function readOrCreateSecret(fileName: string, generate: () => string): string {
+  const filePath = path.join(LAB_DIR, fileName);
+  try {
+    if (fs.existsSync(filePath)) {
+      const value = fs.readFileSync(filePath, 'utf-8').trim();
+      if (value) return value;
+    }
+  } catch {
+    // si no se puede leer, se genera uno efímero
+  }
+  const value = generate();
+  try {
+    fs.mkdirSync(LAB_DIR, { recursive: true });
+    fs.writeFileSync(filePath, value, { mode: 0o600 });
+  } catch {
+    // el valor efímero sigue sirviendo hasta el próximo reinicio
+  }
+  return value;
+}
+
+const ADMIN_SECRET =
+  process.env.PUIG_ADMIN_SECRET?.trim() ||
+  readOrCreateSecret('admin-secret.txt', () => crypto.randomBytes(32).toString('hex'));
+
+const ADMIN_PASSWORD =
+  process.env.PUIG_ADMIN_PASSWORD?.trim() ||
+  readOrCreateSecret('admin-password.txt', () =>
+    crypto.randomBytes(9).toString('base64url')
+  );
+
+function signAdminSession(expiresAtMs: number): string {
+  const payload = String(expiresAtMs);
+  const sig = crypto.createHmac('sha256', ADMIN_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function readCookie(req: express.Request, name: string): string | null {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return null;
+}
+
+function isAdminAuthenticated(req: express.Request): boolean {
+  const token = readCookie(req, ADMIN_COOKIE);
+  if (!token) return false;
+  const dot = token.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const payload = token.slice(0, dot);
+  const provided = token.slice(dot + 1);
+  const expected = crypto
+    .createHmac('sha256', ADMIN_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  const expiresAt = Number(payload);
+  return Number.isFinite(expiresAt) && expiresAt > Date.now();
+}
+
+// Límite simple de intentos de login: 8 fallos por IP cada 10 minutos.
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+function loginRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > 8;
+}
+
+// Rutas públicas: el player y las integraciones HLS no llevan cookie.
+const PUBLIC_API_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/me',
+  '/api/auth/logout',
+  '/api/onair',
+  '/api/epg',
+  '/api/ads/impression',
+  '/api/ads/media',
+  '/api/ads/vast',
+]);
+function isPublicApiPath(pathname: string): boolean {
+  return PUBLIC_API_PATHS.has(pathname) || pathname.startsWith('/api/hls/');
+}
+
+// Hosts desde los que el player puede pedir media publicitaria. Por defecto la
+// videoteca local; se puede ampliar con PUIG_AD_MEDIA_HOSTS.
+const AD_MEDIA_HOSTS = (
+  process.env.PUIG_AD_MEDIA_HOSTS || '192.168.1.150:9000,127.0.0.1:9000,localhost:9000'
+)
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+// Hosts de tags VAST que el player puede resolver (Google Ads y similares).
+// Se amplía con PUIG_AD_VAST_HOSTS (coma). El fetch lo hace el servidor, así
+// que el navegador no sufre CORS y no hace falta exponer credenciales.
+const AD_VAST_HOSTS = (
+  process.env.PUIG_AD_VAST_HOSTS ||
+  'pubads.g.doubleclick.net,securepubads.g.doubleclick.net,googleads.g.doubleclick.net,ads.stickyadstv.com'
+)
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+function resolveAllowedVastUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const host = url.hostname.toLowerCase();
+    return AD_VAST_HOSTS.some((h) => host === h || host.endsWith(`.${h}`)) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAllowedAdMediaUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    const host = `${url.hostname}:${port}`.toLowerCase();
+    return AD_MEDIA_HOSTS.includes(host) ? url : null;
+  } catch {
+    return null;
+  }
+}
 
 // Muestreo de CPU para /api/system/stats: tiempos acumulados de todos los
 // núcleos; el % se obtiene comparando con la muestra anterior.
@@ -87,7 +247,7 @@ let lastCpuPct = 0;
 // Ventana mínima de muestreo: dos peticiones casi simultáneas (panel + otra
 // pestaña) daban una diferencia de tiempos de ~0 ms y el cálculo salía 0 % o
 // 100 % sin sentido. Por debajo de 1 s se devuelve la última lectura válida.
-const CPU_MIN_WINDOW_MS = 1000;
+const CPU_MIN_WINDOW_MS = 5000;
 
 if (!fs.existsSync(MEDIA_UPLOADS_DIR)) {
   fs.mkdirSync(MEDIA_UPLOADS_DIR, { recursive: true });
@@ -131,6 +291,65 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
+  const corsForPublicJson: express.RequestHandler = (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  };
+  app.use(['/api/onair', '/api/epg', '/api/ads/media', '/api/ads/vast'], corsForPublicJson);
+
+  // Todo /api salvo el player y las rutas públicas exige cookie de admin.
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const pathname = (req.originalUrl || req.url).split('?')[0];
+    if (isPublicApiPath(pathname) || isAdminAuthenticated(req)) {
+      next();
+      return;
+    }
+    res.status(401).json({ error: 'Sesión de administrador requerida.' });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = req.ip || req.socket.remoteAddress || 'desconocida';
+    if (loginRateLimited(ip)) {
+      res.status(429).json({ error: 'Demasiados intentos. Espera 10 minutos.' });
+      return;
+    }
+    const provided = Buffer.from(String(req.body?.password ?? ''));
+    const expected = Buffer.from(ADMIN_PASSWORD);
+    const ok =
+      provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+    if (!ok) {
+      res.status(401).json({ error: 'Contraseña incorrecta.' });
+      return;
+    }
+    res.cookie(ADMIN_COOKIE, signAdminSession(Date.now() + ADMIN_SESSION_MS), {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: ADMIN_SESSION_MS,
+      secure: false,
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.clearCookie(ADMIN_COOKIE, { path: '/' });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    res.json({ authenticated: isAdminAuthenticated(req) });
+  });
+
   // Initialize workspace on startup
   getWorkspaceState();
 
@@ -139,6 +358,204 @@ async function startServer(): Promise<void> {
       res.json(getWorkspaceState());
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Estado del player: se calcula sobre la copia en memoria, sin escribir
+  // archivos ni encolar manifiestos. Es la única ruta que el player sondea.
+  app.get('/api/onair', (req, res) => {
+    try {
+      const player = String(req.query.player ?? '').trim().slice(0, 200);
+      const state = getCachedWorkspaceState();
+      if (player) ensurePlayerAdDecision(state, player);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(onAirStateAt(state, Date.now(), player || undefined));
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/epg', (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildEpgJson(getCachedWorkspaceState()));
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Proxy de media publicitaria: el player pide los clips al mismo origen y
+  // este servidor los trae de la videoteca. Sin esto, un HLS en :9000 falla por
+  // CORS en el navegador. Reescribe las URI del playlist para que los segmentos
+  // también pasen por aquí.
+  app.get('/api/ads/media', async (req, res) => {
+    const source = String(req.query.src ?? '');
+    const target = resolveAllowedAdMediaUrl(source);
+    if (!target) {
+      res.status(400).json({ error: 'Media publicitaria no permitida.' });
+      return;
+    }
+    // Si el creativo vive en la carpeta compartida de la videoteca, se sirve
+    // desde disco (misma fuente que usa el motor), sin depender de :9000.
+    if (target.port === '9000') {
+      try {
+        const libraryRoot = process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
+        const parts = target.pathname.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+        const slug = parts[0];
+        const fileName = path.basename(parts[parts.length - 1] || 'index.m3u8');
+        if (slug) {
+          const localFile = path.resolve(libraryRoot, slug, fileName);
+          if (localFile.startsWith(libraryRoot + path.sep) && fs.existsSync(localFile)) {
+            const ext = path.extname(localFile).toLowerCase();
+            if (ext === '.m3u8') {
+              const text = fs.readFileSync(localFile, 'utf-8');
+              const rewritten = text
+                .split('\n')
+                .map((line) => {
+                  const trimmed = line.trim();
+                  if (!trimmed || trimmed.startsWith('#')) return line;
+                  const absolute = new URL(trimmed, target);
+                  return `/api/ads/media?src=${encodeURIComponent(absolute.toString())}`;
+                })
+                .join('\n');
+              res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.send(rewritten);
+              return;
+            }
+            res.setHeader('Content-Type', ext === '.ts' ? 'video/mp2t' : 'application/octet-stream');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            fs.createReadStream(localFile).pipe(res);
+            return;
+          }
+        }
+      } catch {
+        // cae al proxy HTTP de abajo
+      }
+    }
+    try {
+      const upstreamHeaders: Record<string, string> = {};
+      if (req.headers.range) upstreamHeaders.Range = String(req.headers.range);
+      const upstream = await fetch(target, {
+        headers: upstreamHeaders,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(upstream.status).end();
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') || '';
+      const isPlaylist =
+        /mpegurl/i.test(contentType) || /\.m3u8(\?|$)/i.test(target.pathname);
+      if (isPlaylist) {
+        const text = await upstream.text();
+        const rewritten = text
+          .split('\n')
+          .map((line) => {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) return line;
+            try {
+              const absolute = new URL(trimmed, target);
+              return `/api/ads/media?src=${encodeURIComponent(absolute.toString())}`;
+            } catch {
+              return line;
+            }
+          })
+          .join('\n');
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(rewritten);
+        return;
+      }
+      res.status(upstream.status === 206 ? 206 : 200);
+      if (contentType) res.setHeader('Content-Type', contentType);
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+      Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream).pipe(res);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
+  // Proxy de tags VAST (Google Ads, etc.): el player pide el tag al mismo
+  // origen, el servidor lo descarga (sin CORS ni claves en el navegador) y
+  // devuelve el XML. Los hosts permitidos vienen de PUIG_AD_VAST_HOSTS.
+  app.get('/api/ads/vast', async (req, res) => {
+    const src = String(req.query.src ?? '');
+    const target = resolveAllowedVastUrl(src);
+    if (!target) {
+      res.status(400).json({ error: 'Tag VAST no permitido.' });
+      return;
+    }
+    try {
+      const upstream = await fetch(target, {
+        headers: { Accept: 'application/xml,text/xml,*/*' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).end();
+        return;
+      }
+      const xml = await upstream.text();
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(xml);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
+  // Beacon de impresión del player. Se reenvía server-side al módulo externo:
+  // así la API key no queda en el navegador y no hace falta CORS.
+  app.post('/api/ads/impression', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const decisionId = String(body.decisionId ?? '').trim();
+    const spotId = String(body.spotId ?? '').trim();
+    if (!decisionId || !spotId) {
+      res.status(400).json({ ok: false, error: 'decisionId y spotId son obligatorios.' });
+      return;
+    }
+    const state = getCachedWorkspaceState();
+    const connector = state.adConnector;
+    const endpoint = String(connector.endpointUrl || '').trim();
+    if (!endpoint) {
+      res.json({ ok: false, error: 'Conector sin endpoint.' });
+      return;
+    }
+    let target: URL;
+    try {
+      target = new URL('/impression', endpoint);
+    } catch {
+      res.json({ ok: false, error: 'Endpoint inválido.' });
+      return;
+    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (connector.apiKeyHeader?.trim()) headers.Authorization = connector.apiKeyHeader.trim();
+    try {
+      const upstream = await fetch(target, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          decisionId,
+          spotId,
+          campaignId: String(body.campaignId ?? ''),
+          eventType: String(body.eventType ?? 'start'),
+          playedSec: Number(body.playedSec) || 0,
+          playerUrl: String(body.playerUrl ?? ''),
+        }),
+        signal: AbortSignal.timeout(Math.min(1200, connector.timeoutMs || 1200)),
+      });
+      res.json({ ok: upstream.ok });
+    } catch {
+      res.json({ ok: false });
     }
   });
 
@@ -186,6 +603,7 @@ async function startServer(): Promise<void> {
         ramUsedMb: Math.round(usedMem / 1024 / 1024),
         ramTotalMb: Math.round(totalMem / 1024 / 1024),
         uptimeSec: Math.round(os.uptime()),
+        encoder: getEncoderStatus(),
       } satisfies ServerSystemStats);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -725,14 +1143,54 @@ async function startServer(): Promise<void> {
   app.post('/api/cues/:assetId', (req, res) => {
     try {
       const assetId = req.params.assetId;
-      const { segments, nodes, hiddenRanges } = req.body ?? {};
-      if (!Array.isArray(segments) || !Array.isArray(nodes)) {
-        res.status(400).json({ error: 'segments y nodes deben ser arreglos.' });
+      const { segments, nodes, hiddenRanges, boundaries } = req.body ?? {};
+      const hasBoundaries = Array.isArray(boundaries) && boundaries.length >= 2;
+      if (!Array.isArray(segments) && !hasBoundaries) {
+        res.status(400).json({ error: 'Enviá segments o boundaries.' });
         return;
       }
-      res.json(saveVodCues(assetId, segments, nodes, Array.isArray(hiddenRanges) ? hiddenRanges : []));
+      if (!Array.isArray(nodes)) {
+        res.status(400).json({ error: 'nodes debe ser un arreglo.' });
+        return;
+      }
+      res.json(
+        saveVodCues(
+          assetId,
+          Array.isArray(segments) ? segments : [],
+          nodes,
+          Array.isArray(hiddenRanges) ? hiddenRanges : [],
+          hasBoundaries ? boundaries.map(Number) : undefined
+        )
+      );
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/library/health', (_req, res) => {
+    try {
+      res.json(getLibraryHealth());
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Estado del orden del editor frente al pool del módulo de publicidad.
+  app.get('/api/ad/pool-sync', async (_req, res) => {
+    try {
+      res.json(await getAdPoolSyncStatus());
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Botón «Reenviar orden»: empuja y devuelve el estado ya actualizado.
+  app.post('/api/ad/pool-sync', async (_req, res) => {
+    try {
+      const pushed = await syncAdPoolOrderNow();
+      res.json({ ...(await getAdPoolSyncStatus()), pushed });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 
@@ -919,12 +1377,21 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Playlist para players: la normal lleva la señalización SCTE-35 y la
-  // "live-clean" la quita (proveedores externos que no deben recibir CUE-OUT/IN
-  // ni DATERANGE). Las discontinuidades estructurales se conservan en ambas.
-  const serveLivePlaylist = (res: import('express').Response, stripScte35: boolean) => {
-    const state = getWorkspaceState();
-    let m3u8 = buildHlsManifest(
+  // Playlist para players:
+  //   live.m3u8        = camino legacy con anuncios locales y cues.
+  //   live-clean.m3u8  = slate sin anuncios y SIN cues (compatibilidad).
+  //   live-player.m3u8 = feed oficial: programa + ventana de slate con cues.
+  // El player llena la pausa; el playout no monta spots en este feed.
+  const serveLivePlaylist = (
+    res: import('express').Response,
+    opts: { replaceAdsWithSlate: boolean; emitScte35: boolean; usePlayerSlate?: boolean }
+  ) => {
+    const state = getCachedWorkspaceState();
+    const planta = readPlantaConfig();
+    const slateSlug = opts.usePlayerSlate
+      ? (planta.playerSlateSlug ?? planta.tandaSlateSlug)
+      : planta.tandaSlateSlug;
+    const m3u8 = buildHlsManifest(
       state.schedule,
       state.loop,
       state.metadataConfig,
@@ -934,27 +1401,80 @@ async function startServer(): Promise<void> {
       state.adConnector,
       (item) => logAiredQueueItem(item, state.activeGridDate),
       (info) => logAiredLoopItem(info, state.activeGridDate),
-      stripScte35 ? { replaceAdsWithSlate: true } : undefined
+      {
+        replaceAdsWithSlate: opts.replaceAdsWithSlate,
+        emitScte35: opts.emitScte35,
+        slateSlugOverride: slateSlug,
+      }
     );
-    if (stripScte35) {
-      m3u8 = m3u8
-        .split('\n')
-        .filter((line) => !/^#EXT-X-(CUE-(OUT|IN)|DATERANGE)/.test(line.trim()))
-        .join('\n');
-    }
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(m3u8);
   };
 
-  app.get('/api/hls/live.m3u8', (_req, res) => serveLivePlaylist(res, false));
-  app.get('/api/hls/live-clean.m3u8', (_req, res) => serveLivePlaylist(res, true));
+  app.get('/api/hls/live.m3u8', (_req, res) =>
+    serveLivePlaylist(res, { replaceAdsWithSlate: false, emitScte35: true })
+  );
+  app.get('/api/hls/live-clean.m3u8', (_req, res) =>
+    serveLivePlaylist(res, { replaceAdsWithSlate: true, emitScte35: false })
+  );
+  app.get('/api/hls/live-player.m3u8', (_req, res) => {
+    const state = getCachedWorkspaceState();
+    const native = buildNativePlayerManifest({
+      schedule: state.schedule,
+      metadataConfig: state.metadataConfig,
+      slateInfo: state.slateInfo,
+      loop: state.loop,
+      sources: state.sources,
+    });
+    if (native) {
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(native);
+      return;
+    }
+    serveLivePlaylist(res, {
+      replaceAdsWithSlate: true,
+      emitScte35: true,
+      usePlayerSlate: true,
+    });
+  });
+
+
+  // Línea de tiempo nativa: segmentos del origen tal cual, cola corta incluida.
+  // Si algún ítem no tiene HLS local, cae al motor legacy.
+  app.get('/api/hls/live-native.m3u8', (_req, res) => {
+    const state = getCachedWorkspaceState();
+    const native = buildNativePlayerManifest({
+      schedule: state.schedule,
+      metadataConfig: state.metadataConfig,
+      slateInfo: state.slateInfo,
+      loop: state.loop,
+      sources: state.sources,
+    });
+    if (!native) {
+      serveLivePlaylist(res, {
+        replaceAdsWithSlate: true,
+        emitScte35: true,
+        usePlayerSlate: true,
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(native);
+  });
 
   // Regenera los segmentos con el código actual (la caché se indexa por contenido,
-  // no por versión del motor).
-  app.post('/api/hls/clear-cache', (_req, res) => {
-    clearHlsCache();
-    res.json({ ok: true });
+  // no por versión del motor). Por defecto sólo borra lo ya emitido: vaciar todo
+  // mientras hay algo al aire congela la imagen y deja sin audio al reproductor.
+  app.post('/api/hls/clear-cache', (req, res) => {
+    const force = String(req.query.force ?? '') === '1';
+    const result = clearHlsCache({ force });
+    console.log(
+      `[cache] limpiar force=${force ? 1 : 0}: ${result.deleted} borrados, ${result.kept} conservados`
+    );
+    res.json({ ok: true, ...result });
   });
 
   // Precalentado por delante del borde vivo: cada 3 s se construye la ventana
@@ -968,20 +1488,46 @@ async function startServer(): Promise<void> {
   // transcodificación exacta de todos sus segmentos. Con 24 s no daba tiempo y
   // la imagen se congelaba justo al entrar la tanda.
   const LIVE_WARM_LOOKAHEAD_MS = 120000;
+  // El precalentado de los spots locales (camino legacy live.m3u8) consume ~1 s
+  // de CPU por segundo de tanda en este equipo. El player oficial no los usa:
+  // emite slate. Se deja apagado salvo que se pida explícitamente para rollback.
+  const LEGACY_POD_WARM = process.env.PUIG_LEGACY_POD_WARM === '1';
   let warmTick = 0;
+  let podWarmLogTick = 0;
+  let lastIdleRefresh = 0;
   setInterval(() => {
     const warmStartedAt = Date.now();
     try {
-      const state = getWorkspaceState();
+      // Fuera de aire no se construyen manifiestos ni se precalienta nada. Solo
+      // se refresca el estado cada 15 s para detectar el cambio de día/parrilla.
+      const cached = getCachedWorkspaceState();
+      const idleClock = getChannelClockParts(cached.metadataConfig.channelTimezone || 'UTC');
+      const idleHasItem = cached.schedule.queue.some(
+        (item) =>
+          idleClock.secOfDay >= item.startSecOfDay &&
+          idleClock.secOfDay < item.endSecOfDay
+      );
+      const idleOffAir = !cached.loop.active && !idleHasItem;
+      // El loop y el off-air usan el feed nativo: no hay que precalentar el
+      // motor legacy. Solo se refresca el estado cada 30 s.
+      const skipLegacyWarm = idleOffAir || cached.loop.active;
+      if (skipLegacyWarm && Date.now() - lastIdleRefresh < 30000) {
+        return;
+      }
+      if (skipLegacyWarm) lastIdleRefresh = Date.now();
+
+      const state = getWorkspaceState({ skipManifestPreview: true });
+      if (skipLegacyWarm) return;
       const stateMs = Date.now() - warmStartedAt;
+      const planta = readPlantaConfig();
       buildHlsManifest(
         state.schedule,
         state.loop,
         state.metadataConfig,
         state.slateInfo,
         state.sources,
-        undefined,
-        undefined,
+        state.avails,
+        state.adConnector,
         undefined,
         undefined,
         { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true }
@@ -992,7 +1538,7 @@ async function startServer(): Promise<void> {
       // compite con la tanda que entra al aire, el pod llega frío. Ese fue el
       // motivo de que la tanda de las 20:40 entrara sin segmentos: el slate de
       // 5 min se estaba fabricando con prioridad 1 y ganaba el único slot.
-      if (readPlantaConfig().tandaSlateSlug) {
+      if (planta.tandaSlateSlug) {
         buildHlsManifest(
           state.schedule,
           state.loop,
@@ -1003,7 +1549,34 @@ async function startServer(): Promise<void> {
           undefined,
           undefined,
           undefined,
-          { nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS, warmAhead: true, replaceAdsWithSlate: true, prewarmPriority: 3 }
+          {
+            nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS,
+            warmAhead: true,
+            replaceAdsWithSlate: true,
+            prewarmPriority: 3,
+            slateSlugOverride: planta.tandaSlateSlug,
+          }
+        );
+      }
+      // El slate del player es otro asset (neutro) y también debe estar listo.
+      if (planta.playerSlateSlug && planta.playerSlateSlug !== planta.tandaSlateSlug) {
+        buildHlsManifest(
+          state.schedule,
+          state.loop,
+          state.metadataConfig,
+          state.slateInfo,
+          state.sources,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            nowMsOverride: Date.now() + LIVE_WARM_LOOKAHEAD_MS,
+            warmAhead: true,
+            replaceAdsWithSlate: true,
+            prewarmPriority: 3,
+            slateSlugOverride: planta.playerSlateSlug,
+          }
         );
       }
       if (process.env.PUIG_DEBUG_ENC === '1') {
@@ -1057,7 +1630,7 @@ async function startServer(): Promise<void> {
             // borde de live-clean (2 min antes), la pausa ya está al aire y el
             // slate se sigue fabricando durante la tanda → ffmpeg y CPU justo
             // cuando no debería haber ninguno.
-            if (readPlantaConfig().tandaSlateSlug) {
+            if (planta.tandaSlateSlug) {
               buildHlsManifest(
                 state.schedule,
                 state.loop,
@@ -1074,9 +1647,34 @@ async function startServer(): Promise<void> {
                   prewarmPriority: 2,
                   windowSegmentsOverride: warmWindow,
                   replaceAdsWithSlate: true,
+                  slateSlugOverride: planta.tandaSlateSlug,
                 }
               );
             }
+            if (planta.playerSlateSlug && planta.playerSlateSlug !== planta.tandaSlateSlug) {
+              buildHlsManifest(
+                state.schedule,
+                state.loop,
+                state.metadataConfig,
+                state.slateInfo,
+                state.sources,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                {
+                  nowMsOverride: warmOverride,
+                  warmAhead: true,
+                  prewarmPriority: 3,
+                  windowSegmentsOverride: warmWindow,
+                  replaceAdsWithSlate: true,
+                  slateSlugOverride: planta.playerSlateSlug,
+                }
+              );
+            }
+            // Programa que entra al terminar la pausa: hasta ahora se codificaba
+            // en vivo y el player se quedaba unos segundos en negro al volver.
+            // Se dejan listos sus primeros ~2 min, por debajo del borde vivo.
             buildHlsManifest(
               state.schedule,
               state.loop,
@@ -1088,12 +1686,40 @@ async function startServer(): Promise<void> {
               undefined,
               undefined,
               {
-                nowMsOverride: warmOverride,
+                nowMsOverride: warmOverride + 120000,
                 warmAhead: true,
                 prewarmPriority: 2,
-                windowSegmentsOverride: warmWindow,
+                windowSegmentsOverride: 40,
               }
             );
+            if (LEGACY_POD_WARM) {
+              const podManifest = buildHlsManifest(
+                state.schedule,
+                state.loop,
+                state.metadataConfig,
+                state.slateInfo,
+                state.sources,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                {
+                  nowMsOverride: warmOverride,
+                  warmAhead: true,
+                  prewarmPriority: 2,
+                  windowSegmentsOverride: warmWindow,
+                }
+              );
+              // Estado del precalentado de la tanda en el log: si a T-2min no está
+              // al 100 %, el aire se va a congelar y hay que saberlo antes.
+              if (podWarmLogTick++ % 4 === 0) {
+                const uris = [...podManifest.matchAll(/\/api\/hls\/segments\/(seg_[a-z0-9]+\.ts)/g)].map((m) => m[1]);
+                const ready = countReadySegments(uris);
+                console.log(
+                  `[warm] tanda en ${Math.round(leadSec)}s: ${ready}/${uris.length} segmentos listos`
+                );
+              }
+            }
             break;
           }
         } catch {
@@ -1107,6 +1733,15 @@ async function startServer(): Promise<void> {
 
   app.head('/api/hls/segments/:segFile', async (req, res) => {
     try {
+      const direct = getDirectSegmentPath(req.params.segFile);
+      if (direct) {
+        const stat = fs.statSync(direct);
+        res.setHeader('Content-Type', 'video/mp2t');
+        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.end();
+        return;
+      }
       const segWork = getOrEncodeHlsSegment(req.params.segFile);
       if (!segWork) {
         res.status(404).end();
@@ -1127,12 +1762,38 @@ async function startServer(): Promise<void> {
     const reqAt = Date.now();
     if (debugEnc) console.log(`[req] ${reqAt} ${req.params.segFile}`);
     try {
+      // Segmento nativo: se transmite el archivo del origen sin cargarlo entero
+      // en memoria. El readFileSync anterior bloqueaba el event loop con cada
+      // segmento de 1 MB y disparaba el CPU del servidor.
+      const direct = getDirectSegmentPath(req.params.segFile);
+      if (direct) {
+        const stat = fs.statSync(direct);
+        res.setHeader('Content-Type', 'video/mp2t');
+        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        const stream = fs.createReadStream(direct);
+        res.on('close', () => stream.destroy());
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.destroy();
+        });
+        stream.pipe(res);
+        if (debugEnc) console.log(`[direct] ${Date.now() - reqAt}ms ${req.params.segFile} ${stat.size}b`);
+        return;
+      }
       const segWork = getOrEncodeHlsSegment(req.params.segFile);
       if (!segWork) {
+        console.warn(`[404] segmento ${req.params.segFile} (spec ausente o caducado)`);
         res.status(404).json({ error: 'Segmento HLS no encontrado o expirado.' });
         return;
       }
       const buf = await segWork;
+      const tookMs = Date.now() - reqAt;
+      if (tookMs > 1500) {
+        // Un segmento que tarda esto se fabricó en el momento: el reproductor se
+        // queda sin datos y/o sin audio mientras espera.
+        console.warn(`[slow] ${tookMs}ms ${req.params.segFile}`);
+      }
       if (debugEnc) {
         console.log(`[got] ${Date.now() - reqAt}ms ${req.params.segFile} ${buf.length}b`);
       }
@@ -1475,7 +2136,61 @@ async function startServer(): Promise<void> {
     }
   );
 
+  // Panel del módulo de publicidad servido a través de PUIG (:3300), porque el
+  // puerto 3400 no está abierto en el firewall. El servicio sigue en 3400 y
+  // PUIG le habla por loopback; aquí solo se reenvía el panel y su API.
+  const AD_SERVER_ORIGIN = process.env.AD_SERVER_ORIGIN || 'http://127.0.0.1:3400';
+  app.all(/^\/admodule(?:\/.*)?$/, async (req, res) => {
+    const subPath = (req.originalUrl || '/').replace(/^\/admodule/, '') || '/';
+    try {
+      const headers: Record<string, string> = {};
+      for (const name of ['cookie', 'content-type', 'accept', 'authorization']) {
+        const value = req.headers[name];
+        if (value) headers[name] = Array.isArray(value) ? value.join(', ') : value;
+      }
+      const init: RequestInit = { method: req.method, headers };
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        if (req.body !== undefined) {
+          // express.json() ya consumió el stream; se reenvía el objeto parseado.
+          init.body = JSON.stringify(req.body);
+        } else {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          if (chunks.length > 0) init.body = Buffer.concat(chunks);
+        }
+      }
+      const upstream = await fetch(AD_SERVER_ORIGIN + subPath, init);
+      const body = Buffer.from(await upstream.arrayBuffer());
+      res.status(upstream.status);
+      for (const name of ['content-type', 'cache-control']) {
+        const value = upstream.headers.get(name);
+        if (value) res.setHeader(name, value);
+      }
+      const setCookies = (
+        upstream.headers as unknown as { getSetCookie?: () => string[] }
+      ).getSetCookie?.();
+      if (setCookies && setCookies.length > 0) res.setHeader('Set-Cookie', setCookies);
+      res.send(body);
+    } catch {
+      res.status(502).json({ error: 'Módulo de publicidad no disponible.' });
+    }
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(process.cwd(), 'dist');
+
+  // /admin sirve el dashboard (entrada admin.html). El player queda en /.
+  // Debe ir antes del catch-all, que si no devolvería index.html.
+  const serveAdminPage: import('express').RequestHandler = (_req, res) => {
+    if (isProd) {
+      res.sendFile(path.resolve(distDir, 'admin.html'));
+      return;
+    }
+    res.redirect('/admin.html');
+  };
+  app.get('/admin', serveAdminPage);
+  app.get('/admin/*', serveAdminPage);
+
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1483,7 +2198,6 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));

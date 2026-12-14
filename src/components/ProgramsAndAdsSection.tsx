@@ -26,6 +26,7 @@ import type {
   AdAvailTemplate,
   AdPod,
   AdPodItem,
+  AdPoolSyncStatus,
   ContentRating,
   CueNode,
   ExternalAdConnectorConfig,
@@ -39,6 +40,7 @@ import type {
 } from '../types/playout';
 import { computeEditedClipStats, formatDuration } from '../utils/formatters';
 import { expandProgram } from '../utils/programExpansion';
+import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 import {
   findClipStretchLimit,
   findProgramSegmentOverlaps,
@@ -105,9 +107,7 @@ function toPlayableSrc(raw?: string): string {
     const u = new URL(raw);
     if (u.port === '9000') {
       const parts = u.pathname.split('/').filter(Boolean);
-      const slug = parts[0];
-      const file = parts[parts.length - 1] || 'index.m3u8';
-      return `/api/vod-hls/${encodeURIComponent(slug)}/${file}`;
+      return `/api/vod-hls/${encodeURIComponent(parts[0])}/index.m3u8`;
     }
     if (u.origin === window.location.origin) return u.pathname + u.search;
     return raw;
@@ -248,6 +248,61 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     () => state.ad.pods.find((p) => p.id === selectedPodId) ?? state.ad.pods[0],
     [state.ad.pods, selectedPodId]
   );
+
+  // === ORDEN EN EL MÓDULO DE PUBLICIDAD ===
+  // Se consulta el pool externo para mostrar en qué posición está cada clip.
+  // No bloquea el editor: si el módulo está apagado, la tarjeta lo dice.
+  const [poolSync, setPoolSync] = useState<AdPoolSyncStatus | null>(null);
+  const [poolSyncBusy, setPoolSyncBusy] = useState(false);
+  const refreshPoolSync = async () => {
+    try {
+      setPoolSync(await playoutApi.getPoolSync());
+    } catch {
+      setPoolSync(null);
+    }
+  };
+  const pushPoolOrder = async () => {
+    setPoolSyncBusy(true);
+    try {
+      setPoolSync(await playoutApi.pushPoolOrder());
+    } catch {
+      await refreshPoolSync();
+    } finally {
+      setPoolSyncBusy(false);
+    }
+  };
+  // Firma del orden programado: al guardar el pod o recompilar cambia y se
+  // vuelve a leer el módulo. Un re-render normal no dispara la consulta.
+  const podOrderSignature = useMemo(
+    () =>
+      state.avails
+        .map(
+          (a) =>
+            `${a.id}:${a.items
+              .filter((i) => i.autoFiller !== true)
+              .map((i) => i.id)
+              .join('>')}`
+        )
+        .join('|'),
+    [state.avails]
+  );
+  useEffect(() => {
+    let cancelled = false;
+    // El guardado empuja el orden sin bloquear; se da un margen corto antes de
+    // leer la posición que quedó en el módulo.
+    const timer = window.setTimeout(async () => {
+      try {
+        const next = await playoutApi.getPoolSync();
+        if (!cancelled) setPoolSync(next);
+      } catch {
+        if (!cancelled) setPoolSync(null);
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [podOrderSignature]);
   const [draftPod, setDraftPod] = useState<AdPod>(() =>
     activePod
       ? { ...activePod, items: activePod.items.filter((i) => !i.autoFiller) }
@@ -274,6 +329,41 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
         }
   );
   const [podLibSearch, setPodLibSearch] = useState('');
+  // Próxima salida al aire de esta tanda, para avisar si se edita cuando ya no
+  // hay tiempo de regenerar los segmentos (cada edición invalida el precalentado).
+  const podAirInfo = useMemo(() => {
+    const assetIds = new Set(
+      (activePod?.items ?? []).filter((i) => !i.autoFiller).map((i) => i.assetId)
+    );
+    if (assetIds.size === 0) return null;
+    const queue = state.schedule.queue;
+    const now = new Date();
+    const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+    for (let i = 0; i < queue.length; i++) {
+      const q = queue[i];
+      if (q.scte35?.signal !== 'CUE-OUT') continue;
+      const blockIds = new Set<string>([q.assetId]);
+      let blockEnd = q.endSecOfDay;
+      for (let k = i + 1; k < queue.length && k <= i + 200; k++) {
+        blockIds.add(queue[k].assetId);
+        blockEnd = queue[k].endSecOfDay;
+        if (queue[k].scte35?.signal === 'CUE-IN') break;
+      }
+      const samePod = [...assetIds].some((id) => blockIds.has(id));
+      if (!samePod) continue;
+      const leadSec = q.startSecOfDay - nowSec;
+      if (leadSec < -1) continue;
+      const blockDur = Math.max(0, blockEnd - q.startSecOfDay);
+      // Conservador: un segmento de 4 s transcodificado tarda ~2,6 s en este
+      // equipo y el precalentado solo tiene un carril.
+      const estSegments = Math.ceil(blockDur / 4);
+      const estWarmSec = Math.round(estSegments * 2.6);
+      return { leadSec, blockDur, estSegments, estWarmSec };
+    }
+    return null;
+  }, [activePod?.id, activePod?.items, state.schedule.queue]);
+  const podAirWarning =
+    podAirInfo !== null && podAirInfo.leadSec < Math.max(900, podAirInfo.estWarmSec + 120);
   // Clip seleccionado en la playlist de la tanda: es el que se edita (anillo,
   // tijeras, panel derecho). No es el que muestra el monitor: ese es siempre el
   // que queda debajo de la aguja.
@@ -824,6 +914,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   // Guarda en orden de posición y recortado al objetivo: lo que quede más allá
   // de los 5 min de la mesa de trabajo no entra en la tanda.
   const savePodClamped = () => {
+    if (podAirWarning && podAirInfo) {
+      const mins = Math.max(0, Math.round(podAirInfo.leadSec / 60));
+      const warmMin = Math.max(1, Math.round(podAirInfo.estWarmSec / 60));
+      const ok = window.confirm(
+        `Esta tanda entra al aire en ${mins} min.\n\n` +
+          `Guardar cambios la obliga a regenerar ~${podAirInfo.estSegments} segmentos ` +
+          `(~${warmMin} min de CPU en un solo carril). Puede no llegar a tiempo y la ` +
+          `imagen se congelaría al entrar la publicidad.\n\n¿Guardar igual?`
+      );
+      if (!ok) return;
+    }
     const ordered = [...draftPod.items].sort(
       (a, b) => (podPositions[a.id] ?? 0) - (podPositions[b.id] ?? 0)
     );
@@ -1299,8 +1400,63 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     setSaveBlockedNotice(null);
   };
 
+  /**
+   * Un ítem atado a un capítulo con partición por fronteras no puede tener un
+   * recorte propio: su rango lo manda el capítulo. Para cambiarlo hay que mover
+   * la frontera en el editor de capitulación.
+   */
+  const lockedPartitionSpan = (
+    item: ProgramSlotItem
+  ): { inSec: number; outSec: number } | null => {
+    if (!item.assetId || !item.segmentId) return null;
+    const entry = state.cues[item.assetId];
+    if (!entry?.boundaries?.length) return null;
+    const segment = entry.segments.find((candidate) => candidate.id === item.segmentId);
+    return segment ? { inSec: segment.inSec, outSec: segment.outSec } : null;
+  };
+
+  /** Rango real que emitirá el ítem (capítulo si está atado a una partición). */
+  const itemAiredSpan = (item: ProgramSlotItem) => {    const locked = lockedPartitionSpan(item);
+    const inSec = locked ? locked.inSec : item.inSec ?? 0;
+    const outSec = locked ? locked.outSec : inSec + item.durationSec;
+    const durationSec = locked
+      ? computeEditedSpanDuration(
+          inSec,
+          outSec,
+          item.assetId ? state.cues[item.assetId]?.hiddenRanges : undefined
+        )
+      : item.durationSec;
+    return { inSec, outSec, durationSec, locked: Boolean(locked) };
+  };
+
+  /**
+   * Bloque que corta contenido. Dos de estos seguidos forman un solo grupo de
+   * fundido: una entrada y una salida, sin dip entre ellos (p. ej. tanda SCTE
+   * ON seguida de imagen de planta SCTE OFF).
+   */
+  const isInterruptItem = (item: ProgramSlotItem | undefined): boolean =>
+    Boolean(item && (item.itemType === 'ad_pod' || item.itemType === 'bumper' || item.itemType === 'slate'));
+
+  const interruptNeighbor = (item: ProgramSlotItem): boolean => {
+    const index = draftProgram.items.findIndex((candidate) => candidate.id === item.id);
+    if (index < 0) return false;
+    return (
+      isInterruptItem(draftProgram.items[index - 1]) ||
+      isInterruptItem(draftProgram.items[index + 1])
+    );
+  };
+
   const setProgramItemDuration = (itemId: string, rawSec: string | number) => {
     const sec = Math.max(1, Math.round(Number(rawSec) || 0));
+    const target = draftProgram.items.find((item) => item.id === itemId);
+    const locked = target ? lockedPartitionSpan(target) : null;
+    if (target && locked) {
+      setSaveBlockedNotice(
+        `"${target.title}" está atado al capítulo ${locked.inSec.toFixed(1)}–${locked.outSec.toFixed(1)}s. ` +
+          'Ajustá su duración moviendo la frontera en Capitular.'
+      );
+      return;
+    }
     setDraftProgram((prev) => ({
       ...prev,
       items: prev.items.map((item) => {
@@ -1345,7 +1501,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
       const lastTrimIdx = (() => {
         for (let idx = nextItems.length - 1; idx >= 0; idx--) {
           const it = nextItems[idx];
-          if (it.itemType === 'asset' || it.itemType === 'virtual_segment' || it.itemType === 'bumper') {
+          if (
+            (it.itemType === 'asset' || it.itemType === 'virtual_segment' || it.itemType === 'bumper') &&
+            !lockedPartitionSpan(it)
+          ) {
             return idx;
           }
         }
@@ -1570,18 +1729,32 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const pod = suggestion.pod;
     const baseDur = Math.max(1, node.durationSec || 0);
     const now = Date.now();
+    // Las tandas nuevas heredan el fundido sugerido en los ajustes; el slate
+    // conserva solo lo que el operador haya puesto en el nodo.
+    const adBreakFadeMs =
+      normalizeFadeMs(node.fadeMs) || normalizeFadeMs(state.metadataConfig.adBreakFadeDefaultMs);
+    // Un nodo con podId pero sin `type` (dato viejo) es una tanda. Si no, se
+    // insertaba un slate de 300 s en vez del bloque comercial.
+    const nodeType = (node as { type?: string }).type;
+    const treatAsAdBreak =
+      nodeType === 'ad_break' || (nodeType === undefined && Boolean(node.podId));
     const nextItem: ProgramSlotItem =
-      node.type === 'ad_break' && pod
+      treatAsAdBreak && pod
         ? {
             id: `psi-node-${node.id}-${now}`,
             itemType: 'ad_pod',
             podId: pod.id,
-            title: node.note ?? pod.name,
+            title:
+              node.note && !/slate|relleno/i.test(node.note) ? node.note : pod.name,
             durationSec: pod.targetDurationSec,
             sourceNodeId: node.id,
+            sourceAssetId: suggestion.assetId,
             scteEmitCueOut: true,
             scteEmitCueIn: true,
-            scteEventId: String(node.scte35EventId ?? pod.scte35.spliceEventId),
+            // La ventana es la fuente de verdad del evento SCTE; el nodo de
+            // frontera puede traer un id viejo y desviar la pausa a otro pool.
+            scteEventId: String(pod.scte35.spliceEventId),
+            ...(adBreakFadeMs > 0 ? { fadeMs: adBreakFadeMs } : {}),
           }
         : {
             id: `psi-node-${node.id}-${now}`,
@@ -1592,6 +1765,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
             inSec: 0,
             outSec: baseDur,
             sourceNodeId: node.id,
+            sourceAssetId: suggestion.assetId,
+            ...(normalizeFadeMs(node.fadeMs) > 0 ? { fadeMs: normalizeFadeMs(node.fadeMs) } : {}),
           };
 
     setDraftProgram((prev) => {
@@ -2572,6 +2747,18 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
 
               {podLeftTab === 'tandas' ? (
                 <>
+                  <div className="shrink-0 rounded-[3px] border border-emerald-300 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-1.5 text-[11px] text-emerald-900 dark:text-emerald-200">
+                    El player oficial usa el pool del módulo externo y la URL de decisión de esta ventana.
+                    La lista de spots de abajo es legacy para <span className="font-mono">live.m3u8</span>.
+                    <a
+                      href="/admodule/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="ml-1 font-semibold underline"
+                    >
+                      Abrir módulo
+                    </a>
+                  </div>
                   <div className="shrink-0 flex flex-wrap items-center gap-2 rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131924] px-3 py-2 text-xs text-slate-700 dark:text-slate-200">
                     <select
                       value={draftPod.id}
@@ -2613,6 +2800,19 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       className="w-20 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums"
                     />
                     <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">seg</span>
+                    <input
+                      type="text"
+                      value={draftPod.decisionUrl ?? ''}
+                      onChange={(e) =>
+                        setDraftPod((p) => ({
+                          ...p,
+                          decisionUrl: e.target.value.trim() ? e.target.value : undefined,
+                        }))
+                      }
+                      placeholder="URL de decisión propia (opcional)"
+                      title="Endpoint /ad-decision de esta ventana. Vacío: usa el conector global."
+                      className="min-w-[220px] flex-1 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 font-mono text-[11px] text-slate-900 dark:text-slate-100"
+                    />
                     <button
                       type="button"
                       disabled={busy}
@@ -2621,20 +2821,45 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     >
                       Guardar Avail
                     </button>
+                    {podAirInfo && (
+                      <span
+                        className={`rounded px-2 py-1 font-mono text-[10px] font-semibold ${
+                          podAirWarning
+                            ? 'bg-amber-100 text-amber-900 border border-amber-500/60 dark:bg-amber-950/50 dark:text-amber-200'
+                            : 'bg-slate-100 text-slate-600 border border-slate-300 dark:bg-[#1B2433] dark:text-slate-300 dark:border-[#2C384D]'
+                        }`}
+                        title={
+                          podAirWarning
+                            ? `Editar ahora obliga a regenerar ~${podAirInfo.estSegments} segmentos (~${Math.max(1, Math.round(podAirInfo.estWarmSec / 60))} min). El precalentado actual se descarta.`
+                            : 'Hay margen para editar y volver a precalentar la tanda.'
+                        }
+                      >
+                        {podAirWarning ? '⚠ ' : ''}
+                        Aire en {Math.max(0, Math.round(podAirInfo.leadSec / 60))} min
+                        {podAirWarning
+                          ? ` · regenerar ~${Math.max(1, Math.round(podAirInfo.estWarmSec / 60))} min`
+                          : ''}
+                      </span>
+                    )}
                     <button
                       type="button"
                       disabled={cacheBusy}
                       onClick={async () => {
-                        if (!window.confirm('¿Limpiar la caché de segmentos HLS? Se regenerarán con el código actual.')) return;
+                        if (
+                          !window.confirm(
+                            '¿Limpiar la caché de segmentos HLS?\n\nSólo se borran los segmentos YA EMITIDOS: lo que está al aire y la próxima tanda precalentada se conservan para no cortar la señal.'
+                          )
+                        )
+                          return;
                         setCacheBusy(true);
                         try {
-                          await playoutApi.clearHlsCache();
-                          setCacheNotice('Caché limpiada');
+                          const res = await playoutApi.clearHlsCache();
+                          setCacheNotice(`Caché: ${res.deleted} borrados, ${res.kept} conservados`);
                         } catch {
                           setCacheNotice('No se pudo limpiar');
                         } finally {
                           setCacheBusy(false);
-                          window.setTimeout(() => setCacheNotice(null), 2500);
+                          window.setTimeout(() => setCacheNotice(null), 4000);
                         }
                       }}
                       title="Borra los segmentos HLS generados para que se regeneren con el código actual"
@@ -2643,6 +2868,104 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       {cacheBusy ? 'Limpiando…' : (cacheNotice ?? 'Limpiar caché')}
                     </button>
                   </div>
+
+                  {(() => {
+                    const entry = poolSync?.pools.find((p) => p.id === draftPod.id);
+                    const reachable = poolSync?.reachable;
+                    const moduleCount = entry?.module.length ?? 0;
+                    const expectedCount = entry?.expected.length ?? 0;
+                    const tone = !poolSync
+                      ? 'border-slate-300 dark:border-[#2C384D] bg-white dark:bg-[#131924] text-slate-600 dark:text-slate-300'
+                      : !reachable
+                        ? 'border-red-400 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-200'
+                        : !entry
+                          ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+                          : entry.mode === 'rotation'
+                            ? 'border-slate-400 bg-slate-100 dark:bg-[#1B2433] text-slate-700 dark:text-slate-200'
+                            : entry.synced
+                              ? 'border-emerald-400 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                              : 'border-amber-400 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200';
+                    const label = !poolSync
+                      ? 'Consultando el módulo…'
+                      : !reachable
+                        ? poolSync.reason || 'Módulo no disponible'
+                        : !entry
+                          ? 'Esta tanda aún no está en el módulo'
+                          : entry.mode === 'rotation'
+                            ? 'Módulo en rotación: el orden del editor no se aplica'
+                            : entry.synced
+                              ? 'Orden sincronizado con el módulo'
+                              : 'El módulo tiene otro orden';
+                    return (
+                      <div className={`shrink-0 rounded-[3px] border px-3 py-2 text-[11px] ${tone}`}>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold">{label}</span>
+                          {entry && (
+                            <span className="font-mono tabular-nums">
+                              PUIG {expectedCount} · módulo {moduleCount}
+                            </span>
+                          )}
+                          {entry?.syncedAt && (
+                            <span className="opacity-80">
+                              sync {new Date(entry.syncedAt).toLocaleTimeString('es')}
+                            </span>
+                          )}
+                          {entry && entry.missingInModule.length > 0 && (
+                            <span className="font-semibold">
+                              faltan {entry.missingInModule.length} por importar
+                            </span>
+                          )}
+                          {entry && entry.extraInModule.length > 0 && (
+                            <span>sobran {entry.extraInModule.length} en el módulo</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void refreshPoolSync()}
+                            className="ml-auto inline-flex items-center gap-1 rounded border border-current px-2 py-0.5 font-semibold"
+                          >
+                            <RefreshCw className="h-3 w-3" /> Verificar
+                          </button>
+                          {entry && reachable && entry.mode === 'ordered' && !entry.synced && (
+                            <button
+                              type="button"
+                              disabled={poolSyncBusy}
+                              onClick={() => void pushPoolOrder()}
+                              className="rounded bg-[#2F6FED] px-2 py-0.5 font-semibold text-white disabled:opacity-50"
+                            >
+                              {poolSyncBusy ? 'Enviando…' : 'Reenviar orden'}
+                            </button>
+                          )}
+                        </div>
+                        {entry && !entry.synced && entry.mode === 'ordered' && (
+                          <details className="mt-1">
+                            <summary className="cursor-pointer opacity-80">
+                              Ver posición actual en el módulo
+                            </summary>
+                            <ol className="mt-1 grid gap-0.5 font-mono text-[10px] sm:grid-cols-2">
+                              {entry.module.map((item, index) => (
+                                <li key={`${item.id}-${index}`} className="truncate">
+                                  <span className="inline-block w-5 text-right opacity-70">
+                                    {index + 1}.
+                                  </span>{' '}
+                                  {item.title}
+                                </li>
+                              ))}
+                              {entry.module.length === 0 && <li className="opacity-70">(vacío)</li>}
+                            </ol>
+                            {entry.missingInModule.length > 0 && (
+                              <div className="mt-1">
+                                Sin importar:{' '}
+                                {entry.expected
+                                  .filter((item) => entry.missingInModule.includes(item.id))
+                                  .map((item) => item.title)
+                                  .join(', ')}
+                              </div>
+                            )}
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   <div className="flex-1 min-h-0 overflow-y-auto rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#0B0F16] divide-y divide-slate-200 dark:divide-[#1B2433]">
                     {state.ad.pods.map((pod) => (
@@ -3664,7 +3987,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       }`}
                     >
                       <div className="flex items-start justify-between gap-1">
-                        <span className="truncate">{blockLabel}</span>
+                        <span className="min-w-0 flex-1 truncate">
+                          {blockLabel}
+                          {sourceItem && normalizeFadeMs(sourceItem.fadeMs) > 0 && (
+                            <span
+                              className="ml-1 rounded bg-black/40 px-1 font-mono text-[9px] font-bold text-white"
+                              title={`Fundido a negro ${(normalizeFadeMs(sourceItem.fadeMs) / 1000).toFixed(2)} s en las puntas del grupo`}
+                            >
+                              ◐ {(normalizeFadeMs(sourceItem.fadeMs) / 1000).toFixed(2)}s
+                            </span>
+                          )}
+                        </span>
                         {showControls && sourceItem && (
                           <div className="flex items-center gap-0.5 shrink-0">
                             {itemIdx > 0 && (
@@ -4081,7 +4414,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                 {selectedProgItem ? (
                   <div className="space-y-3">
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Bloque Seleccionado: {selectedProgItem.title} ({selectedProgItem.durationSec}s)
+                      Bloque Seleccionado: {selectedProgItem.title} ({itemAiredSpan(selectedProgItem).durationSec}s)
+                      {lockedPartitionSpan(selectedProgItem) && (
+                        <span className="ml-2 rounded bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                          capítulo fijo · {Math.round(itemAiredSpan(selectedProgItem).durationSec)}s
+                        </span>
+                      )}
                     </div>
 
                     {(selectedProgItem.itemType === 'slate' ||
@@ -4133,8 +4471,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                     </div>
 
                     <div className="space-y-1.5">
-                      <div className="font-semibold text-slate-800 dark:text-slate-200">Marcadores SCTE-35:</div>
-                      <label className="flex items-center gap-2 text-slate-800 dark:text-slate-200">
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">Marcadores SCTE-35:</div>                      <label className="flex items-center gap-2 text-slate-800 dark:text-slate-200">
                         <input
                           type="checkbox"
                           checked={selectedProgItem.scteEmitCueOut ?? selectedProgItem.itemType === 'ad_pod'}
@@ -4167,6 +4504,49 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         Emitir CUE-IN Return al finalizar tanda
                       </label>
                     </div>
+
+                    {(selectedProgItem.itemType === 'ad_pod' ||
+                      selectedProgItem.itemType === 'bumper' ||
+                      selectedProgItem.itemType === 'slate') && (
+                      <div className="space-y-1 rounded border border-slate-300 bg-slate-100/70 px-2 py-1.5 dark:border-[#2C384D] dark:bg-[#131A24]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Fundido a negro:
+                          </span>
+                          <select
+                            value={normalizeFadeMs(selectedProgItem.fadeMs)}
+                            onChange={(e) => {
+                              const fadeMs = normalizeFadeMs(Number(e.target.value));
+                              setDraftProgram((p) => ({
+                                ...p,
+                                items: p.items.map((i) =>
+                                  i.id === selectedProgItem.id
+                                    ? { ...i, fadeMs: fadeMs > 0 ? fadeMs : undefined }
+                                    : i
+                                ),
+                              }));
+                            }}
+                            className="w-36 rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 text-slate-900 dark:text-slate-100"
+                          >
+                            {FADE_OPTIONS_MS.map((ms) => (
+                              <option key={ms} value={ms}>
+                                {ms === 0 ? 'Corte duro' : `${(ms / 1000).toFixed(2)} s`}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <p className="text-[10.5px] leading-snug text-slate-600 dark:text-slate-400">
+                          Se aplica al grupo contiguo: una entrada y una salida. Dos bloques pegados (tanda
+                          + imagen de planta) no llevan fundido entre ellos.
+                        </p>
+                        {interruptNeighbor(selectedProgItem) && (
+                          <p className="text-[10.5px] leading-snug text-emerald-700 dark:text-emerald-300">
+                            Este bloque está pegado a otro de interrupción: comparten una sola entrada y
+                            una sola salida.
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-slate-800 dark:text-slate-200">Event ID Asociado:</span>
@@ -4354,6 +4734,20 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         className="mt-1 w-full rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:text-slate-100"
                       />
                     </label>
+
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <a
+                        href="/admodule/"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded border border-emerald-600 bg-emerald-50 px-2 py-1 font-semibold text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-200"
+                      >
+                        Abrir módulo de publicidad (campañas, creativos, pools)
+                      </a>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        El player oficial recibe los spots por <span className="font-mono">/api/onair</span>.
+                      </span>
+                    </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <label className="block">

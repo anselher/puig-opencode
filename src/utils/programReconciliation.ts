@@ -27,6 +27,30 @@ export function itemSourceRange(item: ProgramSlotItem): { inSec: number; outSec:
   return { inSec, outSec };
 }
 
+/**
+ * Rango que realmente emite el programa para un ítem. Con partición por
+ * fronteras, `expandProgram` hace mandar al capítulo sobre el recorte guardado
+ * del ítem. El detector de nodos de frontera debe usar el mismo rango; si no,
+ * compara 612 s guardados contra un corte real en 616 s y nunca encuentra la
+ * frontera donde el operador puso el nodo.
+ */
+export function effectiveItemRange(
+  item: ProgramSlotItem,
+  cues: VodCueMap
+): { inSec: number; outSec: number } {
+  const base = itemSourceRange(item);
+  if (!item.assetId) return base;
+  const entry = cues[item.assetId];
+  const segment =
+    item.segmentId && entry
+      ? entry.segments.find((candidate) => candidate.id === item.segmentId)
+      : undefined;
+  if (entry?.boundaries?.length && segment) {
+    return { inSec: segment.inSec, outSec: segment.outSec };
+  }
+  return base;
+}
+
 export function mergeHiddenRanges(
   ranges?: Array<{ startSec: number; endSec: number }>
 ): Array<{ startSec: number; endSec: number }> {
@@ -109,8 +133,8 @@ export function findBoundaryNodeSuggestions(
     const right = items[index + 1];
     if (!left.assetId || left.assetId !== right.assetId) continue;
     if (!isContentItem(left) || !isContentItem(right)) continue;
-    const leftRange = itemSourceRange(left);
-    const rightRange = itemSourceRange(right);
+    const leftRange = effectiveItemRange(left, cues);
+    const rightRange = effectiveItemRange(right, cues);
     if (Math.abs(leftRange.outSec - rightRange.inSec) > EPS) continue;
 
     const entry = cues[left.assetId];

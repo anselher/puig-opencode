@@ -28,10 +28,11 @@ export const MEDIA_MASTERS_DIR = path.resolve(WORKSPACE_ROOT, 'media-masters');
 const SERVER_VIDEO_LIBRARY_DIR =
   process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
 
-// 400 segmentos ≈ 26 min. Una tanda de 5 min con transcode exacto son ~75
-// segmentos que deben seguir en caché hasta el CUE-OUT (8 min de antelación)
-// sin que el cap los borre por la actividad del vivo.
-const MAX_CACHED_SEGMENTS = 520;
+// 3000 segmentos ≈ 3 h de emisión (~4 GB): la tanda precalentada (5 min), el
+// slate del feed limpio, el programa siguiente precalentado entero y la ventana
+// viva caben a la vez. Con 520 el cap purgaba material ya precalentado y se
+// volvía a transcodificar justo al aire (imagen negra/congelada en la tanda).
+const MAX_CACHED_SEGMENTS = 3000;
 const MAX_CONCURRENT_FFMPEG = 2;
 
 export interface SegmentEncodeSpec {
@@ -64,13 +65,61 @@ export interface SegmentEncodeSpec {
    * EXT-X-PROGRAM-DATE-TIME por segmento para anclarlo al reloj del canal.
    */
   serveDirect?: boolean;
+  /**
+   * Conserva el PTS del origen al re-encodear. Necesario en los bordes
+   * recortados de un ítem servido en directo: si el fragmento anterior es una
+   * copia tal cual (PTS del origen, p. ej. 129 s) y el borde se encodea con
+   * `-output_ts_offset` epoch, hls.js ve un salto de ~40000 s y congela la
+   * reproducción. Con `-copyts` y sin offset, el borde continúa la línea de
+   * tiempo del origen y el empalme es invisible.
+   */
+  preservePts?: boolean;
 }
 
-interface ExternalAdCacheEntry {
+export interface ExternalAdCacheEntry {
   fetchedAt: number;
   expiresAt: number;
   spots: ExternalAdSpotResponse[];
   usedFallback: boolean;
+  decisionId?: string;
+  breakStartSecOfDay: number;
+  breakEndSecOfDay: number;
+  availId?: string;
+  eventId?: string;
+}
+
+/** Clave estable de la decisión: pausa concreta, no solo el evento. */
+export function adDecisionCacheKey(
+  gridSlotId: string,
+  eventId: string,
+  breakStartSecOfDay: number
+): string {
+  return `${gridSlotId}:${eventId}:${Math.round(breakStartSecOfDay)}`;
+}
+
+/** Decisión ya congelada para una pausa. La usa `/api/onair`. */
+export function getCachedAdDecision(cacheKey: string): ExternalAdCacheEntry | null {
+  return externalAdCache.get(cacheKey) ?? null;
+}
+
+export interface EncoderStatus {
+  active: number;
+  queued: number;
+  inFlight: number;
+  at: number;
+}
+
+/**
+ * Actividad real de ffmpeg. El monitor la muestra para distinguir una
+ * codificación de verdad de un simple reintento de red del HLS.
+ */
+export function getEncoderStatus(): EncoderStatus {
+  return {
+    active: activeFfmpegCount,
+    queued: ffmpegWaiters.length,
+    inFlight: inFlightEncodes.size,
+    at: Date.now(),
+  };
 }
 
 const segmentSpecMemory = new Map<string, SegmentEncodeSpec>();
@@ -87,6 +136,8 @@ let activeFfmpegCount = 0;
 interface FfmpegWaiter {
   prio: number;
   seq: number;
+  /** Hora de aire del segmento (epoch s). Ordena la cola por urgencia real. */
+  deadline: number;
   start: () => void;
 }
 const ffmpegWaiters: FfmpegWaiter[] = [];
@@ -109,7 +160,7 @@ function ffmpegSlotLimit(priority: number): number {
   return priority > 0 ? Math.max(1, MAX_CONCURRENT_FFMPEG - 1) : MAX_CONCURRENT_FFMPEG;
 }
 
-function acquireFfmpegSlot(priority = 0): Promise<void> {
+function acquireFfmpegSlot(priority = 0, deadline = Number.POSITIVE_INFINITY): Promise<void> {
   if (activeFfmpegCount < ffmpegSlotLimit(priority)) {
     activeFfmpegCount++;
     return Promise.resolve();
@@ -118,12 +169,17 @@ function acquireFfmpegSlot(priority = 0): Promise<void> {
     ffmpegWaiters.push({
       prio: priority,
       seq: ffmpegWaiterSeq++,
+      deadline,
       start: () => {
         activeFfmpegCount++;
         resolve();
       },
     });
-    ffmpegWaiters.sort((a, b) => a.prio - b.prio || a.seq - b.seq);
+    // Misma prioridad: primero el segmento que sale antes al aire. Si el
+    // precalentado arranca tarde (reinicio, recompilación de la parrilla), al
+    // menos entrega en orden el principio de la tanda en vez de un segmento
+    // cualquiera de la mitad.
+    ffmpegWaiters.sort((a, b) => a.prio - b.prio || a.deadline - b.deadline || a.seq - b.seq);
   });
 }
 
@@ -135,13 +191,55 @@ function releaseFfmpegSlot(): void {
   if (next) next.start();
 }
 
-export function clearHlsCache(options: { specs?: boolean } = {}): void {
+/** Cuántos de esos segmentos ya están en disco (para el log de precalentado). */
+export function countReadySegments(segFiles: string[]): number {
+  let ready = 0;
+  for (const segFile of segFiles) {
+    try {
+      if (fs.existsSync(path.join(HLS_CACHE_DIR, segFile))) ready++;
+    } catch {
+      // ignore
+    }
+  }
+  return ready;
+}
+
+export function clearHlsCache(
+  options: { specs?: boolean; force?: boolean; keepBehindSec?: number } = {}
+): { deleted: number; kept: number } {
+  let deleted = 0;
+  let kept = 0;
   try {
+    const nowSec = Date.now() / 1000;
+    // Por defecto sólo se borra lo YA EMITIDO. Vaciar la caché mientras hay algo
+    // al aire (o una tanda precalentada a minutos del CUE-OUT) deja al
+    // reproductor sin segmentos: imagen congelada y silencio hasta que se
+    // vuelven a fabricar. Con force=1 se vacía todo, como antes.
+    const keepBehindSec = options.keepBehindSec ?? 10;
     if (fs.existsSync(HLS_CACHE_DIR)) {
       for (const name of fs.readdirSync(HLS_CACHE_DIR)) {
-        if (name.endsWith('.ts')) {
-          fs.unlinkSync(path.join(HLS_CACHE_DIR, name));
+        if (!name.endsWith('.ts')) continue;
+        if (!options.force) {
+          let pts = 0;
+          let dur = 0;
+          try {
+            const spec = JSON.parse(
+              fs.readFileSync(path.join(HLS_SPECS_DIR, `${name}.json`), 'utf-8')
+            ) as SegmentEncodeSpec;
+            pts = spec.ptsOffset || 0;
+            dur = spec.durationSec || 0;
+          } catch {
+            // sin spec no se puede saber si está al aire: se conserva
+            kept++;
+            continue;
+          }
+          if (pts + dur > nowSec - keepBehindSec) {
+            kept++;
+            continue;
+          }
         }
+        fs.unlinkSync(path.join(HLS_CACHE_DIR, name));
+        deleted++;
       }
     }
     // Los specs NO se borran por defecto: describen la geometría del segmento y
@@ -161,6 +259,7 @@ export function clearHlsCache(options: { specs?: boolean } = {}): void {
   } catch {
     // ignore cleanup errors
   }
+  return { deleted, kept };
 }
 
 function enforceCacheCap(): void {
@@ -842,6 +941,38 @@ export function probeMediaTechnicalMeta(filePath: string): Promise<{
   });
 }
 
+/**
+ * Primer PTS de vídeo de un .ts del origen. Los segmentos directos conservan el
+ * PTS del archivo, así que un borde re-encodeado debe empezar exactamente ahí
+ * (y no en el epoch) para que hls.js no vea un salto dentro del mismo ítem.
+ * Se cachea por ruta: los HLS de videoteca no cambian.
+ */
+const videoStartProbeCache = new Map<string, number | null>();
+function probeVideoStartSec(filePath: string): Promise<number | null> {
+  if (videoStartProbeCache.has(filePath)) {
+    return Promise.resolve(videoStartProbeCache.get(filePath) ?? null);
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=start_time',
+        '-of', 'csv=p=0',
+        filePath,
+      ],
+      { timeout: 4000 },
+      (err, stdout) => {
+        const value = err ? NaN : Number(String(stdout).trim().split('\n')[0]);
+        const result = Number.isFinite(value) ? value : null;
+        videoStartProbeCache.set(filePath, result);
+        resolve(result);
+      }
+    );
+  });
+}
+
 function hasAudioStream(filePath: string): Promise<boolean> {
   if (audioProbeCache.has(filePath)) {
     return Promise.resolve(audioProbeCache.get(filePath)!);
@@ -906,7 +1037,7 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
   }
 
   const requestStartedAt = Date.now();
-  await acquireFfmpegSlot(priority);
+  await acquireFfmpegSlot(priority, spec.ptsOffset);
   const slotWaitMs = Date.now() - requestStartedAt;
   if (process.env.PUIG_DEBUG_ENC === '1' && slotWaitMs > 120) {
     console.log(`[slot] wait=${slotWaitMs}ms prio=${priority} ${spec.segFile}`);
@@ -921,6 +1052,7 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
     const fps = spec.targetFps > 0 ? spec.targetFps : 30;
     const gop = Math.max(2, Math.round(fps * Math.max(0.1, spec.durationSec)));
     const vsync = spec.rateMode === 'CFR' ? 'cfr' : 'vfr';
+    const preserve = spec.preservePts === true;
     // tpad: si el origen se acaba antes que el segmento (duración real menor
     // que la declarada, típico en spots de videoteca), se repite el último
     // frame hasta completar. Sin esto el EXTINF promete más de lo que dura el
@@ -954,8 +1086,8 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
       // durar EXACTAMENTE lo que declara el EXTINF. Sin este -t de salida, el
       // último frame AAC (1024 muestras = 21,3 ms) se pasaba del corte y cada
       // segmento acababa ~32 ms más largo que el siguiente inicio.
-      '-t', spec.durationSec.toFixed(3),
-      '-output_ts_offset', offset,
+      ...(offset ? ['-t', spec.durationSec.toFixed(3)] : []),
+      ...(offset ? ['-output_ts_offset', offset] : []),
       '-f', 'mpegts',
       outPath,
     ];
@@ -1045,7 +1177,22 @@ async function encodeSegmentBuffer(spec: SegmentEncodeSpec, priority = 0): Promi
                 exactArgs.push('-vf', scaleChain, '-map', '0:v:0', '-map', '0:a:0?');
                 exactArgs.push('-af', 'apad', '-shortest');
               }
-              exactArgs.push(...encodeCommonArgs);
+              // Borde recortado de un ítem servido en directo: se re-encoda en
+              // su propio PTS de origen (no el epoch), para que el empalme con
+              // la copia tal cual anterior no salte en hls.js. -ss como opción
+              // de salida rebasa el corte a 0; el offset recoloca el primer
+              // frame en el instante exacto del origen.
+              let edgeCommon = encodeCommonArgs;
+              if (preserve) {
+                const basePts = await probeVideoStartSec(covering[0].fullPath);
+                if (basePts !== null) {
+                  edgeCommon = makeEncodeCommonArgs(
+                    tmpOut,
+                    (basePts + offsetInFirst).toFixed(3)
+                  );
+                }
+              }
+              exactArgs.push(...edgeCommon);
               await runFfmpegToFile(exactArgs, tmpOut, 15000);
               encodedFromMedia = true;
             } catch {
@@ -1273,7 +1420,14 @@ function buildSegmentKey(spec: Omit<SegmentEncodeSpec, 'segFile'>): string {
         spec.targetFps,
         spec.rateMode,
         spec.durationSec,
-        Number(spec.ptsOffset.toFixed(3)),
+        // En los segmentos directos (sin ffmpeg) el ptsOffset es la hora de la
+        // petición del manifiesto. Si entra en el hash, cada refresco del
+        // live-player.m3u8 cambia la URI de los mismos fragmentos y hls.js lo
+        // rechaza con "media sequence mismatch" (cortaba cada 4 s). La clave
+        // debe depender solo del contenido servido, no de cuándo se pidió.
+        // Los bordes con preservePts se anclan al PTS del origen, así que
+        // tampoco dependen de la hora de emisión: misma clave en cada pase.
+        spec.serveDirect || spec.preservePts ? '' : Number(spec.ptsOffset.toFixed(3)),
         spec.srcStartSec,
         spec.assetSlug || '',
         spec.hlsPresegmentedBy || '',
@@ -1281,6 +1435,7 @@ function buildSegmentKey(spec: Omit<SegmentEncodeSpec, 'segFile'>): string {
         spec.externalMediaUrl || '',
         spec.localHlsDir || '',
         spec.serveDirect ? 'direct' : '',
+        spec.preservePts ? 'copyts-v3' : '',
         spec.localFilePath ? '' : spec.title,
         spec.localFilePath ? '' : spec.badge,
       ])
@@ -1543,6 +1698,28 @@ function registerSegmentSpec(rawSpec: Omit<SegmentEncodeSpec, 'segFile'>): strin
   return segFile;
 }
 
+export function getDirectSegmentPath(segFile: string): string | null {
+  const cleanName = path.basename(segFile);
+  if (!/^seg_[a-f0-9]{16,32}\.ts$/.test(cleanName)) return null;
+  let spec = segmentSpecMemory.get(cleanName) as SegmentEncodeSpec | undefined;
+  if (!spec) {
+    try {
+      const specFile = path.join(HLS_SPECS_DIR, `${cleanName}.json`);
+      if (fs.existsSync(specFile)) {
+        spec = JSON.parse(fs.readFileSync(specFile, 'utf-8')) as SegmentEncodeSpec;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!spec || !spec.serveDirect || !spec.localFilePath) return null;
+  try {
+    return fs.existsSync(spec.localFilePath) ? spec.localFilePath : null;
+  } catch {
+    return null;
+  }
+}
+
 export function getOrEncodeHlsSegment(segFile: string, priority = 0): Promise<Buffer> | null {
   const cleanName = path.basename(segFile);
   if (!/^seg_[a-f0-9]{16,32}\.ts$/.test(cleanName)) {
@@ -1615,7 +1792,14 @@ function prewarmSegments(segFiles: string[], warmAhead = false, priority = 1): v
   }
 }
 
-function triggerNonBlockingAdPrefetch(params: {
+/** Sufijo de caché para una decisión dirigida a un player concreto. */
+export function adPlayerCacheSuffix(playerUrl: string): string {
+  if (!playerUrl) return '';
+  const hash = crypto.createHash('sha1').update(playerUrl).digest('hex').slice(0, 12);
+  return `:p:${hash}`;
+}
+
+export function triggerNonBlockingAdPrefetch(params: {
   cacheKey: string;
   availId: string;
   availName: string;
@@ -1623,18 +1807,37 @@ function triggerNonBlockingAdPrefetch(params: {
   durationSec: number;
   rating: string;
   category: string;
+  /** Programa al aire: identidad para el targeting de tandas. */
+  programId?: string;
+  programName?: string;
   channelSlug: string;
   connector: ExternalAdConnectorConfig;
+  /** URL propia de la ventana; si falta, se usa la del conector. */
+  decisionUrl?: string;
+  breakStartSecOfDay: number;
+  breakEndSecOfDay: number;
+  nowSecOfDay: number;
+  nowMs: number;
+  /** URL del player que pide la decisión; vacío = decisión de canal. */
+  playerUrl?: string;
 }): void {
-  if (!params.connector.enabled || params.connector.mode !== 'external_api' || !params.connector.endpointUrl.trim()) {
-    return;
-  }
+  if (params.connector.mode !== 'external_api') return;
+  const endpoint = String(params.decisionUrl || params.connector.endpointUrl || '').trim();
+  if (!endpoint) return;
   const existing = externalAdCache.get(params.cacheKey);
   if (existing && existing.expiresAt > Date.now()) return;
   if (inFlightAdPrefetches.has(params.cacheKey)) return;
 
-  const urlCheck = validateSafeExternalHttpUrl(params.connector.endpointUrl);
-  if (!urlCheck.ok) return;
+  const urlCheck = (() => {
+    try {
+      const url = new URL(endpoint);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+      return url;
+    } catch {
+      return null;
+    }
+  })();
+  if (!urlCheck) return;
 
   inFlightAdPrefetches.add(params.cacheKey);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -1643,8 +1846,14 @@ function triggerNonBlockingAdPrefetch(params: {
   }
 
   const timeoutMs = Math.max(250, Math.min(5000, params.connector.timeoutMs || 1500));
+  // La decisión queda congelada hasta 5 s después del CUE-IN. El fin se ancla
+  // a la hora absoluta de la pausa, no a "ahora + duración": si se pide antes
+  // del CUE-OUT, "ahora + 300s" cae a mitad de la pausa y volvía a decidir.
+  const breakEndMs =
+    params.nowMs + (params.breakEndSecOfDay - params.nowSecOfDay) * 1000;
+  const expiresAt = Math.max(params.nowMs + 30_000, breakEndMs + 5000);
 
-  fetch(urlCheck.url.toString(), {
+  fetch(urlCheck.toString(), {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -1655,42 +1864,67 @@ function triggerNonBlockingAdPrefetch(params: {
       durationSec: params.durationSec,
       rating: params.rating,
       category: params.category,
+      programId: params.programId || '',
+      programName: params.programName || '',
       scheduledAt: new Date().toISOString(),
+      playerUrl: params.playerUrl || '',
     }),
     signal: AbortSignal.timeout(timeoutMs),
   })
     .then(async (resp) => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as { spots?: ExternalAdSpotResponse[] };
+      const json = (await resp.json()) as {
+        spots?: ExternalAdSpotResponse[];
+        decisionId?: string;
+        usedFallback?: boolean;
+      };
       const validSpots: ExternalAdSpotResponse[] = [];
       let total = 0;
       for (const s of Array.isArray(json.spots) ? json.spots : []) {
-        const dur = Math.max(1, Math.round(Number(s.durationSec) || 0));
-        if (dur <= 0 || total + dur > params.durationSec) continue;
-        const safeUrl = s.mediaUrl ? validateSafeExternalHttpUrl(s.mediaUrl) : { ok: false as const };
-        if (!safeUrl.ok) continue;
+        const dur = Math.max(0.04, Math.round((Number(s.durationSec) || 0) * 1000) / 1000);
+        if (!(dur > 0) || total + dur > params.durationSec + 0.05) continue;
+        const isVast = s.kind === 'vast';
+        const safeTag = isVast && s.vastTagUrl ? validateSafeExternalHttpUrl(s.vastTagUrl) : { ok: false as const };
+        const safeUrl = !isVast && s.mediaUrl ? validateSafeExternalHttpUrl(s.mediaUrl) : { ok: false as const };
+        if (isVast && !safeTag.ok) continue;
+        if (!isVast && !safeUrl.ok) continue;
         validSpots.push({
           spotId: String(s.spotId || `spot-${validSpots.length + 1}`),
           title: String(s.title || 'Spot Comercial Externo'),
-          mediaUrl: safeUrl.url.toString(),
+          mediaUrl: safeUrl.ok ? safeUrl.url.toString() : '',
           durationSec: dur,
+          inSec: Number(s.inSec) > 0 ? Number(s.inSec) : undefined,
           creativeUpid: s.creativeUpid ? String(s.creativeUpid) : undefined,
+          campaignId: s.campaignId ? String(s.campaignId) : undefined,
+          decisionId: json.decisionId ? String(json.decisionId) : s.decisionId ? String(s.decisionId) : undefined,
+          role: s.role ? String(s.role) : undefined,
+          kind: isVast ? 'vast' : 'hosted',
+          vastTagUrl: safeTag.ok ? safeTag.url.toString() : undefined,
         });
         total += dur;
       }
       externalAdCache.set(params.cacheKey, {
         fetchedAt: Date.now(),
-        expiresAt: Date.now() + 90_000,
+        expiresAt,
         spots: validSpots,
-        usedFallback: validSpots.length === 0,
+        usedFallback: validSpots.length === 0 || json.usedFallback === true,
+        decisionId: json.decisionId,
+        breakStartSecOfDay: params.breakStartSecOfDay,
+        breakEndSecOfDay: params.breakEndSecOfDay,
+        availId: params.availId,
+        eventId: params.scteEventId,
       });
     })
     .catch(() => {
       externalAdCache.set(params.cacheKey, {
         fetchedAt: Date.now(),
-        expiresAt: Date.now() + 30_000,
+        expiresAt: Math.min(expiresAt, Date.now() + 30_000),
         spots: [],
         usedFallback: true,
+        breakStartSecOfDay: params.breakStartSecOfDay,
+        breakEndSecOfDay: params.breakEndSecOfDay,
+        availId: params.availId,
+        eventId: params.scteEventId,
       });
     })
     .finally(() => {
@@ -1735,6 +1969,17 @@ export function buildLiveHlsManifest(params: {
    * que no deben recibir los spots.
    */
   replaceAdsWithSlate?: boolean;
+  /**
+   * Emite las etiquetas SCTE-35 (`#EXT-X-CUE-OUT`, `#EXT-X-CUE-IN`,
+   * `#EXT-X-DATERANGE`). La playlist "clean" lo desactiva; la del player lo
+   * mantiene. El filtrado se hace aquí, no en el servidor por líneas de texto.
+   */
+  emitScte35?: boolean;
+  /**
+   * Slate a usar en la pausa. Permite separar el slate neutro del player del
+   * slate legacy de proveedores. Si es `null`, no hay slate.
+   */
+  slateSlugOverride?: string | null;
 }): string {
   const {
     schedule,
@@ -1783,6 +2028,17 @@ export function buildLiveHlsManifest(params: {
   ];
 
   const createdSegFiles: string[] = [];
+
+  /**
+   * Cierra el manifiesto. El filtrado de SCTE-35 se hace aquí y no en el
+   * servidor: el motor sabe qué etiquetas emitió y no hay que re-parsear texto.
+   */
+  const finish = (): string => {
+    if (params.emitScte35 !== false) return lines.join('\n');
+    return lines
+      .filter((line) => !/^#EXT-X-(CUE-(OUT|IN)|DATERANGE)/.test(line.trim()))
+      .join('\n');
+  };
 
   if (loop.active) {
     const fallbackLoopItem = {
@@ -1883,7 +2139,7 @@ export function buildLiveHlsManifest(params: {
     }
 
     prewarmSegments(createdSegFiles, params.warmAhead, params.prewarmPriority ?? 1);
-    return lines.join('\n');
+    return finish();
   }
 
   // LINEAR SCHEDULE MODE
@@ -1911,26 +2167,49 @@ export function buildLiveHlsManifest(params: {
       lines.push(`/api/hls/segments/${segFile}`);
     }
     prewarmSegments(createdSegFiles, params.warmAhead, params.prewarmPriority ?? 1);
-    return lines.join('\n');
+    return finish();
   }
 
-  // Trigger non-blocking prefetch if an external ad server is configured and an avail item is playing/upcoming
-  if (adConnector?.enabled && adConnector.mode === 'external_api' && adConnector.endpointUrl.trim()) {
+  // Prefetch de la decisión externa. Se pide una sola vez por pausa y queda
+  // congelada hasta el CUE-IN; el player la lee de la caché con /api/onair.
+  if (adConnector?.mode === 'external_api') {
     const upcomingScte = schedule.queue.find(
       (q) => q.endSecOfDay > clock.secOfDay && q.startSecOfDay <= clock.secOfDay + 90 && q.scte35?.eventId
     );
     if (upcomingScte && upcomingScte.scte35?.eventId) {
-      const matchedAvail = avails?.find((a) => String(a.scte35.spliceEventId) === upcomingScte.scte35?.eventId);
+      const eventId = upcomingScte.scte35.eventId;
+      const matchedAvail = avails?.find(
+        (a) =>
+          String(a.scte35.spliceEventId) === eventId ||
+          (Boolean(upcomingScte.scte35?.upid) && a.scte35.upid === upcomingScte.scte35?.upid)
+      );
+      const availSec =
+        upcomingScte.scte35.availSec ?? matchedAvail?.targetDurationSec ?? upcomingScte.durationSec;
+      let breakStart = upcomingScte.startSecOfDay;
+      let breakEnd = upcomingScte.endSecOfDay;
+      if (upcomingScte.scte35.signal === 'CUE-OUT') {
+        breakEnd = breakStart + availSec;
+      } else if (upcomingScte.scte35.signal === 'CUE-IN') {
+        breakEnd = upcomingScte.endSecOfDay;
+        breakStart = breakEnd - availSec;
+      }
       triggerNonBlockingAdPrefetch({
-        cacheKey: `${upcomingScte.gridSlotId}:${upcomingScte.scte35.eventId}`,
-        availId: matchedAvail?.id ?? `avail-${upcomingScte.scte35.eventId}`,
+        cacheKey: adDecisionCacheKey(upcomingScte.gridSlotId, eventId, breakStart),
+        availId: matchedAvail?.id ?? `avail-${eventId}`,
         availName: matchedAvail?.name ?? upcomingScte.title,
-        scteEventId: upcomingScte.scte35.eventId,
-        durationSec: upcomingScte.scte35.availSec ?? upcomingScte.durationSec,
+        scteEventId: eventId,
+        durationSec: availSec,
         rating: upcomingScte.rating,
         category: upcomingScte.programTitle,
+        programId: upcomingScte.programId,
+        programName: upcomingScte.programTitle,
         channelSlug: metadataConfig.channelSlug,
         connector: adConnector,
+        decisionUrl: matchedAvail?.decisionUrl,
+        breakStartSecOfDay: breakStart,
+        breakEndSecOfDay: breakEnd,
+        nowSecOfDay: clock.secOfDay,
+        nowMs: nowDate.getTime(),
       });
     }
   }
@@ -2027,7 +2306,7 @@ export function buildLiveHlsManifest(params: {
         result = null;
         break;
       }
-      result.set(Math.round((bucketStart - gridStart) / segDur), best);
+      result.set(Math.round(best.startSec * 1000) / 1000, best);
     }
     passThroughByItem.set(it.id, result);
     return result;
@@ -2133,11 +2412,38 @@ export function buildLiveHlsManifest(params: {
       const remainingInItem = Math.max(0.04, Math.round((itemGridEnd - targetSecOfDay) * 1000) / 1000);
       let segDuration = Math.round(Math.min(remainingInWindow, remainingInItem) * 1000) / 1000;
 
-      // Check if there is a prefetched external ad spot overriding this item
+      // Cola minúscula (< 0.5 s): un .ts de 1-2 frames deja huecos en el buffer
+      // MSE y atasca a los reproductores. Se descarta la cola y el siguiente ítem
+      // ocupa el resto de la ventana; el reloj sigue continuo porque el cursor
+      // avanza igual. Si el ítem descartado cierra la tanda, el CUE-IN se emite
+      // igual como etiqueta entre segmentos.
+      if (segDuration < 0.5 && remainingInWindow > 0.5 && itemIndex + 1 < schedule.queue.length) {
+        if (item.scte35?.signal === 'CUE-IN') {
+          lines.push('#EXT-X-CUE-IN');
+          openCueEventId = null;
+        }
+        cursorOffsetInWin = Math.round((cursorOffsetInWin + remainingInItem) * 1000) / 1000;
+        continue;
+      }
+
+      // Check if there is a prefetched external ad spot overriding this item.
+      // La clave incluye el inicio de la pausa: el mismo evento puede repetirse
+      // en otra franja y no debe reutilizar una decisión vieja.
       let activeTitle = item.title;
       let externalUrl: string | null = item.externalMediaUrl || null;
       if (item.scte35?.eventId && !externalUrl) {
-        const cachedAd = externalAdCache.get(`${item.gridSlotId}:${item.scte35.eventId}`);
+        let cueStart = item.startSecOfDay;
+        for (let k = itemIndex; k >= 0; k--) {
+          const sig = schedule.queue[k].scte35?.signal;
+          if (sig === 'CUE-IN') break;
+          if (sig === 'CUE-OUT') {
+            cueStart = schedule.queue[k].startSecOfDay;
+            break;
+          }
+        }
+        const cachedAd = externalAdCache.get(
+          adDecisionCacheKey(item.gridSlotId, item.scte35.eventId, cueStart)
+        );
         if (cachedAd && cachedAd.spots.length > 0 && item.itemType === 'ad_creative') {
           const spot = cachedAd.spots[0];
           activeTitle = `${spot.title} [External Ad]`;
@@ -2220,35 +2526,69 @@ export function buildLiveHlsManifest(params: {
             openCueEventId = evId;
           }
         }
-        const remainingSec = Math.max(0, Math.round(blockEndSec - targetSecOfDay));
+        // Se mide contra el FIN DEL BLOQUE, no contra el ítem: el slate es un
+        // flujo continuo y partir los segmentos en cada frontera de spot dejaba
+        // colas de 1-2 frames (0.04 s, 0.16 s) que atascan al reproductor.
+        const remainingExact = Math.max(0, blockEndSec - targetSecOfDay);
+        const remainingSec = Math.ceil(remainingExact);
         const slateSegDur = Math.max(
           0.04,
-          Math.round(Math.min(segDur - cursorOffsetInWin, itemGridEnd - targetSecOfDay) * 1000) / 1000
+          Math.round(Math.min(segDur - cursorOffsetInWin, remainingExact) * 1000) / 1000
         );
         let title = `Tanda en curso · vuelve en ${remainingSec}s`;
         let localFilePath: string | null = resolveLocalMediaFile(slateAsset);
         let localHlsDir: string | null = null;
         let slateSrcStart = 0;
-        const cfgSlug = readPlantaConfig().tandaSlateSlug;
+        const cfgSlug =
+          params.slateSlugOverride !== undefined
+            ? params.slateSlugOverride
+            : readPlantaConfig().tandaSlateSlug;
         const slateDir = resolvePlantaSlateDir(cfgSlug);
         const slateManifest = slateDir ? parseHlsDirManifest(slateDir) : null;
         if (slateManifest && slateManifest.segments.length > 0) {
-          // El slate tiene su cuenta atrás horneada: se entra desplazado para que
-          // termine en 0 justo con la tanda (si el slate es más largo que la pausa).
+          // El slate lleva su cuenta atrás horneada: se entra desplazado para que
+          // termine en 0 justo con el CUE-IN. El avance es SIEMPRE 1:1 con el
+          // reloj del bloque (nunca hacia atrás): alinearlo a la rejilla de 4 s
+          // del slate repetía los primeros segundos y dejaba el final 2-4 s corto.
+          // Cuesta transcodificar el slate (se precalienta con antelación), pero
+          // es la única forma de que no repita y de que acabe exacto.
           const slateEnd = slateManifest.segments[slateManifest.segments.length - 1].endSec;
-          const wanted = Math.max(0, slateEnd - remainingSec);
-          let chosen = slateManifest.segments[0];
-          for (const sg of slateManifest.segments) {
-            if (sg.startSec <= wanted + 1e-6) chosen = sg;
-          }
-          if (chosen.startSec + slateSegDur > slateEnd + 0.001) {
-            chosen = slateManifest.segments[slateManifest.segments.length - 1];
+          const blockStartSec = schedule.queue[adBlockStart].startSecOfDay;
+          const blockDurSec = Math.max(0.001, blockEndSec - blockStartSec);
+          const elapsed = Math.max(0, targetSecOfDay - blockStartSec);
+          // Si el slate es más largo que la pausa, se entra tarde para acabar
+          // justo en su final. Si es más corto, se repite en bucle desde 0: así
+          // una pausa de cualquier duración sigue emitiéndose sin transcodificar
+          // un slate nuevo por cada longitud. Se evita cerrar con una cola de
+          // menos de medio segundo, que atasca a los reproductores.
+          const loopSlate = blockDurSec > slateEnd + 0.04;
+          let wanted: number;
+          if (loopSlate) {
+            wanted = elapsed % slateEnd;
+            if (slateEnd - wanted < 0.5) wanted = 0;
+          } else {
+            const lead = Math.max(0, slateEnd - blockDurSec);
+            wanted = Math.min(Math.max(0, elapsed + lead), Math.max(0, slateEnd - 0.04));
           }
           title = `TANDA · ${cfgSlug}`;
           localFilePath = null;
           localHlsDir = slateDir;
-          slateSrcStart = chosen.startSec;
+          slateSrcStart = Math.round(wanted * 1000) / 1000;
         }
+        const slateSegDurClamped = Math.max(
+          0.04,
+          Math.min(
+            slateSegDur,
+            slateManifest && localHlsDir
+              ? Math.max(
+                  0.04,
+                  Math.round(
+                    (slateManifest.segments[slateManifest.segments.length - 1].endSec - slateSrcStart) * 1000
+                  ) / 1000
+                )
+              : slateSegDur
+          )
+        );
         const segFile = registerSegmentSpec({
           title,
           badge: 'TANDA PUBLICITARIA',
@@ -2257,20 +2597,30 @@ export function buildLiveHlsManifest(params: {
           targetResolution: targetRes,
           targetFps,
           rateMode,
-          durationSec: slateSegDur,
+          durationSec: slateSegDurClamped,
           ptsOffset: Math.round((bucket * segDur + cursorOffsetInWin) * 1000) / 1000,
           srcStartSec: slateSrcStart,
           localFilePath,
           localHlsDir,
           externalMediaUrl: null,
           inSecLabel: slateSrcStart,
-          outSecLabel: slateSrcStart + slateSegDur,
+          outSecLabel: slateSrcStart + slateSegDurClamped,
         });
         createdSegFiles.push(segFile);
-        lines.push(`#EXTINF:${slateSegDur.toFixed(3)},[${item.startClock}] ${title}`);
+        lines.push(`#EXTINF:${slateSegDurClamped.toFixed(3)},[${item.startClock}] ${title}`);
         lines.push(`/api/hls/segments/${segFile}`);
         prevQueueId = item.id;
-        cursorOffsetInWin = Math.round((cursorOffsetInWin + slateSegDur) * 1000) / 1000;
+        // Cierra la pausa en el feed con cues. Sin esto, el bloque de slate
+        // conservaba el CUE-OUT pero el CUE-IN solo aparecía al cambiar de ítem,
+        // y un player que entra al final de la pausa no lo veía nunca.
+        if (
+          targetSecOfDay + slateSegDurClamped >= blockEndSec - 0.03 &&
+          params.emitScte35 !== false
+        ) {
+          lines.push('#EXT-X-CUE-IN');
+          openCueEventId = null;
+        }
+        cursorOffsetInWin = Math.round((cursorOffsetInWin + slateSegDurClamped) * 1000) / 1000;
         if (segDur - cursorOffsetInWin >= 0.04 && itemGridEnd <= winStartSecOfDay) break;
         continue;
       }
@@ -2352,7 +2702,9 @@ export function buildLiveHlsManifest(params: {
         // inicio del segmento de origen: volvería a mostrar exactamente los
         // frames que el operador quitó. Solo se acepta la alineación si el corte
         // ya cae en la rejilla del origen (< 2 ms); si no, se transcode exacto.
-        const trimmedStart = (item.inSec ?? 0) > 0.001;
+        // PUIG_ALIGN_TRIMMED=1 relaja esto: alinea también los recortes (desfase
+        // constante < segDur) para poder copiar sin re-encodear el clip.
+        const trimmedStart = (item.inSec ?? 0) > 0.001 && process.env.PUIG_ALIGN_TRIMMED !== '1';
         if (sameGrid) {
           let bestStart = -1;
           let bestDist = 2.5;
@@ -2368,13 +2720,20 @@ export function buildLiveHlsManifest(params: {
             }
           }
           if (bestStart >= 0 && bestStart < item.outSec - 0.04) {
-            // Nunca retroceder por debajo de lo ya emitido de este ítem.
+            // Nunca retroceder por debajo del punto pedido: repetir contenido es
+            // peor que saltarlo y, sobre todo, hace que el EXTINF/URI de un mismo
+            // bucket dependa de dónde empezó la ventana (el reproductor veía
+            // cambiar el fragmento que estaba por pedir y se congelaba).
             if (trimmedStart && Math.abs(bestStart - srcStartRaw) > 0.002) {
               // Recorte exacto: no se mueve el punto de entrada.
               bestStart = -1;
-            } else if (bestStart < (srcHighWater.get(item.id) ?? 0) - 0.001) {
+            } else if (bestStart < srcStartRaw - 0.002 && process.env.PUIG_ALIGN_TRIMMED !== '1') {
               bestStart = -1;
-            } else if (adBlockIdx.has(itemIndex) && bestStart > srcStartRaw + 0.12) {
+            } else if (
+              adBlockIdx.has(itemIndex) &&
+              bestStart > srcStartRaw + 0.12 &&
+              process.env.PUIG_ALIGN_TRIMMED !== '1'
+            ) {
               // En tanda no se salta contenido: si alinear obliga a saltar hacia
               // adelante, se corta exacto (transcode de ese único bucket).
               bestStart = -1;
@@ -2384,6 +2743,19 @@ export function buildLiveHlsManifest(params: {
           }
         }
       }
+      // Frontera horneada: el ítem arranca fuera de la rejilla del origen. El
+      // primer fragmento es corto (lo que resta de ventana), así que se corta
+      // exacto en `inSec` y se transcode una sola vez; a partir de ahí el cursor
+      // vuelve a caer en la rejilla del origen y todo se copia. Si se dejara la
+      // alineación normal, retrocedería ~1-2 s: repetía el final del ítem anterior
+      // y dejaba el mismo hueco justo después.
+      if (itemOffset <= 0.002 && srcStartRaw > 0.002) {
+        const startsOnSourceGrid = Boolean(
+          vodHls?.segments.some((sg) => Math.abs(sg.startSec - srcStartRaw) <= 0.002)
+        );
+        if (!startsOnSourceGrid) srcStart = srcStartRaw;
+      }
+
       const srcOut = Math.round(Math.min(item.outSec, srcStart + segDuration) * 1000) / 1000;
       // Si el ítem se acaba antes que el bucket (cola corta de un bumper, último
       // tramo de un programa), declarar la duración real: un EXTINF de 4 s con
@@ -2396,7 +2768,7 @@ export function buildLiveHlsManifest(params: {
       // Pase directo: el bucket es exactamente un segmento entero del clip y el
       // ítem entero es pasable, así que se sirve el .ts del origen sin ffmpeg.
       const ptMap = getPassThroughMap(item, itemGridStart, itemGridEnd, specExternalUrl ? null : vodHls);
-      const directSeg = ptMap?.get(Math.round(itemOffset / segDur)) ?? null;
+      const directSeg = ptMap?.get(Math.round(srcStart * 1000) / 1000) ?? null;
       const canGoDirect = Boolean(
         directSeg &&
         !specExternalUrl &&
@@ -2489,5 +2861,467 @@ export function buildLiveHlsManifest(params: {
   }
 
   prewarmSegments(createdSegFiles, params.warmAhead, params.prewarmPriority ?? 1);
+  return finish();
+}
+
+// === Línea de tiempo nativa por ítem (feed del player) ===
+// No usa la rejilla global de 4 s: emite los segmentos del origen tal cual,
+// incluida la cola corta del clip, y el siguiente clip empieza en su propio
+// segmento con discontinuidad. Los clips nunca se recortan ni se re-encodean;
+// el único relleno es el slate del contenedor/parrilla.
+interface NativeSegment {
+  startSec: number;
+  durationSec: number;
+  localFilePath: string;
+  sourceStartSec: number;
+  itemId: string;
+  title: string;
+  assetSlug: string | null;
+  kind: 'program' | 'slate';
+  discontinuity: boolean;
+  /**
+   * El fragmento coincide exactamente con un segmento del origen. Cuando el
+   * corte del ítem cae dentro de un segmento, se marca `false` y el servidor
+   * recorta (una sola vez, queda en caché) en vez de emitirlo entero.
+   */
+  exact?: boolean;
+  /** Carpeta HLS del slate, para que el recorte del borde la resuelva. */
+  localHlsDir?: string | null;
+  /** Sin HLS local: la ventana que lo incluya debe caer al motor legacy. */
+  unsupported?: boolean;
+  cueOut?: { eventId: string; upid: string; availSec: number };
+  cueIn?: boolean;
+  cueInBefore?: boolean;
+  sequence: number;
+}
+
+interface NativeTimelineCache {
+  key: string;
+  builtAt: number;
+  segments: NativeSegment[];
+}
+let nativeTimelineCache: NativeTimelineCache | null = null;
+
+function nativeClockLabel(secOfDay: number): string {
+  const s = Math.max(0, Math.floor(secOfDay)) % 86400;
+  return `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(
+    Math.floor((s % 3600) / 60)
+  ).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function buildNativeTimeline(
+  schedule: CompiledSchedule,
+  metadataConfig: MetadataConfig,
+  slateInfo: SlateInfo
+): NativeSegment[] | null {
+  const cfg = readPlantaConfig();
+  // El feed del player no crea un slate de marca al aire: si no hay un slate
+  // neutro asignado, usa el HLS negro ya pre-renderizado.
+  const slateSlug = cfg.playerSlateSlug ?? 'slate-negro';
+  const slateDir = resolvePlantaSlateDir(slateSlug);
+  const slateManifest = slateDir
+    ? parseHlsDirManifest(slateDir)
+    : parseVodHlsManifest(slateSlug);
+  if (!slateManifest || slateManifest.segments.length === 0) return null;
+
+  const segments: NativeSegment[] = [];
+  let pendingCueIn = false;
+
+  const pushSlate = (
+    startSec: number,
+    endSec: number,
+    cueOut?: { eventId: string; upid: string; availSec: number }
+  ) => {
+    if (endSec <= startSec + 0.001) return;
+    let cursor = startSec;
+    let index = 0;
+    let first = true;
+    while (cursor < endSec - 0.001 && index < 20000) {
+      const source = slateManifest.segments[index % slateManifest.segments.length];
+      // El último tramo se recorta al final exacto del bloque: dejar un hueco
+      // movía el PDT del ítem siguiente respecto al reloj del contenedor y el
+      // reproductor veía un salto de 2-4 s justo al volver del negro.
+      const remain = Math.round((endSec - cursor) * 1000) / 1000;
+      const dur = Math.round(Math.min(source.durationSec, remain) * 1000) / 1000;
+      if (dur < 0.04) break;
+      const exact = Math.abs(dur - source.durationSec) < 0.002;
+      const seg: NativeSegment = {
+        startSec: cursor,
+        durationSec: dur,
+        localFilePath: source.fullPath,
+        sourceStartSec: source.startSec,
+        itemId: `slate-${Math.round(startSec)}`,
+        title: slateInfo.title || 'Continuidad',
+        assetSlug: slateSlug,
+        localHlsDir: slateDir,
+        kind: 'slate',
+        discontinuity: first,
+        exact,
+        sequence: 0,
+      };
+      if (first && cueOut) seg.cueOut = cueOut;
+      if (cueOut && cursor + dur >= endSec - 0.001) seg.cueIn = true;
+      if (pendingCueIn) {
+        seg.cueInBefore = true;
+        pendingCueIn = false;
+      }
+      segments.push(seg);
+      cursor = Math.round((cursor + dur) * 1000) / 1000;
+      first = false;
+      index += 1;
+    }
+    if (cueOut && cursor < endSec - 0.001) pendingCueIn = true;
+  };
+
+  const queue = [...schedule.queue].sort((a, b) => a.startSecOfDay - b.startSecOfDay);
+  let cursorSec = 0;
+
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    const start = item.startSecOfDay;
+
+    if (item.scte35?.signal === 'CUE-OUT') {
+      let endIdx = i;
+      for (let k = i; k < queue.length && k <= i + 400; k++) {
+        if (queue[k].scte35?.signal === 'CUE-IN') {
+          endIdx = k;
+          break;
+        }
+      }
+      const end = queue[endIdx].endSecOfDay;
+      if (start > cursorSec + 0.001) pushSlate(cursorSec, start);
+      pushSlate(start, end, {
+        eventId: item.scte35.eventId || '4101',
+        upid: item.scte35.upid || '',
+        availSec: item.scte35.availSec ?? Math.max(1, Math.round(end - start)),
+      });
+      cursorSec = Math.max(cursorSec, end);
+      i = endIdx;
+      continue;
+    }
+
+    // Si el ítem es interior de una pausa sin CUE-OUT visible, se salta.
+    if (item.scte35?.signal === 'CUE-IN') continue;
+
+    if (start > cursorSec + 0.001) pushSlate(cursorSec, start);
+
+    // Un relleno de slate no tiene por qué ser un clip HLS: se rellena con el
+    // slate del player, no se re-encodea el programa entero por él.
+    if (item.itemType === 'slate_filler') {
+      pushSlate(start, item.endSecOfDay);
+      cursorSec = Math.max(cursorSec, item.endSecOfDay);
+      continue;
+    }
+
+    const library = resolveLibraryHls(item.slug, item.filePath);
+    const parsed = library?.parsed ?? parseVodHlsManifest(item.slug);
+    if (!parsed || parsed.segments.length === 0) {
+      // Sin HLS local no se puede copiar directo. Se marca la ventana para que
+      // el llamador use el motor legacy SOLO si este ítem cae en ella; un ítem
+      // no-HLS en otra franja no invalida el resto del día.
+      const placeholder: NativeSegment = {
+        startSec: item.startSecOfDay,
+        durationSec: Math.max(0.04, item.durationSec),
+        localFilePath: '',
+        sourceStartSec: item.inSec,
+        itemId: item.id,
+        title: item.title,
+        assetSlug: item.slug,
+        kind: 'program',
+        discontinuity: true,
+        sequence: 0,
+        unsupported: true,
+      };
+      if (pendingCueIn) {
+        placeholder.cueInBefore = true;
+        pendingCueIn = false;
+      }
+      segments.push(placeholder);
+      cursorSec = Math.max(cursorSec, item.endSecOfDay);
+      continue;
+    }
+
+    let firstItemSeg = true;
+    for (const source of parsed.segments) {
+      if (source.endSec <= item.inSec + 0.001) continue;
+      if (source.startSec >= item.outSec - 0.001) break;
+      // El corte del ítem manda: si `inSec`/`outSec` caen dentro de un segmento
+      // del origen, se recorta ese fragmento en vez de emitirlo entero. Emitirlo
+      // entero metía hasta 4 s de contenido del ítem siguiente o solapaba dos
+      // PDT consecutivos, y el reproductor veía un salto de reloj en el corte
+      // (el fundido se disparaba antes de tiempo y se repetía).
+      const segIn = Math.max(source.startSec, item.inSec);
+      const segOut = Math.min(source.endSec, item.outSec);
+      const segDur = Math.round((segOut - segIn) * 1000) / 1000;
+      if (segDur < 0.04) continue;
+      const segStart = item.startSecOfDay + (segIn - item.inSec);
+      const seg: NativeSegment = {
+        startSec: Math.round(segStart * 1000) / 1000,
+        durationSec: segDur,
+        localFilePath: source.fullPath,
+        sourceStartSec: segIn,
+        itemId: item.id,
+        title: item.title,
+        assetSlug: library?.slug ?? item.slug,
+        kind: 'program',
+        discontinuity: firstItemSeg,
+        // Solo el fragmento que es exactamente el del origen se copia tal cual;
+        // el borde recortado se corta al aire una vez y queda en caché.
+        exact:
+          Math.abs(segIn - source.startSec) < 0.002 &&
+          Math.abs(segOut - source.endSec) < 0.002,
+        sequence: 0,
+      };
+      if (pendingCueIn) {
+        seg.cueInBefore = true;
+        pendingCueIn = false;
+      }
+      segments.push(seg);
+      firstItemSeg = false;
+    }
+    cursorSec = Math.max(cursorSec, item.endSecOfDay);
+  }
+
+  if (cursorSec < 86400) pushSlate(cursorSec, 86400);
+  if (segments.length === 0) return null;
+
+  segments.sort((a, b) => a.startSec - b.startSec);
+  // Rellena el hueco inicial (madrugada sin parrilla) con slate.
+  if (segments[0].startSec > 0.001) {
+    const initial: NativeSegment[] = [];
+    const saved = segments.splice(0, segments.length);
+    let c = 0;
+    let idx = 0;
+    while (c < saved[0].startSec - 0.001 && idx < 20000) {
+      const source = slateManifest.segments[idx % slateManifest.segments.length];
+      if (saved[0].startSec - c < source.durationSec - 0.001) break;
+      initial.push({
+        startSec: c,
+        durationSec: source.durationSec,
+        localFilePath: source.fullPath,
+        sourceStartSec: source.startSec,
+        itemId: `slate-${Math.round(c)}`,
+        title: slateInfo.title || 'Continuidad',
+        assetSlug: slateSlug,
+        kind: 'slate',
+        discontinuity: idx === 0,
+        sequence: 0,
+      });
+      c = Math.round((c + source.durationSec) * 1000) / 1000;
+      idx += 1;
+    }
+    segments.push(...initial, ...saved);
+  }
+
+  for (let i = 0; i < segments.length; i++) segments[i].sequence = i;
+  return segments;
+}
+
+/**
+ * Manifiesto del player oficial: ventana deslizante de segmentos nativos.
+ * Devuelve null si no hay HLS local/slate y el llamador debe usar el motor
+ * legacy.
+ */
+let nativeLoopCache: { key: string; builtAt: number; cycle: NativeSegment[] } | null = null;
+
+function buildNativeLoopCycle(
+  loop: LoopConfig,
+  sources: MediaAsset[]
+): NativeSegment[] | null {
+  const items = [...loop.items].sort((a, b) => a.order - b.order);
+  const cycle: NativeSegment[] = [];
+  let cursor = 0;
+  for (const item of items) {
+    const asset = sources.find((a) => a.id === item.assetId);
+    if (!asset) return null;
+    const library = resolveLibraryHls(asset.slug, asset.mediaUrl, asset.externalMediaUrl);
+    const parsed = library?.parsed ?? parseVodHlsManifest(asset.slug);
+    if (!parsed || parsed.segments.length === 0) return null;
+    let itemCursor = 0;
+    let firstOfItem = true;
+    for (const source of parsed.segments) {
+      if (itemCursor >= item.durationSec - 0.001) break;
+      cycle.push({
+        startSec: Math.round(cursor * 1000) / 1000,
+        durationSec: source.durationSec,
+        localFilePath: source.fullPath,
+        sourceStartSec: source.startSec,
+        itemId: item.id,
+        title: item.title,
+        assetSlug: library?.slug ?? asset.slug,
+        kind: 'program',
+        discontinuity: firstOfItem,
+        sequence: 0,
+      });
+      cursor = Math.round((cursor + source.durationSec) * 1000) / 1000;
+      itemCursor = Math.round((itemCursor + source.durationSec) * 1000) / 1000;
+      firstOfItem = false;
+    }
+  }
+  return cycle.length > 0 ? cycle : null;
+}
+
+export function buildNativePlayerManifest(params: {
+  schedule: CompiledSchedule;
+  metadataConfig: MetadataConfig;
+  slateInfo: SlateInfo;
+  loop: LoopConfig;
+  sources: MediaAsset[];
+  nowMs?: number;
+  windowSegments?: number;
+}): string | null {
+  const nowMs = params.nowMs ?? Date.now();
+  const windowSegments = Math.max(4, Math.min(30, params.windowSegments ?? 12));
+  const cfg = readPlantaConfig();
+  const slateSlug = cfg.playerSlateSlug ?? 'slate-negro';
+
+  let nowSec: number;
+  let window: NativeSegment[] | null = null;
+
+  if (params.loop.active) {
+    const loopKey = `loop|${params.loop.items
+      .map((item) => `${item.assetId}:${item.durationSec}`)
+      .join('|')}|${params.metadataConfig.hlsSegmentDurationSec}`;
+    let cycle =
+      nativeLoopCache && nativeLoopCache.key === loopKey && Date.now() - nativeLoopCache.builtAt < 15000
+        ? nativeLoopCache.cycle
+        : null;
+    if (!cycle) {
+      cycle = buildNativeLoopCycle(params.loop, params.sources);
+      if (!cycle) return null;
+      nativeLoopCache = { key: loopKey, builtAt: Date.now(), cycle };
+    }
+    const total = Math.round(cycle.reduce((sum, seg) => sum + seg.durationSec, 0) * 1000) / 1000;
+    if (total <= 0) return null;
+    const epochSec = Math.floor(nowMs / 1000);
+    const pos = ((epochSec % total) + total) % total;
+    let currentIdx = cycle.findIndex(
+      (seg) => pos >= seg.startSec && pos < seg.startSec + seg.durationSec
+    );
+    if (currentIdx < 0) currentIdx = cycle.length - 1;
+    const cycleCount = Math.floor(epochSec / total);
+    const len = cycle.length;
+    const loopWindow: NativeSegment[] = [];
+    // Si el primer fragmento de la ventana es el inicio de un ítem, la etiqueta
+    // #EXT-X-DISCONTINUITY caería en el índice 0 (no se emite) y hls.js vería
+    // cambiar el cc del mismo fragmento entre refrescos. Se retrocede un
+    // segmento para que la frontera quede en el índice 1 y la etiqueta exista.
+    let firstK = currentIdx - (windowSegments - 1);
+    const firstWrapped = ((firstK % len) + len) % len;
+    if (cycle[firstWrapped].discontinuity) firstK -= 1;
+    for (let k = firstK; k <= currentIdx; k++) {
+      const wrapped = ((k % len) + len) % len;
+      const turns = Math.floor(k / len);
+      const source = cycle[wrapped];
+      loopWindow.push({
+        ...source,
+        startSec: Math.round(((cycleCount + turns) * total + source.startSec) * 1000) / 1000,
+        sequence: (cycleCount + turns) * len + wrapped,
+      });
+    }
+    window = loopWindow;
+    nowSec = epochSec;
+  } else {
+    const key = `${params.schedule.compiledAt}|${slateSlug}|${params.metadataConfig.hlsSegmentDurationSec}|${params.schedule.queue.length}`;
+    let segments: NativeSegment[] | null = null;
+    if (
+      nativeTimelineCache &&
+      nativeTimelineCache.key === key &&
+      Date.now() - nativeTimelineCache.builtAt < 15000
+    ) {
+      segments = nativeTimelineCache.segments;
+    } else {
+      segments = buildNativeTimeline(params.schedule, params.metadataConfig, params.slateInfo);
+      if (segments) {
+        nativeTimelineCache = { key, builtAt: Date.now(), segments };
+      }
+    }
+    if (!segments || segments.length === 0) return null;
+    const clock = getChannelClockParts(params.metadataConfig.channelTimezone, new Date(nowMs));
+    nowSec = clock.secOfDay;
+    let currentIdx = -1;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (segments[i].startSec <= nowSec) {
+        currentIdx = i;
+        break;
+      }
+    }
+    if (currentIdx < 0) currentIdx = 0;
+    let firstIdx = Math.max(0, currentIdx - (windowSegments - 1));
+    // Mismo motivo que en el loop: una frontera al inicio de la ventana no
+    // llevaría su #EXT-X-DISCONTINUITY y cambiaría el cc del fragmento.
+    if (firstIdx > 0 && segments[firstIdx].discontinuity) firstIdx -= 1;
+    window = segments.slice(firstIdx, currentIdx + 1);
+  }
+
+  if (!window || window.length === 0) return null;
+  if (window.some((s) => s.unsupported)) return null;
+
+  const targetDuration = Math.max(
+    4,
+    Math.ceil(Math.max(...window.map((s) => s.durationSec)))
+  );
+  const lines: string[] = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    `#EXT-X-TARGETDURATION:${targetDuration}`,
+    `#EXT-X-MEDIA-SEQUENCE:${window[0].sequence}`,
+    `#EXT-X-CHANNEL:NAME="${params.metadataConfig.channelName.replace(/"/g, '')}",MODE="NATIVE"`,
+    `#EXT-X-PROFILE:RESOLUTION="${params.metadataConfig.targetResolution || '1280x720'}",FPS=${params.metadataConfig.targetFps || 30},RATE_MODE="${params.metadataConfig.targetFrameRateMode || 'CFR'}"`,
+  ];
+
+  // El PDT de un fragmento debe ser el mismo en cada refresco del manifiesto.
+  // Si se calcula con nowMs, el mismo segmento cambia de instante entre
+  // peticiones y el player reacciona como si la ventana se hubiera movido.
+  // En loop, seg.startSec ya es tiempo epoch absoluto; en lineal es la hora
+  // del canal, así que se ancla al inicio del día de ese reloj.
+  const pdtDayStartMs = params.loop.active
+    ? 0
+    : Math.floor(nowMs / 1000) * 1000 - Math.floor(nowSec) * 1000;
+
+  window.forEach((seg, idx) => {
+    const startEpochMs = pdtDayStartMs + Math.round(seg.startSec * 1000);
+    if (idx > 0 && seg.discontinuity) {
+      lines.push('#EXT-X-DISCONTINUITY');
+    }
+    if (idx === 0 || seg.discontinuity) {
+      lines.push(`#EXT-X-PROGRAM-DATE-TIME:${new Date(startEpochMs).toISOString()}`);
+    }
+    if (seg.cueInBefore) lines.push('#EXT-X-CUE-IN');
+    if (seg.cueOut) {
+      lines.push(
+        `#EXT-X-DATERANGE:ID="scte-${seg.cueOut.eventId}",START-DATE="${new Date(startEpochMs).toISOString()}",PLANNED-DURATION=${Math.max(0, Math.round(seg.cueOut.availSec))}.0,SCTE35-OUT=0xFC3025000000000000FFFF000000000000,UPID="${seg.cueOut.upid}"`
+      );
+      lines.push(`#EXT-X-CUE-OUT:${Math.max(0, Math.round(seg.cueOut.availSec))}`);
+    }
+
+    const segFile = registerSegmentSpec({
+      title: seg.title,
+      badge: seg.kind === 'slate' ? 'CONTINUIDAD' : 'PROGRAMA',
+      accentHex: seg.kind === 'slate' ? params.slateInfo.accentHex || '#F59E0B' : '#3B82F6',
+      channelName: params.metadataConfig.channelName,
+      targetResolution: params.metadataConfig.targetResolution || '1280x720',
+      targetFps: params.metadataConfig.targetFps || 30,
+      rateMode: params.metadataConfig.targetFrameRateMode || 'CFR',
+      durationSec: seg.durationSec,
+      ptsOffset: Math.round(startEpochMs) / 1000,
+      srcStartSec: seg.sourceStartSec,
+      localFilePath: seg.localFilePath,
+      externalMediaUrl: null,
+      assetSlug: seg.assetSlug,
+      hlsPresegmentedBy: 'auto',
+      localHlsDir: seg.localHlsDir ?? null,
+      inSecLabel: seg.sourceStartSec,
+      outSecLabel: seg.sourceStartSec + seg.durationSec,
+      serveDirect: seg.exact !== false,
+      preservePts: seg.exact === false,
+    });
+    lines.push(
+      `#EXTINF:${seg.durationSec.toFixed(3)},[${nativeClockLabel(seg.startSec)}] ${seg.title}`
+    );
+    lines.push(`/api/hls/segments/${segFile}`);
+    if (seg.cueIn) lines.push('#EXT-X-CUE-IN');
+  });
+
   return lines.join('\n');
 }

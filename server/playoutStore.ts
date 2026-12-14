@@ -4,10 +4,15 @@ import crypto from 'node:crypto';
 import type {
   AdAvailTemplate,
   AdCampaign,
+  AdClockMode,
   AdCreative,
   AdCursorsMap,
   AdPod,
   AdPodItem,
+  AdPoolSyncEntry,
+  AdPoolSyncItem,
+  AdPoolSyncStatus,
+  AdRecoveryMode,
   AsRunRecord,
   AssetReferenceGroupItem,
   AssetReferences,
@@ -15,7 +20,10 @@ import type {
   CompiledSchedule,
   ContentRating,
   CueNode,
+  ContinuityMode,
   EpgConfig,
+  EpgJson,
+  EpgJsonEntry,
   ExternalAdConnectorConfig,
   ExternalAdDecisionResult,
   ExternalAdSpotResponse,
@@ -29,6 +37,10 @@ import type {
   LoopConfig,
   MediaAsset,
   MetadataConfig,
+  OnAirAdSpot,
+  OnAirBreak,
+  OnAirProgram,
+  OnAirState,
   PlayoutQueueItem,
   ProgramContainer,
   ProgramSlotItem,
@@ -51,16 +63,36 @@ import {
   isValidTimeZone,
 } from '../src/utils/channelClock.ts';
 import {
+  boundariesFromSegments,
+  isOnGrid,
+  normalizeBoundaries,
+  normalizeGrid,
+  resolveNodeAtSec,
+  segmentsFromBoundaries,
+  syncAnchoredNodes,
+  validateCueEntry,
+  type PartitionIssue,
+} from '../src/utils/partition.ts';
+import {
+  buildInterruptClusters,
+  normalizeFadeMs,
+  transitionsFromClusters,
+} from '../src/utils/transitions.ts';
+import {
   expandProgram,
+  reconcileBoundaryPodItems,
   type ExpansionContext,
 } from '../src/utils/programExpansion.ts';
 import {
   type PresegStatusPatch,
   MEDIA_MASTERS_DIR,
+  adDecisionCacheKey,
+  adPlayerCacheSuffix,
   buildLiveHlsManifest,
-  clearHlsCache,
+  buildNativePlayerManifest,
   enqueueVodPresegmentation,
   fetchSafeExternalText,
+  getCachedAdDecision,
   getVodHlsDir,
   isM3u8Url,
   isRemoteHttpUrl,
@@ -68,6 +100,7 @@ import {
   probeMediaTechnicalMeta,
   probeRemoteHlsManifest,
   resolveLocalMediaFile,
+  triggerNonBlockingAdPrefetch,
   validateSafeExternalHttpUrl,
 } from './hlsEngine.ts';
 
@@ -619,13 +652,19 @@ export function compileLinearSchedule(params: {
               startSecOfDay: cursorSec,
               endSecOfDay: cursorSec + dur,
               rating: program.rating,
+              blockId: item.id,
+              fadeMs: normalizeFadeMs(item.fadeMs),
               scte35:
                 signal !== 'NONE'
                   ? {
                       signal,
-                      eventId: item.scteEventId ?? String(pod.scte35.spliceEventId),
+                      // El evento lo define la ventana (avail), no el nodo del
+                      // programa: así un nodo creado con el valor viejo no deja
+                      // la pausa apuntando a un pool distinto.
+                      eventId: String(pod.scte35.spliceEventId),
                       upid: pod.scte35.upid,
                       availSec: pod.targetDurationSec,
+                      poolId: pod.id,
                     }
                   : undefined,
               trimmed: dur < podItem.durationSec,
@@ -640,8 +679,17 @@ export function compileLinearSchedule(params: {
       const asset = item.assetId ? assetMap.get(item.assetId) : assetMap.get(metadataConfig.autoFillerAssetId);
       const cueEntry = item.assetId ? cues[item.assetId] : undefined;
       const virtualSeg = item.segmentId && cueEntry ? cueEntry.segments.find((s) => s.id === item.segmentId) : undefined;
-      const inSec = roundSec(item.inSec ?? virtualSeg?.inSec ?? 0);
-      const rawOutSec = roundSec(item.outSec ?? virtualSeg?.outSec ?? inSec + item.durationSec);
+      // Con partición por fronteras, el capítulo manda: el ítem no puede llevar
+      // un recorte propio que lo contradiga.
+      const partitionLocked = Boolean(cueEntry?.boundaries?.length && virtualSeg);
+      const inSec = roundSec(
+        partitionLocked ? virtualSeg!.inSec : item.inSec ?? virtualSeg?.inSec ?? 0
+      );
+      const rawOutSec = roundSec(
+        partitionLocked
+          ? virtualSeg!.outSec
+          : item.outSec ?? virtualSeg?.outSec ?? inSec + item.durationSec
+      );
 
       // Subtract non-destructive hidden/omitted sections from [inSec, rawOutSec] (sub-second frame precision)
       const rawHidden = (cueEntry?.hiddenRanges ?? [])
@@ -682,6 +730,10 @@ export function compileLinearSchedule(params: {
 
       const allNodes = cueEntry?.nodes
         ? [...cueEntry.nodes]
+            .map((node) => {
+              const atSec = resolveNodeAtSec(node, cueEntry.boundaries);
+              return atSec === node.atSec ? node : { ...node, atSec };
+            })
             .filter((node) => {
               const hasOverride = item.nodeStates
                 ? Object.prototype.hasOwnProperty.call(item.nodeStates, node.id)
@@ -771,11 +823,15 @@ export function compileLinearSchedule(params: {
                     pod.scte35.enabled && (pIdx === 0 || pIdx === pod.items.length - 1)
                       ? {
                           signal: pIdx === 0 ? 'CUE-OUT' : 'CUE-IN',
-                          eventId: node.scte35EventId ?? String(pod.scte35.spliceEventId),
+                          // La ventana manda; el campo del nodo puede haber
+                          // quedado con el evento de una versión anterior.
+                          eventId: String(pod.scte35.spliceEventId),
                           upid: pod.scte35.upid,
                           availSec: pod.targetDurationSec,
                         }
                       : undefined,
+                  blockId: node.id,
+                  fadeMs: normalizeFadeMs(node.fadeMs),
                 });
                 cursorSec = nextCursor;
               }
@@ -806,6 +862,8 @@ export function compileLinearSchedule(params: {
                   startSecOfDay: cursorSec,
                   endSecOfDay: nextCursor,
                   rating: program.rating,
+                  blockId: node.id,
+                  fadeMs: normalizeFadeMs(node.fadeMs),
                 });
                 cursorSec = nextCursor;
               }
@@ -887,6 +945,15 @@ export function compileLinearSchedule(params: {
             endSecOfDay: nextCursor,
             rating: asset?.rating ?? program.rating,
             trimmed: dur < spanDur,
+            ...(() => {
+              // Solo los bloques explícitos de interrupción (bumper/slate)
+              // forman grupo de fundido. El relleno automático es contenido.
+              const isInterrupt =
+                !item.autoGenerated && (item.itemType === 'bumper' || item.itemType === 'slate');
+              return isInterrupt
+                ? { blockId: item.id, fadeMs: normalizeFadeMs(item.fadeMs) }
+                : {};
+            })(),
           });
           cursorSec = nextCursor;
         }
@@ -901,6 +968,9 @@ export function compileLinearSchedule(params: {
     }
   }
 
+  const interruptClusters = buildInterruptClusters(queue);
+  const transitions = transitionsFromClusters(interruptClusters, queue);
+
   return {
     compiledAt: new Date().toISOString(),
     channelName: metadataConfig.channelName,
@@ -909,6 +979,8 @@ export function compileLinearSchedule(params: {
     validGrid: issues.filter((i) => i.severity === 'error').length === 0,
     issues,
     queue,
+    transitions,
+    interruptClusters,
   };
 }
 
@@ -932,6 +1004,8 @@ export function buildHlsManifest(
     nowMsOverride?: number;
     warmAhead?: boolean;
     replaceAdsWithSlate?: boolean;
+    emitScte35?: boolean;
+    slateSlugOverride?: string | null;
     prewarmPriority?: number;
     windowSegmentsOverride?: number;
   }
@@ -952,6 +1026,8 @@ export function buildHlsManifest(
     nowMsOverride: opts?.nowMsOverride,
     warmAhead: opts?.warmAhead,
     replaceAdsWithSlate: opts?.replaceAdsWithSlate,
+    emitScte35: opts?.emitScte35,
+    slateSlugOverride: opts?.slateSlugOverride,
     prewarmPriority: opts?.prewarmPriority,
     windowSegmentsOverride: opts?.windowSegmentsOverride,
   });
@@ -1511,6 +1587,13 @@ function seedInitialLab(): void {
     internalBaseName: INTERNAL_PROJECT_BASE,
     channelTimezone: detectedTz,
     showServerClock: true,
+    adProgressMode: 'per_clip',
+    adClockMode: 'feed',
+    adRecovery: 'none',
+    adStallWatchdogSec: 0,
+    adDebug: false,
+    continuityMode: 'feed',
+    adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
     overflowPolicy: 'trim',
     defaultRating: 'ATP',
@@ -1629,6 +1712,10 @@ export function getServerClockInfo(metadataConfig: MetadataConfig): ServerClockI
   };
 }
 
+/**
+ * (Se mantiene el proxy /api/ads/media como única vía pública del player:
+ * sirve desde disco cuando el creativo está en la videoteca compartida.)
+ */
 export function computeLiveNowState(
   schedule: CompiledSchedule,
   loop: LoopConfig,
@@ -1685,6 +1772,371 @@ export function computeLiveNowState(
     scte35Active,
     activeScteEventId: scte35Active ? currentItem?.scte35?.eventId ?? null : null,
     updatedAt: nowDate.toISOString(),
+  };
+}
+
+function locateBreakWindow(
+  queue: PlayoutQueueItem[],
+  sec: number
+): { startIdx: number; endIdx: number; active: boolean } | null {
+  for (let i = 0; i < queue.length; i++) {
+    if (queue[i].scte35?.signal !== 'CUE-OUT') continue;
+    let endIdx = i;
+    for (let k = i; k < queue.length && k <= i + 400; k++) {
+      if (queue[k].scte35?.signal === 'CUE-IN') {
+        endIdx = k;
+        break;
+      }
+    }
+    const start = queue[i].startSecOfDay;
+    const end = queue[endIdx].endSecOfDay;
+    if (sec >= start && sec < end) return { startIdx: i, endIdx, active: true };
+    if (start > sec) return { startIdx: i, endIdx, active: false };
+  }
+  return null;
+}
+
+/**
+ * Normaliza las preferencias del player de tandas. Los valores desconocidos o
+ * ausentes caen siempre al comportamiento histórico (`feed`, `none`, `0`), de
+ * modo que encender una opción nueva nunca cambia la señal por sí sola.
+ */
+export function normalizeAdClockMode(value: unknown): AdClockMode {
+  return value === 'spot' ? 'spot' : 'feed';
+}
+
+export function normalizeAdRecovery(value: unknown): AdRecoveryMode {
+  return value === 'retry' ? 'retry' : value === 'skip' ? 'skip' : 'none';
+}
+
+export function normalizeAdStallWatchdogSec(value: unknown): number {
+  const n = Math.round(Number(value));
+  return n === 5 || n === 8 || n === 12 ? n : 0;
+}
+
+export function normalizeContinuityMode(value: unknown): ContinuityMode {
+  return value === 'brand' ? 'brand' : value === 'countdown' ? 'countdown' : 'feed';
+}
+
+export function normalizeAdBreakFadeDefaultMs(value: unknown): number {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(1000, Math.max(200, n));
+}
+
+export function onAirStateAt(
+  state: LabWorkspaceState,
+  nowMs: number = Date.now(),
+  playerKey?: string
+): OnAirState {
+  const clock = getChannelClockParts(state.metadataConfig.channelTimezone, new Date(nowMs));
+  const sec = clock.secOfDay;
+  const queue = state.schedule.queue;
+  const toIso = (secOfDay: number) =>
+    new Date(nowMs + (secOfDay - sec) * 1000).toISOString();
+
+  if (state.loop.active) {
+    return {
+      channel: state.metadataConfig.channelName,
+      mode: 'contingency_loop',
+      hlsUrl: '/api/hls/live-player.m3u8',
+      nowIso: new Date(nowMs).toISOString(),
+      clock: formatClock(sec),
+      program: null,
+      nextProgram: null,
+      break: {
+        active: false,
+        startsInSec: null,
+        durationSec: null,
+        elapsedSec: null,
+        remainingSec: null,
+        startsAtIso: null,
+        endsAtIso: null,
+        eventId: null,
+        poolId: null,
+        upid: null,
+      },
+      ads: [],
+      adProgressMode:
+        state.metadataConfig.adProgressMode === 'per_break' ? 'per_break' : 'per_clip',
+      adClockMode: normalizeAdClockMode(state.metadataConfig.adClockMode),
+      adRecovery: normalizeAdRecovery(state.metadataConfig.adRecovery),
+      adStallWatchdogSec: normalizeAdStallWatchdogSec(state.metadataConfig.adStallWatchdogSec),
+      adDebug: state.metadataConfig.adDebug === true,
+      continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
+      continuity: null,
+      transitions: [],
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+  }
+
+  const slots = [...state.grid].sort((a, b) => a.startMin - b.startMin);
+  const slot = slots.find((s) => sec >= s.startMin * 60 && sec < s.endMin * 60) ?? null;
+
+  // Pausa vigente o la próxima. El CUE-OUT y el CUE-IN delimitan la ventana:
+  // el ítem suelto no sirve porque solo el primero lleva el CUE-OUT.
+  const breakWindow = locateBreakWindow(queue, sec);
+
+  const currentItem =
+    queue.find((q) => sec >= q.startSecOfDay && sec < q.endSecOfDay) ?? null;
+
+  const program: OnAirProgram | null = slot
+    ? {
+        id: slot.programId,
+        title: slot.programTitle,
+        category: slot.category,
+        rating: slot.rating,
+        startClock: slot.startTime,
+        endClock: slot.endTime,
+        startSecOfDay: slot.startMin * 60,
+        endSecOfDay: slot.endMin * 60,
+        startsAtIso: toIso(slot.startMin * 60),
+        endsAtIso: toIso(slot.endMin * 60),
+        elapsedSec: Math.max(0, sec - slot.startMin * 60),
+        remainingSec: Math.max(0, slot.endMin * 60 - sec),
+      }
+    : currentItem
+      ? {
+          id: currentItem.programId,
+          title: currentItem.programTitle,
+          category: '',
+          rating: currentItem.rating,
+          startClock: formatClock(currentItem.startSecOfDay),
+          endClock: formatClock(currentItem.endSecOfDay),
+          startSecOfDay: currentItem.startSecOfDay,
+          endSecOfDay: currentItem.endSecOfDay,
+          startsAtIso: toIso(currentItem.startSecOfDay),
+          endsAtIso: toIso(currentItem.endSecOfDay),
+          elapsedSec: Math.max(0, sec - currentItem.startSecOfDay),
+          remainingSec: Math.max(0, currentItem.endSecOfDay - sec),
+        }
+      : null;
+
+  const nextSlot = slots.find((s) => s.startMin * 60 > sec) ?? null;
+
+  const cueItem = breakWindow ? queue[breakWindow.startIdx] : null;
+  const matchedAvail = cueItem?.scte35?.eventId
+    ? (state.avails ?? []).find(
+        (a) =>
+          String(a.scte35.spliceEventId) === String(cueItem.scte35?.eventId) ||
+          (Boolean(cueItem.scte35?.upid) && a.scte35.upid === cueItem.scte35?.upid)
+      )
+    : undefined;
+  const breakStart = cueItem ? cueItem.startSecOfDay : null;
+  const breakEnd =
+    breakWindow && breakStart !== null ? queue[breakWindow.endIdx].endSecOfDay : null;
+  const breakDuration =
+    breakStart !== null && breakEnd !== null ? Math.max(0, breakEnd - breakStart) : null;
+
+  const breakState: OnAirBreak = {
+    active: Boolean(breakWindow?.active),
+    startsInSec:
+      breakStart === null
+        ? null
+        : breakWindow?.active
+          ? 0
+          : Math.max(0, Math.round(breakStart - sec)),
+    durationSec: breakDuration,
+    elapsedSec:
+      breakWindow?.active && breakStart !== null
+        ? Math.max(0, Math.min(breakDuration ?? 0, sec - breakStart))
+        : null,
+    remainingSec:
+      breakWindow?.active && breakEnd !== null ? Math.max(0, breakEnd - sec) : null,
+    startsAtIso: breakStart === null ? null : toIso(breakStart),
+    endsAtIso: breakEnd === null ? null : toIso(breakEnd),
+    eventId: cueItem?.scte35?.eventId ?? null,
+    poolId: cueItem?.scte35?.poolId ?? matchedAvail?.id ?? null,
+    upid: cueItem?.scte35?.upid ?? null,
+  };
+
+  const mode: OnAirState['mode'] = breakState.active
+    ? 'break'
+    : program
+      ? 'linear'
+      : 'off_air';
+
+  // Anuncios ya decididos para esta pausa. El playout los pidió por delante y
+  // quedan congelados hasta el CUE-IN; el player solo los reproduce.
+  let ads: OnAirAdSpot[] = [];
+  if (breakWindow?.active && cueItem?.scte35?.eventId && breakStart !== null) {
+    const baseKey = adDecisionCacheKey(cueItem.gridSlotId, cueItem.scte35.eventId, breakStart);
+    const suffix = playerKey ? adPlayerCacheSuffix(playerKey) : '';
+    const cached =
+      getCachedAdDecision(`${baseKey}${suffix}`) ?? getCachedAdDecision(baseKey);
+    if (cached && Math.abs(cached.breakStartSecOfDay - breakStart) < 1.5) {
+      ads = cached.spots.map((spot) => ({
+        spotId: spot.spotId,
+        title: spot.title,
+        mediaUrl: /^https?:\/\//i.test(spot.mediaUrl)
+          ? `/api/ads/media?src=${encodeURIComponent(spot.mediaUrl)}`
+          : spot.mediaUrl,
+        durationSec: spot.durationSec,
+        inSec: spot.inSec,
+        creativeUpid: spot.creativeUpid,
+        campaignId: spot.campaignId,
+        decisionId: spot.decisionId ?? cached.decisionId,
+        role: spot.role,
+        kind: spot.kind === 'vast' ? 'vast' : 'hosted',
+        vastTagUrl: spot.vastTagUrl,
+      }));
+    }
+  }
+
+  // Nodo de continuidad (relleno de parrilla): el player puede cubrirlo con la
+  // tarjeta de marca cuando el operador lo elige en los ajustes. Por defecto
+  // (`feed`) no se toca nada y se ve el slate que ya trae la señal.
+  const continuity: OnAirState['continuity'] =
+    currentItem && currentItem.itemType === 'slate_filler'
+      ? {
+          active: true,
+          title: currentItem.title,
+          startsAtIso: toIso(currentItem.startSecOfDay),
+          endsAtIso: toIso(currentItem.endSecOfDay),
+          remainingSec: Math.max(0, currentItem.endSecOfDay - sec),
+        }
+      : null;
+
+  return {
+    channel: state.metadataConfig.channelName,
+    mode,
+    hlsUrl: '/api/hls/live-player.m3u8',
+    nowIso: new Date(nowMs).toISOString(),
+    clock: formatClock(sec),
+    program,
+    nextProgram: nextSlot
+      ? {
+          title: nextSlot.programTitle,
+          startClock: nextSlot.startTime,
+          startSecOfDay: nextSlot.startMin * 60,
+        }
+      : null,
+    break: breakState,
+    ads,
+    adProgressMode:
+      state.metadataConfig.adProgressMode === 'per_break' ? 'per_break' : 'per_clip',
+    adClockMode: normalizeAdClockMode(state.metadataConfig.adClockMode),
+    adRecovery: normalizeAdRecovery(state.metadataConfig.adRecovery),
+    adStallWatchdogSec: normalizeAdStallWatchdogSec(state.metadataConfig.adStallWatchdogSec),
+    adDebug: state.metadataConfig.adDebug === true,
+    continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
+    continuity,
+    // Ventana amplia: el player puede ir varios segundos detrás del reloj del
+    // servidor, y necesita tanto el dip que acaba de pasar como los próximos.
+    transitions: (state.schedule.transitions ?? [])
+      .filter(
+        (transition) =>
+          transition.atSecOfDay >= sec - 120 && transition.atSecOfDay <= sec + 900
+      )
+      .map((transition) => ({
+        atIso: toIso(transition.atSecOfDay),
+        fadeMs: transition.fadeMs,
+        dir: transition.dir,
+        blockIds: transition.blockIds,
+      })),
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+}
+
+/**
+ * Garantiza una decisión dirigida al player que está mirando. Se llama desde
+ * `/api/onair?player=...`; es no bloqueante y cachea por pausa y player. La
+ * decisión de canal sigue existiendo como respaldo.
+ */
+export function ensurePlayerAdDecision(state: LabWorkspaceState, playerUrl: string): void {
+  const url = String(playerUrl || '').trim();
+  if (!/^https?:\/\//i.test(url)) return;
+  const connector = state.adConnector;
+  if (!connector || connector.mode !== 'external_api') return;
+  const clock = getChannelClockParts(state.metadataConfig.channelTimezone);
+  const sec = clock.secOfDay;
+  const win = locateBreakWindow(state.schedule.queue, sec);
+  if (!win) return;
+  const cue = state.schedule.queue[win.startIdx];
+  const eventId = cue.scte35?.eventId;
+  if (!eventId) return;
+  const breakStart = cue.startSecOfDay;
+  const breakEnd = state.schedule.queue[win.endIdx].endSecOfDay;
+  // Solo interesa la pausa en curso o la que entra en los próximos 2 min.
+  if (!win.active && breakStart - sec > 120) return;
+  const matchedAvail = state.avails.find(
+    (a) =>
+      String(a.scte35.spliceEventId) === eventId ||
+      (Boolean(cue.scte35?.upid) && a.scte35.upid === cue.scte35?.upid)
+  );
+  const baseKey = adDecisionCacheKey(cue.gridSlotId, eventId, breakStart);
+  const key = `${baseKey}${adPlayerCacheSuffix(url)}`;
+  const existing = getCachedAdDecision(key);
+  if (existing && existing.expiresAt > Date.now()) return;
+  const availSec =
+    cue.scte35?.availSec ?? matchedAvail?.targetDurationSec ?? Math.max(1, breakEnd - breakStart);
+  triggerNonBlockingAdPrefetch({
+    cacheKey: key,
+    availId: matchedAvail?.id ?? `avail-${eventId}`,
+    availName: matchedAvail?.name ?? cue.title,
+    scteEventId: eventId,
+    durationSec: availSec,
+    rating: cue.rating,
+    category: cue.programTitle,
+    programId: cue.programId,
+    programName: cue.programTitle,
+    channelSlug: state.metadataConfig.channelSlug,
+    connector,
+    decisionUrl: matchedAvail?.decisionUrl,
+    breakStartSecOfDay: breakStart,
+    breakEndSecOfDay: breakEnd,
+    nowSecOfDay: sec,
+    nowMs: Date.now(),
+    playerUrl: url,
+  });
+}
+
+let cachedWorkspaceState: LabWorkspaceState | null = null;/**
+ * Estado ya cargado en memoria. `/api/onair` y `/api/epg` lo usan para no
+ * escribir `live-now.json` ni encolar manifiestos en cada sondeo del player.
+ */
+export function getCachedWorkspaceState(): LabWorkspaceState {
+  return cachedWorkspaceState ?? (cachedWorkspaceState = getWorkspaceState());
+}
+
+export function buildEpgJson(state: LabWorkspaceState): EpgJson {
+  const tz = state.epgConfig.timezone || state.metadataConfig.channelTimezone || 'UTC';
+  const clock = getChannelClockParts(tz);
+  const todayIso = state.activeGridDate || clock.dateIso;
+  const offset = clock.xmltvOffset;
+  const programs: EpgJsonEntry[] = [];
+  const allDates = new Set<string>([todayIso, ...Object.keys(state.gridsByDate || {})]);
+  const toIso = (dateIso: string, hhmm: string) => {
+    const t = hhmm === '24:00' ? '23:59:59' : `${hhmm}:00`;
+    const d = new Date(`${dateIso}T${t}${offset}`);
+    return Number.isNaN(d.getTime()) ? `${dateIso}T${t}` : d.toISOString();
+  };
+  for (const dateIso of Array.from(allDates).sort()) {
+    if (dateIso < todayIso) continue;
+    const slots = dateIso === todayIso ? state.grid : (state.gridsByDate?.[dateIso] ?? []);
+    for (const slot of slots) {
+      programs.push({
+        programId: slot.programId,
+        dateIso,
+        title: slot.programTitle,
+        category: slot.category,
+        rating: slot.rating,
+        startClock: slot.startTime,
+        endClock: slot.endTime,
+        startSecOfDay: slot.startMin * 60,
+        endSecOfDay: slot.endMin * 60,
+        startsAtIso: toIso(dateIso, slot.startTime),
+        endsAtIso: toIso(dateIso, slot.endTime),
+      });
+    }
+  }
+  return {
+    channelId: state.epgConfig.channelId,
+    displayName: state.epgConfig.displayName,
+    language: state.epgConfig.language,
+    timezone: tz,
+    updatedAt: new Date().toISOString(),
+    programs,
   };
 }
 
@@ -1848,7 +2300,10 @@ function stripTransientAssetFields(asset: MediaAsset): MediaAsset {
   return rest;
 }
 
-export function getWorkspaceState(): LabWorkspaceState {
+export function getWorkspaceState(options?: {
+  /** Evita construir el manifiesto legacy en llamadas de mantenimiento. */
+  skipManifestPreview?: boolean;
+}): LabWorkspaceState {
   seedInitialLab();
 
   const rawSources = readJson<MediaAsset[]>(resolveConfinedPath(LAB_DIR, 'sources.json'), []);
@@ -1898,6 +2353,13 @@ export function getWorkspaceState(): LabWorkspaceState {
     internalBaseName: INTERNAL_PROJECT_BASE,
     channelTimezone: detectedTz,
     showServerClock: true,
+    adProgressMode: 'per_clip',
+    adClockMode: 'feed',
+    adRecovery: 'none',
+    adStallWatchdogSec: 0,
+    adDebug: false,
+    continuityMode: 'feed',
+    adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
     overflowPolicy: 'trim',
     defaultRating: 'ATP',
@@ -1919,6 +2381,13 @@ export function getWorkspaceState(): LabWorkspaceState {
     internalBaseName: rawMetadataConfig.internalBaseName?.trim() || INTERNAL_PROJECT_BASE,
     channelTimezone: isValidTimeZone(rawMetadataConfig.channelTimezone) ? rawMetadataConfig.channelTimezone : detectedTz,
     showServerClock: rawMetadataConfig.showServerClock ?? true,
+    adProgressMode: rawMetadataConfig.adProgressMode === 'per_break' ? 'per_break' : 'per_clip',
+    adClockMode: normalizeAdClockMode(rawMetadataConfig.adClockMode),
+    adRecovery: normalizeAdRecovery(rawMetadataConfig.adRecovery),
+    adStallWatchdogSec: normalizeAdStallWatchdogSec(rawMetadataConfig.adStallWatchdogSec),
+    adDebug: rawMetadataConfig.adDebug === true,
+    continuityMode: normalizeContinuityMode(rawMetadataConfig.continuityMode),
+    adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(rawMetadataConfig.adBreakFadeDefaultMs),
     hlsSegmentDurationSec: rawMetadataConfig.hlsSegmentDurationSec || 4,
     hlsWindowSegments: rawMetadataConfig.hlsWindowSegments || 10,
     targetResolution: rawMetadataConfig.targetResolution || '1280x720',
@@ -2083,7 +2552,15 @@ export function getWorkspaceState(): LabWorkspaceState {
   const serverInfo = getServerClockInfo(metadataConfig);
   writeJson(resolveConfinedPath(LAB_DIR, 'live-now.json'), liveNow);
 
-  return {
+  const previewClock = getChannelClockParts(metadataConfig.channelTimezone || 'UTC');
+  const previewHasItem = schedule.queue.some(
+    (item) =>
+      previewClock.secOfDay >= item.startSecOfDay &&
+      previewClock.secOfDay < item.endSecOfDay
+  );
+  const previewOffAir = !loop.active && !previewHasItem;
+
+  const nextState: LabWorkspaceState = {
     sources,
     vodDurations,
     cues,
@@ -2117,17 +2594,29 @@ export function getWorkspaceState(): LabWorkspaceState {
       },
     },
     backups: listBackups(),
-    hlsManifestPreview: buildHlsManifest(
-      schedule,
-      loop,
-      metadataConfig,
-      slateInfo,
-      sources,
-      avails,
-      adConnector
-    ),
+    hlsManifestPreview:
+      options?.skipManifestPreview || previewOffAir
+        ? ''
+        : buildNativePlayerManifest({
+            schedule,
+            metadataConfig,
+            slateInfo,
+            loop,
+            sources,
+          }) ??
+          buildHlsManifest(
+            schedule,
+            loop,
+            metadataConfig,
+            slateInfo,
+            sources,
+            avails,
+            adConnector
+          ),
     profileAudit,
   };
+  cachedWorkspaceState = nextState;
+  return nextState;
 }
 
 function auditTechnicalProfiles(
@@ -2193,9 +2682,274 @@ function auditTechnicalProfiles(
   return issues;
 }
 
-export function recompileAndSaveSchedule(): LabWorkspaceState {
-  clearHlsCache();
+/**
+ * Manda la lista de programas al módulo de publicidad (admodule) para que su
+ * operador pueda dirigir tandas a ellos: nombre, si está en la parrilla de hoy
+ * con su horario, y el tiempo total de sus nodos de tanda. No bloquea ni
+ * rompe nada si el módulo está apagado.
+ */
+function syncProgramsToAdModule(state: LabWorkspaceState): void {
+  const connector = state.adConnector;
+  if (!connector || connector.mode !== 'external_api') return;
+  const endpoint = String(connector.endpointUrl || '').trim();
+  if (!endpoint) return;
+  let url: URL;
+  try {
+    const base = new URL(endpoint);
+    const prefix = base.pathname.replace(/\/ad-decision\/?$/, '');
+    url = new URL(`${prefix}/api/programs`, base.origin);
+  } catch {
+    return;
+  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (connector.apiKeyHeader?.trim()) headers['Authorization'] = connector.apiKeyHeader.trim();
+  const programs = state.programs
+    .map((p) => {
+      const slots = state.grid.filter((s) => s.programId === p.id);
+      // Nodos de publicidad: bloques de tanda explícitos + cortes marcados en
+      // el clip (Marcador → cues.nodes con type "ad_break").
+      const seenAssets = new Set<string>();
+      const explicitPods = new Set<string>();
+      let nodes = 0;
+      let nodeSec = 0;
+      for (const it of p.items ?? []) {
+        if (it.itemType === 'ad_pod') {
+          nodes += 1;
+          nodeSec += Number(it.durationSec) || 0;
+          if (it.podId) explicitPods.add(String(it.podId));
+        }
+      }
+      for (const it of p.items ?? []) {
+        if (it.itemType === 'ad_pod') continue;
+        const assetId = (it as { assetId?: string }).assetId;
+        if (!assetId || seenAssets.has(assetId)) continue;
+        seenAssets.add(assetId);
+        for (const n of state.cues[assetId]?.nodes ?? []) {
+          if (n.type !== 'ad_break') continue;
+          // El corte que ya entró como bloque de tanda no se cuenta dos veces.
+          if (n.podId && explicitPods.has(String(n.podId))) continue;
+          nodes += 1;
+          nodeSec += Number(n.durationSec) || 0;
+        }
+      }
+      if (nodes === 0) return null;
+      return {
+        id: p.id,
+        title: p.title,
+        channelSlug: state.metadataConfig.channelSlug,
+        inGrid: slots.length > 0,
+        gridTimes: slots.map(
+          (s) => `${formatMinClock(s.startMin)}–${formatMinClock(s.startMin + s.durationMin)}`
+        ),
+        nodes,
+        nodeSec,
+      };
+    })
+    .filter((p): p is NonNullable<typeof p> => p !== null);
+  void fetch(url.toString(), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      channelSlug: state.metadataConfig.channelSlug,
+      replace: true,
+      programs,
+    }),
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => {});
+}
+
+function resolveAdModuleApiUrl(state: LabWorkspaceState, apiPath: string): URL | null {
+  const connector = state.adConnector;
+  if (!connector || connector.mode !== 'external_api') return null;
+  const endpoint = String(connector.endpointUrl || '').trim();
+  if (!endpoint) return null;
+  try {
+    const base = new URL(endpoint);
+    const prefix = base.pathname.replace(/\/ad-decision\/?$/, '');
+    return new URL(`${prefix}${apiPath}`, base.origin);
+  } catch {
+    return null;
+  }
+}
+
+/** Clips programados de una ventana, en el orden del editor. */
+function availOrderItems(avail: AdAvailTemplate): AdPoolSyncItem[] {
+  return avail.items
+    .filter((item) => item.autoFiller !== true && Number(item.durationSec) >= 1)
+    .map((item) => ({
+      id: String(item.id),
+      title: item.title,
+      durationSec: Number(item.durationSec) || 0,
+    }));
+}
+
+function adModuleHeaders(state: LabWorkspaceState): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const apiKey = state.adConnector.apiKeyHeader?.trim();
+  if (apiKey) headers['Authorization'] = apiKey;
+  return headers;
+}
+
+/**
+ * Empuja el orden de las tandas del editor (PUIG) al pool del admodule.
+ * Solo envía la lista de clips y los metadatos de la ventana: no crea
+ * creativos ni pools, y no cambia el modo (orden fijo / rotación), que sigue
+ * siendo una decisión del panel del módulo.
+ */
+async function pushPoolsToAdModule(
+  state: LabWorkspaceState
+): Promise<{ ok: boolean; status?: number }> {
+  const url = resolveAdModuleApiUrl(state, '/api/pools/order');
+  if (!url) return { ok: false };
+  const pools = state.avails.map((avail) => ({
+    id: avail.id,
+    name: avail.name,
+    durationSec: avail.targetDurationSec,
+    scteEventId: String(avail.scte35?.spliceEventId ?? ''),
+    creativeIds: availOrderItems(avail).map((item) => item.id),
+  }));
+  try {
+    const res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: adModuleHeaders(state),
+      body: JSON.stringify({ channelSlug: state.metadataConfig.channelSlug, pools }),
+      signal: AbortSignal.timeout(1500),
+    });
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Aviso de cortesía: si el módulo está apagado, el guardado no se bloquea. */
+function syncPoolsToAdModule(state: LabWorkspaceState): void {
+  void pushPoolsToAdModule(state);
+}
+
+/** Reenvía el orden al módulo y espera la respuesta (botón «Reenviar»). */
+export async function syncAdPoolOrderNow(): Promise<{ ok: boolean; status?: number }> {
+  return pushPoolsToAdModule(getWorkspaceState());
+}
+
+interface AdModulePoolStatus {
+  id: string;
+  name: string;
+  mode: 'ordered' | 'rotation';
+  creativeIds: string[];
+  puigSyncedAt: string | null;
+}
+
+interface AdModuleStatusResponse {
+  pools?: AdModulePoolStatus[];
+  creatives?: Array<{ id: string; title: string; durationSec: number }>;
+}
+
+/**
+ * Estado del orden en el módulo externo, para mostrarlo en el panel sin tener
+ * que adivinar: qué posición tiene cada clip, qué falta por importar y si el
+ * pool está en orden fijo o rotación.
+ */
+export async function getAdPoolSyncStatus(): Promise<AdPoolSyncStatus> {
   const state = getWorkspaceState();
+  const at = new Date().toISOString();
+  const url = resolveAdModuleApiUrl(state, '/api/pools/status');
+  if (!url) {
+    return {
+      reachable: false,
+      reason: 'El motor de publicidad está en modo PUIG local.',
+      at,
+      pools: [],
+    };
+  }
+
+  let remote: AdModuleStatusResponse;
+  try {
+    const res = await fetch(url.toString(), {
+      headers: adModuleHeaders(state),
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) {
+      return { reachable: false, reason: `El módulo respondió ${res.status}.`, at, pools: [] };
+    }
+    remote = (await res.json()) as AdModuleStatusResponse;
+  } catch {
+    return {
+      reachable: false,
+      reason: 'El módulo de publicidad no está disponible.',
+      at,
+      pools: [],
+    };
+  }
+
+  const creativeById = new Map(
+    (remote.creatives ?? []).map((c) => [
+      c.id,
+      { title: c.title, durationSec: Number(c.durationSec) || 0 },
+    ])
+  );
+  const pools: AdPoolSyncEntry[] = state.avails.map((avail) => {
+    const expected = availOrderItems(avail);
+    const remotePool = (remote.pools ?? []).find((p) => p.id === avail.id);
+    if (!remotePool) {
+      return {
+        id: avail.id,
+        name: avail.name,
+        found: false,
+        mode: null,
+        synced: false,
+        expected,
+        module: [],
+        missingInModule: expected.map((item) => item.id),
+        extraInModule: [],
+        syncedAt: null,
+      };
+    }
+    const moduleIds = Array.isArray(remotePool.creativeIds) ? remotePool.creativeIds.map(String) : [];
+    const module: AdPoolSyncItem[] = moduleIds.map((id) => ({
+      id,
+      title: creativeById.get(id)?.title || id,
+      durationSec: creativeById.get(id)?.durationSec || 0,
+    }));
+    const expectedIds = expected.map((item) => item.id);
+    const expectedSet = new Set(expectedIds);
+    const moduleSet = new Set(moduleIds);
+    const synced =
+      moduleIds.length === expectedIds.length &&
+      expectedIds.every((id, index) => id === moduleIds[index]);
+    return {
+      id: avail.id,
+      name: avail.name,
+      found: true,
+      mode: remotePool.mode === 'ordered' ? 'ordered' : 'rotation',
+      synced,
+      expected,
+      module,
+      missingInModule: expected.filter((item) => !moduleSet.has(item.id)).map((item) => item.id),
+      extraInModule: moduleIds.filter((id) => !expectedSet.has(id)),
+      syncedAt: remotePool.puigSyncedAt || null,
+    };
+  });
+
+  return { reachable: true, at, pools };
+}
+
+export function recompileAndSaveSchedule(): LabWorkspaceState {
+  // NO se vacía la caché al recompilar: borrar todos los .ts dejaba al
+  // reproductor sin segmentos si había algo al aire (o una tanda precalentada a
+  // minutos del CUE-OUT) → imagen congelada y silencio hasta que se volvían a
+  // fabricar uno por uno. La caché se identifica por contenido: un ítem que
+  // cambia genera nombres nuevos, y lo viejo lo poda el cap por PTS.
+  const state = getWorkspaceState();
+  // Un bloque de frontera guarda el nodo del que salió: si el operador cambió
+  // la tanda de ese nodo, la parrilla debe emitir la nueva sin exigir que se
+  // vuelva a insertar el bloque. Se persiste solo si hubo cambios.
+  const reconciledPrograms = state.programs.map((p) =>
+    reconcileBoundaryPodItems(p, state.cues, state.ad.pods)
+  );
+  if (reconciledPrograms.some((p, index) => p !== state.programs[index])) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), reconciledPrograms);
+    state.programs = reconciledPrograms;
+  }
   const gridProgramIds = new Set(state.grid.map((slot) => slot.programId));
   const missingPods = findMissingExplicitPods(
     state.programs.filter((program) => gridProgramIds.has(program.id)),
@@ -2218,7 +2972,10 @@ export function recompileAndSaveSchedule(): LabWorkspaceState {
   writeJson(resolveConfinedPath(LAB_DIR, 'schedule.json'), compiled);
   const liveNow = computeLiveNowState(compiled, state.loop, state.metadataConfig);
   writeJson(resolveConfinedPath(LAB_DIR, 'live-now.json'), liveNow);
-  return getWorkspaceState();
+  const next = getWorkspaceState();
+  syncProgramsToAdModule(next);
+  syncPoolsToAdModule(next);
+  return next;
 }
 
 function applyAssetHlsStatusPatch(assetId: string, patch: PresegStatusPatch): void {
@@ -2545,7 +3302,6 @@ export async function ingestPresegmentedHlsPackage(input: {
   writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
   writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
   syncVodSidecar(newAsset);
-  clearHlsCache();
 
   return getWorkspaceState();
 }
@@ -2644,7 +3400,6 @@ export async function ingestRemoteMediaAsset(input: {
   writeJson(resolveConfinedPath(LAB_DIR, 'sources.json'), nextSources);
   writeJson(resolveConfinedPath(LAB_DIR, 'vod-durations.json'), nextDurations);
   syncVodSidecar(newAsset);
-  clearHlsCache();
 
   return getWorkspaceState();
 }
@@ -2880,8 +3635,24 @@ function readLocalHlsIndexSummary(
 let vodLibraryCache: { atMs: number; result: VodLibraryScanResult } | null = null;
 const VOD_LIBRARY_CACHE_MS = 30_000;
 
-export function listServerVodLibrary(force = false): VodLibraryScanResult {
-  const nowMs = Date.now();
+/**
+ * Carpeta real de la videoteca que hay detrás de un asset. Un asset
+ * revinculado puede conservar un slug amigable que no coincide con la carpeta
+ * física (p. ej. "1Mas_Volumen-1" vive en "Kiss_1Mas_Volumen-1_fernando_porte"),
+ * así que la carpeta se deduce de la URL del manifiesto.
+ */
+function libraryFolderOf(asset: { mediaUrl?: string; externalMediaUrl?: string }): string | null {
+  const raw = asset.mediaUrl || asset.externalMediaUrl || '';
+  try {
+    const u = new URL(raw);
+    const seg = u.pathname.split('/').filter(Boolean)[0];
+    return seg ? decodeURIComponent(seg) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function listServerVodLibrary(force = false): VodLibraryScanResult {  const nowMs = Date.now();
   if (!force && vodLibraryCache && nowMs - vodLibraryCache.atMs < VOD_LIBRARY_CACHE_MS) {
     return vodLibraryCache.result;
   }
@@ -2920,7 +3691,8 @@ export function listServerVodLibrary(force = false): VodLibraryScanResult {
       (s) =>
         s.slug === slug ||
         s.externalMediaUrl === manifestUrl ||
-        s.mediaUrl === manifestUrl
+        s.mediaUrl === manifestUrl ||
+        libraryFolderOf(s) === slug
     );
     const metaTitle = typeof meta.title === 'string' ? meta.title : '';
     const resHeight = Number(meta.resHeight);
@@ -2973,7 +3745,8 @@ export function importServerVodLibrary(input: {
       (s) =>
         s.slug === item.slug ||
         s.externalMediaUrl === item.manifestUrl ||
-        s.mediaUrl === item.manifestUrl
+        s.mediaUrl === item.manifestUrl ||
+        libraryFolderOf(s) === item.slug
     );
     if (already) continue;
     newAssets.push({
@@ -2989,6 +3762,9 @@ export function importServerVodLibrary(input: {
       filePath: item.manifestUrl,
       mediaUrl: item.manifestUrl,
       externalMediaUrl: item.manifestUrl,
+      // Misma carpeta compartida, servida por PUIG desde disco: el navegador
+      // no depende del :9000 y no se duplica el material en vod-lab.
+      hlsPlaylistUrl: `/api/vod-hls/${encodeURIComponent(item.slug)}/index.m3u8`,
       storageOrigin: 'remote_hls',
       videoCodec: 'H.264',
       audioCodec: 'AAC-LC',
@@ -4139,13 +4915,38 @@ export function saveVodCues(
   assetId: string,
   segments: VirtualSegment[],
   nodes: CueNode[],
-  hiddenRanges: HiddenRange[] = []
+  hiddenRanges: HiddenRange[] = [],
+  boundaries?: number[]
 ): LabWorkspaceState {
   const state = getWorkspaceState();
   const asset = state.sources.find((s) => s.id === assetId);
   if (!asset) throw new Error('Activo maestro no encontrado.');
 
-  const sanitizedSegments = segments
+  const previous = state.cues[assetId];
+  const duration = Math.max(1, Number(asset.durationSec) || 1);
+
+  // La partición por fronteras es la fuente de verdad cuando se envía.
+  // Si no, se deriva de los segmentos clásicos SOLO cuando forman una
+  // partición exacta; nunca se inventan fronteras sobre datos incoherentes.
+  let nextBoundaries: number[] | undefined;
+  let sourceSegments: VirtualSegment[] = Array.isArray(segments) ? segments : [];
+  if (Array.isArray(boundaries) && boundaries.length >= 2) {
+    nextBoundaries = normalizeBoundaries(boundaries, duration);
+    // Las etiquetas y tipos vienen del editor cuando las envía; si no, se
+    // reutilizan las del guardado anterior que caigan en el mismo tramo.
+    const labelSource = sourceSegments.length > 0 ? sourceSegments : previous?.segments;
+    sourceSegments = segmentsFromBoundaries(nextBoundaries, labelSource);
+  } else {
+    const derived = boundariesFromSegments(sourceSegments, duration);
+    if (derived) {
+      nextBoundaries = derived;
+    } else if (previous?.boundaries?.length) {
+      nextBoundaries = normalizeBoundaries(previous.boundaries, duration);
+      sourceSegments = segmentsFromBoundaries(nextBoundaries, previous.segments);
+    }
+  }
+
+  const sanitizedSegments = sourceSegments
     .map((s) => ({
       ...s,
       inSec: roundSec(Math.max(0, Math.min(asset.durationSec - 0.04, Number(s.inSec) || 0))),
@@ -4154,12 +4955,33 @@ export function saveVodCues(
     .filter((s) => s.outSec - s.inSec >= 0.04)
     .sort((a, b) => a.inSec - b.inSec);
 
-  const sanitizedNodes = nodes
-    .map((n) => ({
-      ...n,
-      atSec: roundSec(Math.max(0.04, Math.min(asset.durationSec - 0.04, Number(n.atSec) || 0))),
-      durationSec: Math.max(5, Math.round(n.durationSec)),
-    }))
+  // Un nodo anclado a una frontera toma su posición de la partición que se
+  // acaba de guardar; si el ancla ya no existe, queda libre donde estaba.
+  const resolvedNodes = nextBoundaries ? syncAnchoredNodes(nodes, nextBoundaries) : nodes;
+
+  const sanitizedNodes = resolvedNodes
+    .map((n) => {
+      const fadeMs = normalizeFadeMs(n.fadeMs);
+      const boundaryIndex =
+        nextBoundaries &&
+        Number.isInteger(n.boundaryIndex) &&
+        (n.boundaryIndex as number) > 0 &&
+        (n.boundaryIndex as number) < nextBoundaries.length - 1
+          ? (n.boundaryIndex as number)
+          : undefined;
+      const { fadeMs: _fade, boundaryIndex: _anchor, ...rest } = n;
+      // Un nodo con tanda es un Ad Break aunque el dato viejo no traiga tipo.
+      const nodeType: CueNode['type'] =
+        n.type === 'slate_filler' || (!n.type && !n.podId) ? 'slate_filler' : 'ad_break';
+      return {
+        ...rest,
+        type: nodeType,
+        ...(fadeMs > 0 ? { fadeMs } : {}),
+        ...(boundaryIndex != null ? { boundaryIndex } : {}),
+        atSec: roundSec(Math.max(0.04, Math.min(asset.durationSec - 0.04, Number(n.atSec) || 0))),
+        durationSec: Math.max(5, Math.round(n.durationSec)),
+      };
+    })
     .sort((a, b) => a.atSec - b.atSec);
 
   const sanitizedHiddenRanges = hiddenRanges
@@ -4178,14 +5000,140 @@ export function saveVodCues(
       segments: sanitizedSegments,
       nodes: sanitizedNodes,
       hiddenRanges: sanitizedHiddenRanges,
+      ...(nextBoundaries ? { boundaries: nextBoundaries } : {}),
+      ...(nextBoundaries
+        ? {
+            baked: nextBoundaries.filter(
+              (value, index) =>
+                index > 0 &&
+                index < nextBoundaries!.length - 1 &&
+                !isOnGrid(value, normalizeGrid(asset.segmentDurationSec))
+            ),
+          }
+        : {}),
       updatedAt: new Date().toISOString(),
     },
   };
 
   writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), nextCues);
   syncVodSidecar(asset, nextCues[assetId], state.vodMetaOverrides[assetId]);
-  clearHlsCache();
+  // Sin vaciar la caché: los cortes nuevos generan claves nuevas y lo anterior
+  // se poda solo. Vaciar aquí cortaba el aire mientras se editaba un clip.
   return recompileAndSaveSchedule();
+}
+
+export interface LibraryHealthAsset {
+  assetId: string;
+  title: string;
+  status: string;
+  durationSec: number;
+  segmentDurationSec: number;
+  hasPartition: boolean;
+  boundaries: number[] | null;
+  segmentCount: number;
+  programUsages: number;
+  issues: PartitionIssue[];
+}
+
+export interface LibraryHealthReport {
+  generatedAt: string;
+  grid: number;
+  totals: {
+    assets: number;
+    withPartition: number;
+    issues: number;
+    errors: number;
+    warnings: number;
+    offGridBoundaries: number;
+  };
+  assets: LibraryHealthAsset[];
+}
+
+/**
+ * Diagnóstico de toda la biblioteca: qué clips tienen capitulación, cuáles están
+ * fuera de la rejilla y qué programas quedaron con recortes que contradicen a su
+ * capítulo. Solo lectura.
+ */
+export function getLibraryHealth(): LibraryHealthReport {
+  const state = getWorkspaceState();
+  const grid = normalizeGrid(state.metadataConfig.hlsSegmentDurationSec);
+  const usage = new Map<string, number>();
+  const programTrims = new Map<string, string[]>();
+
+  for (const program of state.programs) {
+    for (const item of program.items ?? []) {
+      if (!item.assetId) continue;
+      usage.set(item.assetId, (usage.get(item.assetId) ?? 0) + 1);
+      if (!item.segmentId) continue;
+      const entry = state.cues[item.assetId];
+      if (!entry) continue;
+      // Con partición, los cortes se derivan del capítulo: no hay contradicción posible.
+      if (entry.boundaries?.length) continue;
+      const segment = entry.segments.find((s) => s.id === item.segmentId);
+      if (!segment) continue;
+      const mismatch =
+        (item.inSec != null && Math.abs(item.inSec - segment.inSec) > 0.02) ||
+        (item.outSec != null && Math.abs(item.outSec - segment.outSec) > 0.02);
+      if (mismatch) {
+        const list = programTrims.get(item.assetId) ?? [];
+        list.push(
+          `${program.title}: corta ${item.inSec ?? '?'}–${item.outSec ?? '?'}s pero el capítulo es ` +
+            `${segment.inSec}–${segment.outSec}s`
+        );
+        programTrims.set(item.assetId, list);
+      }
+    }
+  }
+
+  const assets: LibraryHealthAsset[] = state.sources.map((asset) => {
+    const entry = state.cues[asset.id];
+    const issues = validateCueEntry(
+      {
+        id: asset.id,
+        title: asset.title,
+        durationSec: Number(asset.durationSec) || 0,
+        segmentDurationSec: Number(asset.segmentDurationSec) || grid,
+      },
+      entry
+    );
+    for (const message of programTrims.get(asset.id) ?? []) {
+      issues.push({ code: 'program_trim_mismatch', severity: 'warn', message });
+    }
+    const usages = usage.get(asset.id) ?? 0;
+    // A un clip que no emite no le falta capitulación: no ensuciar el informe.
+    const relevant = usages === 0 ? issues.filter((issue) => issue.code !== 'no_partition') : issues;
+    const boundaries =
+      entry?.boundaries?.length ? entry.boundaries : boundariesFromSegments(entry?.segments, asset.durationSec);
+    return {
+      assetId: asset.id,
+      title: asset.title,
+      status: asset.status ?? 'active',
+      durationSec: Number(asset.durationSec) || 0,
+      segmentDurationSec: Number(asset.segmentDurationSec) || grid,
+      hasPartition: Boolean(boundaries),
+      boundaries: boundaries ? boundaries.map((b) => Math.round(b * 1000) / 1000) : null,
+      segmentCount: entry?.segments?.length ?? 0,
+      programUsages: usages,
+      issues: relevant,
+    };
+  });
+
+  const allIssues = assets.flatMap((asset) => asset.issues);
+  return {
+    generatedAt: new Date().toISOString(),
+    grid,
+    totals: {
+      assets: assets.length,
+      withPartition: assets.filter((asset) => asset.hasPartition).length,
+      issues: allIssues.length,
+      errors: allIssues.filter((issue) => issue.severity === 'error').length,
+      warnings: allIssues.filter((issue) => issue.severity === 'warn').length,
+      offGridBoundaries: allIssues.filter(
+        (issue) => issue.code === 'off_grid' && issue.severity !== 'info'
+      ).length,
+    },
+    assets,
+  };
 }
 
 /**
@@ -4224,6 +5172,7 @@ export function saveProgramContainer(programInput: ProgramContainer): LabWorkspa
   const prevProg = state.programs.find((p) => p.id === programInput.id);
   const prevTarget = prevProg?.targetMinutes ?? mins;
 
+  programInput = reconcileBoundaryPodItems(programInput, state.cues, state.ad.pods);
   programInput = pruneProgramNodeStates(programInput, state.cues);
 
   const missingPods = findMissingExplicitPods([programInput], state.ad.pods);
@@ -4390,6 +5339,23 @@ export function saveAdCampaignsAndTriggers(payload: {
   return getWorkspaceState();
 }
 
+/**
+ * El endpoint de decisión lo configura el operador (no es una URL de usuario):
+ * puede ser loopback o LAN, así que no se aplica el bloqueo SSRF de medios.
+ * Solo se exige HTTP(S) y una URL válida.
+ */
+function validateAdDecisionEndpoint(raw: string): { ok: true; url: URL } | { ok: false; reason: string } {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return { ok: false, reason: 'solo se admite http o https' };
+    }
+    return { ok: true, url };
+  } catch {
+    return { ok: false, reason: 'URL inválida' };
+  }
+}
+
 export function saveAdConnectorConfig(payload: {
   adConnector?: Partial<ExternalAdConnectorConfig>;
   triggers?: ScteTriggerRule[];
@@ -4407,7 +5373,7 @@ export function saveAdConnectorConfig(payload: {
     };
 
     if (merged.mode === 'external_api' && merged.endpointUrl) {
-      const check = validateSafeExternalHttpUrl(merged.endpointUrl);
+      const check = validateAdDecisionEndpoint(merged.endpointUrl);
       if (!check.ok) {
         throw new Error(`Endpoint externo rechazado: ${check.reason}`);
       }
@@ -4527,7 +5493,7 @@ export async function testExternalAdDecision(
     };
   }
 
-  const urlCheck = validateSafeExternalHttpUrl(targetEndpoint);
+  const urlCheck = validateAdDecisionEndpoint(targetEndpoint);
   if (!urlCheck.ok) {
     throw new Error(`Endpoint externo rechazado: ${urlCheck.reason}`);
   }
@@ -4564,14 +5530,19 @@ export async function testExternalAdDecision(
     for (const s of Array.isArray(data.spots) ? data.spots : []) {
       const dur = Math.max(1, Math.round(Number(s.durationSec) || 0));
       if (sumSec + dur > avail.targetDurationSec) continue;
-      const safeMedia = s.mediaUrl ? validateSafeExternalHttpUrl(s.mediaUrl) : { ok: false as const };
-      if (!safeMedia.ok) continue;
+      const isVast = s.kind === 'vast';
+      const safeTag = isVast && s.vastTagUrl ? validateSafeExternalHttpUrl(s.vastTagUrl) : { ok: false as const };
+      const safeMedia = !isVast && s.mediaUrl ? validateSafeExternalHttpUrl(s.mediaUrl) : { ok: false as const };
+      if (isVast && !safeTag.ok) continue;
+      if (!isVast && !safeMedia.ok) continue;
       acceptedSpots.push({
         spotId: String(s.spotId || `ext-${acceptedSpots.length + 1}`),
         title: String(s.title || 'Spot Externo'),
-        mediaUrl: safeMedia.url.toString(),
+        mediaUrl: safeMedia.ok ? safeMedia.url.toString() : '',
         durationSec: dur,
         creativeUpid: s.creativeUpid ? String(s.creativeUpid) : undefined,
+        kind: isVast ? 'vast' : 'hosted',
+        vastTagUrl: safeTag.ok ? safeTag.url.toString() : undefined,
       });
       sumSec += dur;
     }
@@ -4688,6 +5659,14 @@ export function buildExternalAdBundle(): Record<string, unknown> {
     campaigns: state.ad.campaigns,
     creatives: state.ad.creatives,
     cursors: state.ad.cursors,
+    sources: state.sources.map((s) => ({
+      id: s.id,
+      title: s.title,
+      mediaUrl: s.mediaUrl,
+      externalMediaUrl: s.externalMediaUrl,
+      hlsPlaylistUrl: s.hlsPlaylistUrl,
+      durationSec: s.durationSec,
+    })),
     connectorContract: {
       method: 'POST',
       path: '/ad-decision',
@@ -4824,8 +5803,11 @@ export function saveGridSlots(
       items: [],
     });
 
-    // Saving a real grid releases the automatic contingency loop.
-    if (normalized.length > 0 && currentLoop.active && currentLoop.reason === AUTO_LOOP_REASON) {
+    // Guardar una parrilla real es la decisión explícita de emitirla: corta el
+    // loop de contingencia que haya quedado activo, sea automático o manual.
+    // Antes solo se soltaba el loop automático y un loop manual con motivo
+    // vacío bloqueaba la parrilla guardada indefinidamente.
+    if (normalized.length > 0 && currentLoop.active) {
       writeJson(loopPath, { ...currentLoop, active: false, activatedAt: null, reason: '' });
     }
 
@@ -4931,6 +5913,27 @@ export function saveEngineSettings(payload: {
       internalBaseName: cleanBase,
       channelTimezone: effectiveTimezone,
       showServerClock: payload.metadataConfig.showServerClock ?? state.metadataConfig.showServerClock ?? true,
+      adProgressMode:
+        (payload.metadataConfig.adProgressMode ?? state.metadataConfig.adProgressMode) === 'per_break'
+          ? 'per_break'
+          : 'per_clip',
+      adClockMode: normalizeAdClockMode(
+        payload.metadataConfig.adClockMode ?? state.metadataConfig.adClockMode
+      ),
+      adRecovery: normalizeAdRecovery(
+        payload.metadataConfig.adRecovery ?? state.metadataConfig.adRecovery
+      ),
+      adStallWatchdogSec: normalizeAdStallWatchdogSec(
+        payload.metadataConfig.adStallWatchdogSec ?? state.metadataConfig.adStallWatchdogSec
+      ),
+      adDebug:
+        (payload.metadataConfig.adDebug ?? state.metadataConfig.adDebug) === true,
+      continuityMode: normalizeContinuityMode(
+        payload.metadataConfig.continuityMode ?? state.metadataConfig.continuityMode
+      ),
+      adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(
+        payload.metadataConfig.adBreakFadeDefaultMs ?? state.metadataConfig.adBreakFadeDefaultMs
+      ),
       remoteMediaLibraryUrl:
         payload.metadataConfig.remoteMediaLibraryUrl ?? state.metadataConfig.remoteMediaLibraryUrl,
       updatedAt: new Date().toISOString(),
@@ -4941,9 +5944,10 @@ export function saveEngineSettings(payload: {
       nextMeta.targetFps !== state.metadataConfig.targetFps ||
       nextMeta.targetFrameRateMode !== state.metadataConfig.targetFrameRateMode ||
       nextMeta.hlsSegmentDurationSec !== state.metadataConfig.hlsSegmentDurationSec;
-    if (profileChanged) {
-      clearHlsCache();
-    }
+    // Un cambio de perfil cambia la clave de los segmentos: los nuevos se
+    // fabrican con el perfil nuevo y los viejos quedan sin uso. No se vacía la
+    // caché para no cortar la señal que está al aire en ese momento.
+    void profileChanged;
 
     writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), nextMeta);
     const nextPrograms = state.programs.map((p) =>

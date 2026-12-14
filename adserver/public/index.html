@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PUIG Ad Server</title>
+<style>
+  :root{--bg:#080c12;--panel:#101722;--panel2:#0b111a;--line:#223044;--ink:#e7eef7;--dim:#93a4b8;--faint:#5b6a7d;--sig:#2dd4a7;--amber:#f5a524;--red:#f0524f;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:radial-gradient(900px 420px at 80% -10%,rgba(45,212,167,.08),transparent),var(--bg);color:var(--ink);font:13px/1.45 system-ui,-apple-system,'Segoe UI',sans-serif}
+  h1,h2,h3{margin:0;font-weight:700;letter-spacing:.02em}
+  h1{font-size:16px}h2{font-size:14px}h3{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:var(--sig)}
+  a{color:var(--sig)}
+  header{display:flex;align-items:center;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line);background:#0a1018;position:sticky;top:0;z-index:5}
+  header .brand{font-weight:800;letter-spacing:.08em;color:var(--sig)}
+  header .sub{color:var(--dim);font-size:11px}
+  header .sp{flex:1}
+  .pill{border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11px;color:var(--dim)}
+  .pill b{color:var(--ink)}
+  nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--line);background:#0a1018}
+  nav button{background:transparent;border:1px solid transparent;color:var(--dim);padding:6px 11px;border-radius:6px;font-weight:600;cursor:pointer}
+  nav button:hover{background:#121a26;color:var(--ink)}
+  nav button.on{background:#10241f;border-color:rgba(45,212,167,.45);color:var(--sig)}
+  main{padding:16px 18px 40px;max-width:1500px;margin:0 auto}
+  .grid{display:grid;gap:12px}
+  .cols{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h2{margin-bottom:10px}
+  .muted{color:var(--dim)}.tiny{font-size:11px;color:var(--faint)}
+  label{display:block;font-size:10.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);margin:8px 0 3px}
+  input,select,textarea,button{font:inherit}
+  input,select,textarea{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:7px 9px;outline:none}
+  input:focus,select:focus,textarea:focus{border-color:rgba(45,212,167,.6)}
+  textarea{min-height:90px;font-family:var(--mono);font-size:11px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+  .row>div{flex:1;min-width:120px}
+  .btn{background:var(--sig);border:1px solid var(--sig);color:#04231c;font-weight:800;border-radius:6px;padding:7px 13px;cursor:pointer}
+  .btn.ghost{background:transparent;color:var(--dim);border-color:var(--line)}
+  .btn.ghost:hover{color:var(--ink);border-color:var(--dim)}
+  .btn.danger{background:transparent;border-color:rgba(240,82,79,.5);color:#ff9b99}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #1a2534;vertical-align:top}
+  th{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint)}
+  tr:hover td{background:#0d1520}
+  .tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:700;border:1px solid var(--line);color:var(--dim)}
+  .tag.on{background:rgba(45,212,167,.12);border-color:rgba(45,212,167,.4);color:var(--sig)}
+  .tag.off{background:rgba(240,82,79,.1);border-color:rgba(240,82,79,.35);color:#ff9b99}
+  .tag.warn{background:rgba(240,180,60,.12);border-color:rgba(240,180,60,.4);color:#f0c060}
+  .mono{font-family:var(--mono)}
+  .login{max-width:360px;margin:14vh auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px}
+  .login h1{margin-bottom:2px}
+  .login p{color:var(--dim);margin:0 0 14px;font-size:12px}
+  .err{border:1px solid rgba(240,82,79,.45);background:rgba(240,82,79,.1);color:#ffb4ab;border-radius:6px;padding:7px 9px;margin:8px 0;font-size:11px}
+  pre{background:#060a10;border:1px solid #16202e;border-radius:6px;padding:10px;overflow:auto;font-size:11px;color:#b9c9d9}
+  .kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+  .kpi .box{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px}
+  .kpi .v{font-size:22px;font-weight:800;color:var(--sig);font-variant-numeric:tabular-nums}
+  .kpi .l{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint)}
+  .checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:4px;max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:7px;background:var(--panel2)}
+  .checks label{display:flex;gap:6px;align-items:center;text-transform:none;letter-spacing:0;font-size:11.5px;color:var(--ink);margin:2px 0}
+  .checks input{width:auto}
+  .order{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+  .order li{display:flex;gap:6px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+  .order .grow{flex:1}
+  .order .btn{padding:3px 8px}
+  .meter{height:6px;background:#16202e;border-radius:999px;overflow:hidden}
+  .meter>i{display:block;height:100%;background:var(--sig)}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:860px){.split{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div id="app"><div class="login"><h1>PUIG Ad Server</h1><p>Cargando…</p></div></div>
+<script>
+const $app = document.getElementById('app');
+const API_BASE = location.pathname.startsWith('/admodule') ? '/admodule' : '';
+const state = { auth: false, data: null, tab: 'overview', error: '', notice: '', editCampaign: null, editCreative: null, editPool: null, sim: null, decisions: null };
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = (s) => { s = Math.max(0, Math.round(Number(s)||0)); const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60; return h?`${h}:${String(m).padStart(2,'0')}:${String(x).padStart(2,'0')}`:`${m}:${String(x).padStart(2,'0')}`; };
+
+async function api(path, options = {}) {
+  const res = await fetch(API_BASE + path, { headers: { 'Content-Type': 'application/json' }, ...options });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function setMsg(error, notice) { state.error = error || ''; state.notice = notice || ''; render(); }
+
+async function boot() {
+  try {
+    const me = await api('/api/auth/me');
+    state.auth = me.authenticated === true;
+    if (state.auth) await load();
+  } catch (e) { state.error = e.message; }
+  render();
+}
+
+async function login(ev) {
+  ev.preventDefault();
+  const password = document.getElementById('pw').value;
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) });
+    state.auth = true; state.error = ''; await load(); render();
+  } catch (e) { setMsg(e.message); }
+}
+
+async function logout() {
+  await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  state.auth = false; state.data = null; render();
+}
+
+async function load() {
+  state.data = await api('/api/state');
+  state.decisions = null;
+}
+
+function render() {
+  if (!state.auth) {
+    $app.innerHTML = `<form class="login" onsubmit="login(event)">
+      <h1>PUIG Ad Server</h1>
+      <p>Módulo de publicidad externo · acceso restringido</p>
+      <label>Contraseña</label>
+      <input id="pw" type="password" autofocus autocomplete="current-password" />
+      ${state.error ? `<div class="err">${esc(state.error)}</div>` : ''}
+      <button class="btn" style="width:100%;margin-top:10px">Entrar</button>
+    </form>`;
+    return;
+  }
+  const d = state.data;
+  const stats = d.stats || {};
+  const nav = [['overview','Resumen'],['campaigns','Campañas'],['creatives','Creativos'],['pools','Tandas'],['programs','Programas'],['sim','Simulador'],['decisions','Decisiones'],['import','Importar']];
+  $app.innerHTML = `
+    <header>
+      <div><div class="brand">PUIG · AD SERVER</div><div class="sub">Publicidad externa · puerto 3400</div></div>
+      <div class="sp"></div>
+      <span class="pill">Tandas <b>${stats.pools ?? 0}</b></span>
+      <span class="pill">Creativos <b>${stats.creatives ?? 0}</b></span>
+      <span class="pill">Impresiones <b>${stats.impressions ?? 0}</b></span>
+      <button class="btn ghost" onclick="logout()">Salir</button>
+    </header>
+    <nav>${nav.map(([id,label]) => `<button class="${state.tab===id?'on':''}" onclick="go('${id}')">${label}</button>`).join('')}</nav>
+    <main>
+      ${state.error ? `<div class="err">${esc(state.error)}</div>` : ''}
+      ${state.notice ? `<div class="err" style="border-color:rgba(45,212,167,.45);background:rgba(45,212,167,.1);color:#8ef0d8">${esc(state.notice)}</div>` : ''}
+      ${renderTab()}
+    </main>`;
+  if (state.tab === 'pools') poolRefreshTotal();
+}
+
+function go(tab) { state.tab = tab; state.error=''; state.notice=''; render(); }
+
+function renderTab() {
+  if (state.tab === 'overview') return renderOverview();
+  if (state.tab === 'campaigns') return renderCampaigns();
+  if (state.tab === 'creatives') return renderCreatives();
+  if (state.tab === 'pools') return renderPools();
+  if (state.tab === 'programs') return renderPrograms();
+  if (state.tab === 'sim') return renderSim();
+  if (state.tab === 'decisions') return renderDecisions();
+  if (state.tab === 'import') return renderImport();
+  return '';
+}
+
+function renderOverview() {
+  const d = state.data;
+  const starts = Object.values(d.cursors || {}).reduce((a,c) => a + (Number(c.serves)||0), 0);
+  const pools = d.pools || [];
+  return `<div class="grid">
+    <div class="card"><h2>Estado del módulo</h2>
+      <div class="kpi">
+        <div class="box"><div class="v">${d.campaigns.length}</div><div class="l">Campañas</div></div>
+        <div class="box"><div class="v">${d.creatives.length}</div><div class="l">Creativos</div></div>
+        <div class="box"><div class="v">${pools.length}</div><div class="l">Tandas</div></div>
+        <div class="box"><div class="v">${starts}</div><div class="l">Pases de creativo</div></div>
+        <div class="box"><div class="v">${d.stats?.impressions ?? 0}</div><div class="l">Impresiones</div></div>
+      </div>
+      <p class="tiny" style="margin-top:12px">Contrato: <span class="mono">POST /ad-decision</span> · El playout pide la decisión y el player la reproduce. Si no hay spots, se mantiene el slate con contador.</p>
+    </div>
+    <div class="card"><h2>Tandas activas</h2>
+      ${pools.length ? `<table><thead><tr><th>Tanda</th><th>Duración</th><th>Creativos</th><th>Evento</th><th>Estado</th></tr></thead><tbody>
+        ${pools.map(p => `<tr><td><b>${esc(p.name)}</b><div class="tiny mono">${esc(p.id)}</div></td><td>${fmt(p.durationSec)}</td><td>${(p.creativeIds||[]).length}</td><td class="mono">${esc(p.scteEventId||'—')}</td><td><span class="tag ${p.enabled===false?'off':'on'}">${p.enabled===false?'Off':'On'}</span></td></tr>`).join('')}
+      </tbody></table>` : `<p class="muted">Sin tandas. Importa el bundle de PUIG o crea una.</p>`}
+    </div>
+    <div class="card"><h2>Últimas decisiones</h2>
+      ${(d.decisions||[]).length ? `<table><thead><tr><th>Hora</th><th>Pool</th><th>Pedido</th><th>Spots</th><th>Resto</th></tr></thead><tbody>
+        ${(d.decisions||[]).slice(0,8).map(x => `<tr><td class="mono">${new Date(x.at).toLocaleTimeString('es')}</td><td>${esc(x.poolId||'—')}</td><td>${fmt(x.requestedDurationSec)}</td><td>${(x.spots||[]).length}</td><td>${fmt(x.remainingSec)}</td></tr>`).join('')}
+      </tbody></table>` : `<p class="muted">Todavía no hay decisiones.</p>`}
+    </div>
+  </div>`;
+}
+
+function campaignOptions(selected) {
+  return (state.data.campaigns||[]).map(c => `<option value="${esc(c.id)}" ${c.id===selected?'selected':''}>${esc(c.name)}</option>`).join('');
+}
+
+function renderCampaigns() {
+  const e = state.editCampaign || {};
+  const list = state.data.campaigns || [];
+  return `<div class="split">
+    <div class="card"><h2>${e.id ? 'Editar campaña' : 'Nueva campaña'}</h2>
+      <form onsubmit="saveCampaign(event)">
+        <input type="hidden" name="id" value="${esc(e.id||'')}" />
+        <label>Nombre</label><input name="name" required value="${esc(e.name||'')}" />
+        <label>Anunciante</label><input name="advertiser" value="${esc(e.advertiser||'')}" />
+        <div class="row">
+          <div><label>Prioridad</label><input name="priority" type="number" min="1" value="${esc(e.priority||5)}" /></div>
+          <div><label>Objetivo impresiones</label><input name="targetImpressions" type="number" min="0" value="${esc(e.targetImpressions||0)}" /></div>
+        </div>
+        <div class="row">
+          <div><label>Inicio</label><input name="startDate" type="date" value="${esc(e.startDate||'')}" /></div>
+          <div><label>Fin</label><input name="endDate" type="date" value="${esc(e.endDate||'')}" /></div>
+        </div>
+        <label class="checks" style="border:0;background:transparent;padding:0"><span style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="active" ${e.active===false?'':'checked'} /> Activa</span></label>
+        <div class="row" style="margin-top:10px"><button class="btn" type="submit">Guardar</button>${e.id?`<button class="btn ghost" type="button" onclick="state.editCampaign=null;render()">Cancelar</button>`:''}</div>
+      </form>
+    </div>
+    <div class="card"><h2>Campañas</h2>
+      <table><thead><tr><th>Nombre</th><th>Prioridad</th><th>Entregado / Objetivo</th><th>Vigencia</th><th></th></tr></thead><tbody>
+      ${list.map(c => `<tr>
+        <td><b>${esc(c.name)}</b><div class="tiny">${esc(c.advertiser||'')} · ${esc(c.id)}</div></td>
+        <td>${c.priority}</td>
+        <td>${c.deliveredImpressions||0} / ${c.targetImpressions||'∞'}</td>
+        <td class="tiny">${esc(c.startDate||'—')} → ${esc(c.endDate||'—')}</td>
+        <td><button class="btn ghost" onclick="editCampaign(JSON.parse(decodeURIComponent('${encodeURIComponent(JSON.stringify(c))}')))">Editar</button>
+        <button class="btn danger" onclick="delCampaign('${esc(c.id)}')">Borrar</button></td>
+      </tr>`).join('') || `<tr><td colspan="5" class="muted">Sin campañas.</td></tr>`}
+      </tbody></table>
+    </div>
+  </div>`;
+}
+
+function renderCreatives() {
+  const e = state.editCreative || {};
+  const list = state.data.creatives || [];
+  return `<div class="split">
+    <div class="card"><h2>${e.id ? 'Editar creativo' : 'Nuevo creativo'}</h2>
+      <form onsubmit="saveCreative(event)">
+        <input type="hidden" name="id" value="${esc(e.id||'')}" />
+        <label>Título</label><input name="title" required value="${esc(e.title||'')}" />
+        <div class="row">
+          <div><label>Tipo</label><select name="kind">
+            <option value="hosted" ${e.kind!=='vast'?'selected':''}>Alojado (media propia)</option>
+            <option value="vast" ${e.kind==='vast'?'selected':''}>Externo (VAST)</option>
+          </select></div>
+          <div><label>Duración estimada (s)</label><input name="durationSec" type="number" min="0.04" step="0.04" value="${esc(e.durationSec||30)}" /></div>
+        </div>
+        <label>URL de media (MP4 o HLS, si es alojado)</label><input name="mediaUrl" value="${esc(e.mediaUrl||'')}" />
+        <label>Tag VAST (si es externo, p. ej. Google Ads)</label><input name="vastTagUrl" value="${esc(e.vastTagUrl||'')}" placeholder="https://pubads.g.doubleclick.net/gampad/ads?..." />
+        <div class="row">
+          <div><label>Campaña</label><select name="campaignId">${campaignOptions(e.campaignId)}</select></div>
+        </div>
+        <div class="row">
+          <div><label>Peso</label><input name="weight" type="number" min="1" value="${esc(e.weight||1)}" /></div>
+          <div><label>Rol</label><select name="role">${['commercial','promo','bumper','slate'].map(r=>`<option value="${r}" ${e.role===r?'selected':''}>${r}</option>`).join('')}</select></div>
+          <div><label>UPID</label><input name="creativeUpid" value="${esc(e.creativeUpid||'')}" /></div>
+        </div>
+        <label>Canales objetivo (coma, vacío = todos)</label><input name="targetChannels" value="${esc((e.targetChannels||[]).join(','))}" />
+        <label>URLs de player objetivo (coma, vacío = todos)</label><input name="targetPlayerUrls" value="${esc((e.targetPlayerUrls||[]).join(','))}" />
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="active" ${e.active===false?'':'checked'} /> Activo</label>
+        <div class="row" style="margin-top:10px"><button class="btn" type="submit">Guardar</button>${e.id?`<button class="btn ghost" type="button" onclick="state.editCreative=null;render()">Cancelar</button>`:''}</div>
+      </form>
+    </div>
+    <div class="card"><h2>Creativos</h2>
+      <table><thead><tr><th>Título</th><th>Dur.</th><th>Peso</th><th>Campaña</th><th>Estado</th><th></th></tr></thead><tbody>
+      ${list.map(c => `<tr>
+        <td><b>${esc(c.title)}</b> ${c.kind==='vast'?'<span class="tag">VAST</span>':''}<div class="tiny mono">${esc(c.kind==='vast'?(c.vastTagUrl||''):(c.mediaUrl||'')).slice(0,64)}</div></td>
+        <td>${fmt(c.durationSec)}</td><td>${c.weight}</td>
+        <td class="tiny">${esc((state.data.campaigns.find(x=>x.id===c.campaignId)||{}).name||c.campaignId||'—')}</td>
+        <td><span class="tag ${c.active===false?'off':'on'}">${c.active===false?'Off':'On'}</span></td>
+        <td><button class="btn ghost" onclick="editCreative(JSON.parse(decodeURIComponent('${encodeURIComponent(JSON.stringify(c))}')))">Editar</button>
+        <button class="btn danger" onclick="delCreative('${esc(c.id)}')">Borrar</button></td>
+      </tr>`).join('') || `<tr><td colspan="6" class="muted">Sin creativos.</td></tr>`}
+      </tbody></table>
+    </div>
+  </div>`;
+}
+
+function poolSyncState(p) {
+  const order = p.creativeIds || [];
+  const puigOrder = Array.isArray(p.puigOrder) ? p.puigOrder : [];
+  const synced =
+    puigOrder.length > 0 &&
+    puigOrder.length === order.length &&
+    puigOrder.every((id, i) => id === order[i]);
+  return { order, puigOrder, synced };
+}
+
+function renderPools() {
+  const e = state.editPool || {};
+  const creatives = state.data.creatives || [];
+  const byId = new Map(creatives.map((c) => [c.id, c]));
+  const selected = (e.creativeIds || []).filter((id) => byId.has(id));
+  const rest = creatives.filter((c) => !selected.includes(c.id));
+  const programs = state.data.programs || [];
+  const targetSet = new Set(e.targetPrograms || []);
+  const extraTargets = (e.targetPrograms || []).filter((t) => !programs.some((p) => p.id === t));
+  const programChecks = programs.map((p) => `<label><input type="checkbox" name="targetPrograms" value="${esc(p.id)}" ${targetSet.has(p.id)?'checked':''}/> ${esc(p.title)}</label>`).join('') + extraTargets.map((t) => `<label><input type="checkbox" name="targetPrograms" value="${esc(t)}" checked/> ${esc(t)} <span class="tiny">(sin registrar)</span></label>`).join('');
+  const rowOf = (c) => `<li data-id="${esc(c.id)}" data-dur="${Number(c.durationSec) || 0}">
+      <input type="hidden" name="creativeIds" value="${esc(c.id)}" />
+      <span class="grow">${esc(c.title)} <span class="tiny">(${fmt(c.durationSec)})</span></span>
+      <button type="button" class="btn ghost" onclick="poolMove(this,-1)" title="Subir">↑</button>
+      <button type="button" class="btn ghost" onclick="poolMove(this,1)" title="Bajar">↓</button>
+      <button type="button" class="btn danger" onclick="poolRemove(this)" title="Quitar">✕</button>
+    </li>`;
+  return `<div class="split">
+    <div class="card"><h2>${e.id ? 'Editar tanda' : 'Nueva tanda'}</h2>
+      ${e.id ? (() => {
+        const { order, puigOrder, synced } = poolSyncState(e);
+        const when = e.puigSyncedAt ? new Date(e.puigSyncedAt).toLocaleTimeString('es') : '';
+        if (puigOrder.length === 0) return '<p class="tiny">Esta tanda no tiene orden de PUIG registrado.</p>';
+        if (synced) return `<p class="tiny">Orden de PUIG · ${order.length} posiciones${when ? ` · ${when}` : ''}</p>`;
+        return `<p class="tiny">Orden modificado en este panel. PUIG envió ${puigOrder.length} posiciones${when ? ` · ${when}` : ''}.</p>`;
+      })() : ''}
+      <form onsubmit="savePool(event)">
+        <input type="hidden" name="id" value="${esc(e.id||'')}" />
+        <label>Nombre</label><input name="name" required value="${esc(e.name||'')}" />
+        <div class="row">
+          <div><label>Duración objetivo (s)</label><input name="durationSec" type="number" min="1" value="${esc(e.durationSec||300)}" oninput="poolRefreshTotal()" /></div>
+          <div><label>Evento SCTE-35</label><input name="scteEventId" value="${esc(e.scteEventId||'')}" /></div>
+          <div><label>Modo</label><select name="mode">
+            <option value="rotation" ${e.mode!=='ordered'?'selected':''}>Rotación (peso)</option>
+            <option value="ordered" ${e.mode==='ordered'?'selected':''}>Orden fijo (tanda)</option>
+          </select></div>
+        </div>
+        <label>Canales objetivo (coma, vacío = todos)</label><input name="targetChannels" value="${esc((e.targetChannels||[]).join(','))}" />
+        <label>Programas objetivo (vacío = todos)</label>
+        <div class="checks">${programChecks || '<span class="tiny">Sin programas registrados.</span>'}</div>
+        <label>URLs de player objetivo (coma, vacío = todos)</label><input name="targetPlayerUrls" value="${esc((e.targetPlayerUrls||[]).join(','))}" />
+        <label>Composición de la tanda (en orden)</label>
+        <ol class="order" id="pool-order">${selected.map((id) => rowOf(byId.get(id))).join('')}</ol>
+        <div class="row" style="margin-top:8px">
+          <div style="flex:2"><select id="pool-add">${rest.map((c) => `<option value="${esc(c.id)}" data-dur="${Number(c.durationSec)||0}">${esc(c.title)} (${fmt(c.durationSec)})</option>`).join('') || '<option value="">Sin creativos disponibles</option>'}</select></div>
+          <button class="btn ghost" type="button" onclick="poolAddSelected()">Añadir creativo</button>
+        </div>
+        <div id="pool-total" class="tiny" style="margin-top:8px"></div>
+        <label style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" name="enabled" ${e.enabled===false?'':'checked'} /> Activa</label>
+        <div class="row" style="margin-top:10px"><button class="btn" type="submit">Guardar</button>${e.id?`<button class="btn ghost" type="button" onclick="state.editPool=null;render()">Cancelar</button>`:''}</div>
+      </form>
+    </div>
+    <div class="card"><h2>Tandas</h2>
+      <table><thead><tr><th>Nombre</th><th>Duración</th><th>Modo</th><th>Creativos</th><th>Evento</th><th>Estado</th><th></th></tr></thead><tbody>
+      ${(state.data.pools||[]).map(p => {
+        const total = (p.creativeIds||[]).reduce((a, id) => a + (Number((state.data.creatives.find(x => x.id === id)||{}).durationSec) || 0), 0);
+        const { order, puigOrder, synced } = poolSyncState(p);
+        const syncTag = puigOrder.length === 0
+          ? '<span class="tag">Sin orden PUIG</span>'
+          : synced
+            ? '<span class="tag on">Orden PUIG</span>'
+            : '<span class="tag warn">Editado aquí</span>';
+        const syncTime = p.puigSyncedAt ? new Date(p.puigSyncedAt).toLocaleTimeString('es') : '';
+        const orderText = order.map((id, i) => `${i + 1}. ${(state.data.creatives.find(x => x.id === id) || {}).title || id}`).join('\n');
+        return `<tr>
+        <td><b>${esc(p.name)}</b><div class="tiny mono">${esc(p.id)}</div><div class="tiny" style="margin-top:4px">${syncTag}${syncTime ? ` <span class="muted">${syncTime}</span>` : ''}${puigOrder.length > 0 && p.mode !== 'ordered' ? ' <span class="muted">· rotación: el orden no aplica</span>' : ''}</div></td>
+        <td>${fmt(p.durationSec)}<div class="tiny">${fmt(total)} en creativos</div></td>
+        <td><span class="tag">${p.mode === 'ordered' ? 'Orden fijo' : 'Rotación'}</span></td>
+        <td title="${esc(orderText)}">${order.length}</td><td class="mono">${esc(p.scteEventId||'—')}</td>
+        <td><span class="tag ${p.enabled===false?'off':'on'}">${p.enabled===false?'Off':'On'}</span></td>
+        <td><button class="btn ghost" onclick="editPool(JSON.parse(decodeURIComponent('${encodeURIComponent(JSON.stringify(p))}')))">Editar</button>
+        <button class="btn danger" onclick="delPool('${esc(p.id)}')">Borrar</button></td>
+      </tr>`;
+      }).join('') || `<tr><td colspan="7" class="muted">Sin tandas. Importa el bundle de PUIG o crea una.</td></tr>`}
+      </tbody></table>
+    </div>
+  </div>`;
+}
+
+function renderPrograms() {
+  const list = state.data.programs || [];
+  return `<div class="card"><h2>Programas del canal</h2>
+    <p class="muted">Se registran automáticamente desde PUIG al guardar programas con nodos. Úsalos como objetivo en las tandas.</p>
+    ${list.length ? `<table><thead><tr><th>Programa</th><th>En parrilla</th><th>Nodos</th><th>Canal</th><th>Actualizado</th><th></th></tr></thead><tbody>
+      ${list.map(p => `<tr><td><b>${esc(p.title)}</b><div class="tiny mono">${esc(p.id)}</div></td>
+      <td>${p.inGrid ? '<span class="tag on">Sí</span>' : '<span class="tag">No</span>'}${(p.gridTimes||[]).length ? `<div class="tiny mono">${esc((p.gridTimes||[]).join(' · '))}</div>` : ''}</td>
+      <td>${p.nodes||0}${p.nodeSec ? ` <span class="tiny">(${fmt(p.nodeSec)})</span>` : ''}</td>
+      <td>${esc(p.channelSlug||'—')}</td>
+      <td class="tiny">${esc((p.updatedAt||'').slice(0,19).replace('T',' '))}</td>
+      <td><button class="btn danger" onclick="delProgram('${esc(p.id)}')">Borrar</button></td></tr>`).join('')}
+    </tbody></table>` : `<p class="muted">Sin programas registrados. Se sincronizan desde PUIG o vía <span class="mono">POST /api/programs</span>.</p>`}
+  </div>`;
+}
+
+function renderSim() {
+  const pools = state.data.pools || [];
+  const s = state.sim;
+  return `<div class="grid">
+    <div class="card"><h2>Simulador de decisión</h2>
+      <form onsubmit="simulate(event)">
+        <div class="row">
+          <div><label>Tanda</label><select name="availId">${pools.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${fmt(p.durationSec)})</option>`).join('')}</select></div>
+          <div><label>Duración pedida (s)</label><input name="durationSec" type="number" min="1" value="300" /></div>
+          <div><label>Canal</label><input name="channelSlug" value="puig" /></div>
+          <div><label>Programa</label><input name="programName" placeholder="Tardes Felices" /></div>
+          <div><label>URL del player</label><input name="playerUrl" placeholder="http://192.168.1.150:3300/" /></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button class="btn" type="submit">Simular</button></div>
+      </form>
+      ${s ? `<pre>${esc(JSON.stringify(s, null, 2))}</pre>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderDecisions() {
+  const list = state.decisions || state.data.decisions || [];
+  return `<div class="card"><h2>Decisiones recientes</h2>
+    ${list.length ? `<table><thead><tr><th>Hora</th><th>Tanda</th><th>Pedido</th><th>Spots</th><th>Resto</th><th>Detalle</th></tr></thead><tbody>
+      ${list.map(d => `<tr><td class="mono">${new Date(d.at).toLocaleString('es')}</td><td>${esc(d.poolId||'—')}</td><td>${fmt(d.requestedDurationSec)}</td><td>${(d.spots||[]).map(s=>esc(s.title)).join(' · ')||'—'}</td><td>${fmt(d.remainingSec)}</td><td class="tiny mono">${esc(d.decisionId)}</td></tr>`).join('')}
+    </tbody></table>` : `<p class="muted">Sin decisiones.</p>`}
+  </div>`;
+}
+
+function renderImport() {
+  return `<div class="grid">
+    <div class="card"><h2>Importar bundle de PUIG</h2>
+      <p class="muted">Pega el JSON de <span class="mono">GET /api/migration/ad-bundle</span>. Se importan campañas, creativos y pools; los creativos sin URL de media quedan inactivos.</p>
+      <label>Bundle JSON</label><textarea id="bundle" placeholder='{"schemaVersion":"1.0", ...}'></textarea>
+      <div class="row" style="margin-top:10px"><button class="btn" onclick="doImport()">Importar</button></div>
+    </div>
+  </div>`;
+}
+
+async function saveCampaign(ev) {
+  ev.preventDefault();
+  const f = new FormData(ev.target);
+  const body = Object.fromEntries(f.entries());
+  body.active = f.get('active') === 'on';
+  body.priority = Number(body.priority); body.targetImpressions = Number(body.targetImpressions);
+  try { await api('/api/campaigns', { method: 'POST', body: JSON.stringify(body) }); state.editCampaign=null; await load(); setMsg('', 'Campaña guardada.'); }
+  catch (e) { setMsg(e.message); }
+}
+async function saveCreative(ev) {
+  ev.preventDefault();
+  const f = new FormData(ev.target);
+  const body = Object.fromEntries(f.entries());
+  body.active = f.get('active') === 'on';
+  body.durationSec = Number(body.durationSec); body.weight = Number(body.weight);
+  body.targetChannels = String(body.targetChannels||'').split(',').map(s=>s.trim()).filter(Boolean);
+  body.targetPlayerUrls = String(body.targetPlayerUrls||'').split(',').map(s=>s.trim()).filter(Boolean);
+  try { await api('/api/creatives', { method: 'POST', body: JSON.stringify(body) }); state.editCreative=null; await load(); setMsg('', 'Creativo guardado.'); }
+  catch (e) { setMsg(e.message); }
+}
+async function savePool(ev) {
+  ev.preventDefault();
+  const f = new FormData(ev.target);
+  const body = Object.fromEntries(f.entries());
+  body.enabled = f.get('enabled') === 'on';
+  body.mode = f.get('mode') || 'rotation';
+  body.durationSec = Number(body.durationSec);
+  body.creativeIds = f.getAll('creativeIds');
+  body.targetChannels = String(body.targetChannels||'').split(',').map(s=>s.trim()).filter(Boolean);
+  body.targetPrograms = f.getAll('targetPrograms');
+  body.targetPlayerUrls = String(body.targetPlayerUrls||'').split(',').map(s=>s.trim()).filter(Boolean);
+  try { await api('/api/pools', { method: 'POST', body: JSON.stringify(body) }); state.editPool=null; await load(); setMsg('', 'Pool guardado.'); }
+  catch (e) { setMsg(e.message); }
+}
+function editCampaign(c){ state.editCampaign=c; render(); }
+function editCreative(c){ state.editCreative=c; render(); }
+function editPool(p){ state.editPool=p; render(); }
+
+// === Editor de tanda (composición ordenada) ===
+function poolRefreshTotal(){
+  const list = document.getElementById('pool-order');
+  const out = document.getElementById('pool-total');
+  if (!list || !out) return;
+  const rows = [...list.querySelectorAll('li')];
+  const total = rows.reduce((a, li) => a + (Number(li.dataset.dur) || 0), 0);
+  const target = Number(document.querySelector('form [name="durationSec"]')?.value) || 0;
+  const diff = target - total;
+  const pct = target > 0 ? Math.min(100, Math.round(total / target * 100)) : 0;
+  const color = diff > 0.5 ? 'var(--amber)' : diff < -0.5 ? 'var(--red)' : 'var(--sig)';
+  const label = diff > 0.5 ? `faltan ${fmt(diff)}` : diff < -0.5 ? `sobran ${fmt(-diff)}` : 'cuadra';
+  out.innerHTML = `<div class="meter"><i style="width:${pct}%;background:${color}"></i></div>
+    <div style="margin-top:4px">Total tanda: <b>${fmt(total)}</b> · objetivo ${fmt(target)} · ${label}
+    <span class="muted">(${rows.length} creativo${rows.length === 1 ? '' : 's'})</span></div>`;
+}
+function poolAddSelected(){
+  const sel = document.getElementById('pool-add');
+  const list = document.getElementById('pool-order');
+  if (!sel || !list || !sel.value) return;
+  const opt = sel.options[sel.selectedIndex];
+  const li = document.createElement('li');
+  li.dataset.id = sel.value;
+  li.dataset.dur = opt.dataset.dur || '0';
+  li.innerHTML = `<input type="hidden" name="creativeIds" value="${esc(sel.value)}" />
+    <span class="grow">${esc(opt.textContent.replace(/\s*\([^)]*\)\s*$/, ''))}</span>
+    <button type="button" class="btn ghost" onclick="poolMove(this,-1)" title="Subir">↑</button>
+    <button type="button" class="btn ghost" onclick="poolMove(this,1)" title="Bajar">↓</button>
+    <button type="button" class="btn danger" onclick="poolRemove(this)" title="Quitar">✕</button>`;
+  list.appendChild(li);
+  sel.remove(sel.selectedIndex);
+  poolRefreshTotal();
+}
+function poolMove(btn, dir){
+  const li = btn.closest('li');
+  if (!li) return;
+  const list = li.parentElement;
+  if (dir < 0 && li.previousElementSibling) list.insertBefore(li, li.previousElementSibling);
+  else if (dir > 0 && li.nextElementSibling) list.insertBefore(li.nextElementSibling, li);
+  poolRefreshTotal();
+}
+function poolRemove(btn){
+  const li = btn.closest('li');
+  if (!li) return;
+  const sel = document.getElementById('pool-add');
+  if (sel) {
+    const opt = document.createElement('option');
+    opt.value = li.dataset.id;
+    opt.dataset.dur = li.dataset.dur;
+    opt.textContent = `${li.querySelector('.grow')?.textContent?.trim() || li.dataset.id} (${fmt(Number(li.dataset.dur) || 0)})`;
+    sel.appendChild(opt);
+  }
+  li.remove();
+  poolRefreshTotal();
+}
+async function delCampaign(id){ if(!confirm('¿Borrar campaña?'))return; try{ await api('/api/campaigns/'+encodeURIComponent(id),{method:'DELETE'}); await load(); setMsg('','Campaña borrada.'); }catch(e){setMsg(e.message);} }
+async function delCreative(id){ if(!confirm('¿Borrar creativo?'))return; try{ await api('/api/creatives/'+encodeURIComponent(id),{method:'DELETE'}); await load(); setMsg('','Creativo borrado.'); }catch(e){setMsg(e.message);} }
+async function delPool(id){ if(!confirm('¿Borrar pool?'))return; try{ await api('/api/pools/'+encodeURIComponent(id),{method:'DELETE'}); await load(); setMsg('','Pool borrado.'); }catch(e){setMsg(e.message);} }
+async function delProgram(id){ if(!confirm('¿Borrar programa?'))return; try{ await api('/api/programs/'+encodeURIComponent(id),{method:'DELETE'}); await load(); setMsg('','Programa borrado.'); }catch(e){setMsg(e.message);} }
+
+async function simulate(ev) {
+  ev.preventDefault();
+  const f = new FormData(ev.target);
+  const body = Object.fromEntries(f.entries());
+  body.durationSec = Number(body.durationSec);
+  try { state.sim = await api('/api/simulate', { method: 'POST', body: JSON.stringify(body) }); render(); }
+  catch (e) { setMsg(e.message); }
+}
+
+async function doImport() {
+  const raw = document.getElementById('bundle').value.trim();
+  if (!raw) return setMsg('Pega el bundle primero.');
+  try {
+    const bundle = JSON.parse(raw);
+    const out = await api('/api/import', { method: 'POST', body: JSON.stringify(bundle) });
+    await load();
+    setMsg('', `Importado: ${out.pools} pools, ${out.creatives} creativos, ${out.campaigns} campañas.`);
+  } catch (e) { setMsg(e.message); }
+}
+
+boot();
+</script>
+</body>
+</html>

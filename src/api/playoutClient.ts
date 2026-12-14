@@ -3,6 +3,7 @@ import type {
   AdCampaign,
   AdCreative,
   AdPod,
+  AdPoolSyncStatus,
   AssetReferences,
   CueNode,
   EpgConfig,
@@ -51,6 +52,17 @@ const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks to avoid proxy 413 limi
 export const playoutApi = {
   getWorkspace(): Promise<LabWorkspaceState> {
     return fetch('/api/workspace').then((r) => handleJson<LabWorkspaceState>(r));
+  },
+
+  /** Orden del editor vs. pool del módulo externo (posición clip a clip). */
+  getPoolSync(): Promise<AdPoolSyncStatus> {
+    return fetch('/api/ad/pool-sync').then((r) => handleJson<AdPoolSyncStatus>(r));
+  },
+
+  pushPoolOrder(): Promise<AdPoolSyncStatus & { pushed?: { ok: boolean; status?: number } }> {
+    return fetch('/api/ad/pool-sync', { method: 'POST' }).then((r) =>
+      handleJson<AdPoolSyncStatus & { pushed?: { ok: boolean; status?: number } }>(r)
+    );
   },
 
   getSystemStats(): Promise<ServerSystemStats> {
@@ -143,8 +155,11 @@ export const playoutApi = {
     }).then((r) => handleJson<LabWorkspaceState>(r));
   },
 
-  clearHlsCache(): Promise<{ ok: boolean }> {
-    return fetch('/api/hls/clear-cache', { method: 'POST' }).then((r) => handleJson<{ ok: boolean }>(r));
+  clearHlsCache(force = false): Promise<{ ok: boolean; deleted: number; kept: number }> {
+    const qs = force ? '?force=1' : '';
+    return fetch(`/api/hls/clear-cache${qs}`, { method: 'POST' }).then((r) =>
+      handleJson<{ ok: boolean; deleted: number; kept: number }>(r)
+    );
   },
 
   listPlantaSlates(): Promise<{ slates: PlantaSlateSummary[] }> {
@@ -167,16 +182,22 @@ export const playoutApi = {
     );
   },
 
-  getPlantaConfig(): Promise<{ tandaSlateSlug: string | null }> {
-    return fetch('/api/planta/config').then((r) => handleJson<{ tandaSlateSlug: string | null }>(r));
+  getPlantaConfig(): Promise<{ tandaSlateSlug: string | null; playerSlateSlug: string | null }> {
+    return fetch('/api/planta/config').then((r) =>
+      handleJson<{ tandaSlateSlug: string | null; playerSlateSlug: string | null }>(r)
+    );
   },
 
-  savePlantaConfig(tandaSlateSlug: string | null): Promise<{ tandaSlateSlug: string | null }> {
+  savePlantaConfig(
+    config: { tandaSlateSlug?: string | null; playerSlateSlug?: string | null }
+  ): Promise<{ tandaSlateSlug: string | null; playerSlateSlug: string | null }> {
     return fetch('/api/planta/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tandaSlateSlug }),
-    }).then((r) => handleJson<{ tandaSlateSlug: string | null }>(r));
+      body: JSON.stringify(config),
+    }).then((r) =>
+      handleJson<{ tandaSlateSlug: string | null; playerSlateSlug: string | null }>(r)
+    );
   },
 
   renderPlantaSlate(draft: PlantaSlateDraft): Promise<PlantaSlateSummary> {
@@ -528,12 +549,13 @@ export const playoutApi = {
     assetId: string,
     segments: VirtualSegment[],
     nodes: CueNode[],
-    hiddenRanges: HiddenRange[] = []
+    hiddenRanges: HiddenRange[] = [],
+    boundaries?: number[]
   ): Promise<LabWorkspaceState> {
     return fetch(`/api/cues/${encodeURIComponent(assetId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ segments, nodes, hiddenRanges }),
+      body: JSON.stringify({ segments, nodes, hiddenRanges, boundaries }),
     }).then((r) => handleJson<LabWorkspaceState>(r));
   },
 
