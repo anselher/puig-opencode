@@ -193,6 +193,49 @@ function buildGroups(blocks: ExpandedBlock[], titles: Map<string, string>): Expa
   return groups;
 }
 
+/**
+ * Recorta una lista de tramos visibles [start,end] (en tiempo de fuente) desde
+ * el inicio y el final de su salida concatenada. Se usa tanto en la vista de
+ * STUDIO como en el compilador de la cola para que ambos apliquen el mismo
+ * recorte no destructivo del programa.
+ */
+export function applyInstanceTrimToSpans(
+  spans: Array<{ start: number; end: number }>,
+  trimStartSec: number,
+  trimEndSec: number
+): Array<{ start: number; end: number }> {
+  const trimStart = Math.max(0, roundSec(Number(trimStartSec) || 0));
+  const trimEnd = Math.max(0, roundSec(Number(trimEndSec) || 0));
+  if ((trimStart <= 0.001 && trimEnd <= 0.001) || spans.length === 0) {
+    return spans.map((span) => ({ ...span }));
+  }
+  const totalVisible = roundSec(spans.reduce((sum, span) => sum + (span.end - span.start), 0));
+  const out: Array<{ start: number; end: number }> = [];
+  let cutStart = Math.min(trimStart, Math.max(0, totalVisible - 0.04));
+  for (const span of spans) {
+    let start = span.start;
+    const end = span.end;
+    if (cutStart > 0.0005) {
+      const cut = Math.min(cutStart, end - start);
+      start = roundSec(start + cut);
+      cutStart = roundSec(cutStart - cut);
+    }
+    if (end - start >= 0.04) out.push({ start, end: roundSec(end) });
+  }
+  let cutEnd = Math.min(
+    trimEnd,
+    Math.max(0, roundSec(totalVisible - Math.min(trimStart, totalVisible) - 0.04))
+  );
+  for (let i = out.length - 1; i >= 0 && cutEnd > 0.0005; i -= 1) {
+    const span = out[i];
+    const cut = Math.min(cutEnd, span.end - span.start);
+    span.end = roundSec(span.end - cut);
+    cutEnd = roundSec(cutEnd - cut);
+    if (span.end - span.start < 0.04) out.splice(i, 1);
+  }
+  return out;
+}
+
 export interface ResolvedSourcePod {
   assetId: string;
   node: CueNode;
@@ -723,31 +766,9 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     const isContentItem = item.itemType === 'asset' || item.itemType === 'virtual_segment';
     const trimStart = Math.max(0, roundSec(Number(item.instanceTrimStartSec) || 0));
     const trimEnd = Math.max(0, roundSec(Number(item.instanceTrimEndSec) || 0));
-    const effectiveSpans: Array<{ start: number; end: number }> = [];
-    if (isContentItem && (trimStart > 0.001 || trimEnd > 0.001) && visibleSpans.length > 0) {
-      const totalVisible = roundSec(visibleSpans.reduce((sum, span) => sum + (span.end - span.start), 0));
-      let cutStart = Math.min(trimStart, Math.max(0, totalVisible - 0.04));
-      for (const span of visibleSpans) {
-        let start = span.start;
-        const end = span.end;
-        if (cutStart > 0.0005) {
-          const cut = Math.min(cutStart, end - start);
-          start = roundSec(start + cut);
-          cutStart = roundSec(cutStart - cut);
-        }
-        if (end - start >= 0.04) effectiveSpans.push({ start, end: roundSec(end) });
-      }
-      let cutEnd = Math.min(trimEnd, Math.max(0, roundSec(totalVisible - Math.min(trimStart, totalVisible) - 0.04)));
-      for (let i = effectiveSpans.length - 1; i >= 0 && cutEnd > 0.0005; i -= 1) {
-        const span = effectiveSpans[i];
-        const cut = Math.min(cutEnd, span.end - span.start);
-        span.end = roundSec(span.end - cut);
-        cutEnd = roundSec(cutEnd - cut);
-        if (span.end - span.start < 0.04) effectiveSpans.splice(i, 1);
-      }
-    } else {
-      effectiveSpans.push(...visibleSpans);
-    }
+    const effectiveSpans = isContentItem
+      ? applyInstanceTrimToSpans(visibleSpans, trimStart, trimEnd)
+      : visibleSpans;
     const hasInstanceTrim = isContentItem && (trimStart > 0.001 || trimEnd > 0.001);
     const effectiveInSec = hasInstanceTrim ? (effectiveSpans[0]?.start ?? inSec) : inSec;
     const effectiveOutSec = hasInstanceTrim

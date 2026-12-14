@@ -79,6 +79,7 @@ import {
   transitionsFromClusters,
 } from '../src/utils/transitions.ts';
 import {
+  applyInstanceTrimToSpans,
   expandProgram,
   reconcileBoundaryPodItems,
   type ExpansionContext,
@@ -728,6 +729,15 @@ export function compileLinearSchedule(params: {
         visibleSpans.push({ start: inSec, end: rawOutSec });
       }
 
+      const isContentItem = item.itemType === 'asset' || item.itemType === 'virtual_segment';
+      const effectiveSpans = isContentItem
+        ? applyInstanceTrimToSpans(
+            visibleSpans,
+            item.instanceTrimStartSec ?? 0,
+            item.instanceTrimEndSec ?? 0
+          )
+        : visibleSpans;
+
       const allNodes = cueEntry?.nodes
         ? [...cueEntry.nodes]
             .map((node) => {
@@ -745,7 +755,7 @@ export function compileLinearSchedule(params: {
             .sort((a, b) => a.atSec - b.atSec)
         : [];
 
-      for (const span of visibleSpans) {
+      for (const span of effectiveSpans) {
         const spanNodes =
           item.itemType === 'asset'
             ? allNodes.filter((n) => n.atSec > span.start + 0.04 && n.atSec < span.end - 0.04)
