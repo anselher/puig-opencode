@@ -744,7 +744,7 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-hidden lg:grid-cols-[228px_minmax(0,1fr)_268px] lg:grid-rows-[minmax(0,1fr)_300px]">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-hidden lg:grid-cols-[228px_minmax(0,1fr)_268px] lg:grid-rows-[minmax(0,1fr)_300px] xl:grid-cols-[300px_minmax(0,1fr)_350px]">
         <div className="min-h-0 lg:col-start-1 lg:row-start-1">
           <StudioToolbox
             state={state}
