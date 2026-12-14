@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CalendarClock,
   Check,
+  Clapperboard,
   FileCode2,
   Film,
   FolderPlus,
@@ -47,8 +48,10 @@ import { ProgramsAndAdsSection } from './components/ProgramsAndAdsSection';
 import { GridAndAirSection } from './components/GridAndAirSection';
 import { SystemAndBackupsSection } from './components/SystemAndBackupsSection';
 import SlateEditorSection from './components/SlateEditorSection';
+import { StudioSection } from './studio/StudioSection';
 
 type ScreenId =
+  | 'studio'
   | 'ingest'
   | 'library'
   | 'marker'
@@ -72,6 +75,7 @@ function severityClass(pct: number | undefined): string {
 }
 
 const SCREEN_TITLES: Record<ScreenId, string> = {
+  studio: 'STUDIO — EDITOR DE VIDEO Y TANDAS',
   ingest: 'INGESTA Y CATÁLOGO DE CLIPS',
   library: 'VIDEOTECA INDEXADA (MEDIA LIBRARY)',
   marker: 'MARCADOR NO DESTRUCTIVO DE CLIP LARGO',
@@ -534,6 +538,10 @@ export default function App() {
     items: Array<{ id: ScreenId; label: string; icon: typeof Film }>;
   }> = [
     {
+      groupLabel: '0. STUDIO',
+      items: [{ id: 'studio', label: 'STUDIO — Editor de video', icon: Clapperboard }],
+    },
+    {
       groupLabel: '1. Catálogo y Medios',
       items: [
         { id: 'ingest', label: 'Ingesta y Metadatos', icon: FolderPlus },
@@ -571,6 +579,7 @@ export default function App() {
     },
   ];
 
+  const isStudio = activeScreen === 'studio';
   const isCatalog = activeScreen === 'ingest' || activeScreen === 'library' || activeScreen === 'marker';
   const isPrograms = activeScreen === 'pods' || activeScreen === 'programs' || activeScreen === 'campaigns';
   const isAir = activeScreen === 'grid' || activeScreen === 'monitor' || activeScreen === 'contingency';
@@ -631,6 +640,17 @@ export default function App() {
 
           <div className="flex items-center gap-1.5 shrink-0">
             <div className="hidden xl:flex items-center gap-0.5 rounded-[3px] bg-slate-200/80 dark:bg-[#0B0F16] p-0.5 border border-slate-300 dark:border-[#232D3E]">
+              <button
+                type="button"
+                onClick={() => setActiveScreen('studio')}
+                className={`rounded-[2px] px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  isStudio
+                    ? 'bg-[#2F6FED] text-white'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-[#171F2C] hover:text-slate-950 dark:hover:text-white'
+                }`}
+              >
+                STUDIO
+              </button>
               <button
                 type="button"
                 onClick={() => setActiveScreen('ingest')}
@@ -715,7 +735,9 @@ export default function App() {
       {/* Workstation Body: Collapsible Rack Drawer + Viewport-Locked Main Stage */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {sidebarOpen && (
-          <aside className="w-56 shrink-0 border-r border-slate-300 dark:border-[#232D3E] bg-[#E8EDF4] dark:bg-[#0D1118] flex flex-col justify-between min-h-0 overflow-hidden transition-colors">
+          <aside className={`w-56 shrink-0 border-r border-slate-300 dark:border-[#232D3E] bg-[#E8EDF4] dark:bg-[#0D1118] flex flex-col justify-between min-h-0 overflow-hidden transition-colors ${
+            isStudio ? 'xl:hidden' : ''
+          }`}>
             <div className="p-2.5 pb-1 shrink-0">
               <div className="rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131924] px-2.5 py-2 text-xs">
                 {editingProjectName ? (
@@ -931,6 +953,16 @@ export default function App() {
             </div>
           ) : (
             <div className="flex-1 min-h-0 flex flex-col">
+              {isStudio && (
+                <StudioSection
+                  state={workspace}
+                  onSaveProgram={handleSaveProgram}
+                  onSaveCues={handleSaveCues}
+                  onCompile={handleCompile}
+                  busy={busy}
+                />
+              )}
+
               {isCatalog && (
                 <CatalogSection
                   state={workspace}

@@ -717,7 +717,44 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     const contentGroupId = `group-content-${item.id}`;
     const contentGroupTitle = item.title;
 
-    for (const span of visibleSpans) {
+    // Recorte de instancia del programa (no destructivo): recorta el resultado
+    // visible del clip/segmento sin tocar el material original. Ampliar el
+    // borde en STUDIO reduce estos valores y vuelve a mostrar el material.
+    const isContentItem = item.itemType === 'asset' || item.itemType === 'virtual_segment';
+    const trimStart = Math.max(0, roundSec(Number(item.instanceTrimStartSec) || 0));
+    const trimEnd = Math.max(0, roundSec(Number(item.instanceTrimEndSec) || 0));
+    const effectiveSpans: Array<{ start: number; end: number }> = [];
+    if (isContentItem && (trimStart > 0.001 || trimEnd > 0.001) && visibleSpans.length > 0) {
+      const totalVisible = roundSec(visibleSpans.reduce((sum, span) => sum + (span.end - span.start), 0));
+      let cutStart = Math.min(trimStart, Math.max(0, totalVisible - 0.04));
+      for (const span of visibleSpans) {
+        let start = span.start;
+        const end = span.end;
+        if (cutStart > 0.0005) {
+          const cut = Math.min(cutStart, end - start);
+          start = roundSec(start + cut);
+          cutStart = roundSec(cutStart - cut);
+        }
+        if (end - start >= 0.04) effectiveSpans.push({ start, end: roundSec(end) });
+      }
+      let cutEnd = Math.min(trimEnd, Math.max(0, roundSec(totalVisible - Math.min(trimStart, totalVisible) - 0.04)));
+      for (let i = effectiveSpans.length - 1; i >= 0 && cutEnd > 0.0005; i -= 1) {
+        const span = effectiveSpans[i];
+        const cut = Math.min(cutEnd, span.end - span.start);
+        span.end = roundSec(span.end - cut);
+        cutEnd = roundSec(cutEnd - cut);
+        if (span.end - span.start < 0.04) effectiveSpans.splice(i, 1);
+      }
+    } else {
+      effectiveSpans.push(...visibleSpans);
+    }
+    const hasInstanceTrim = isContentItem && (trimStart > 0.001 || trimEnd > 0.001);
+    const effectiveInSec = hasInstanceTrim ? (effectiveSpans[0]?.start ?? inSec) : inSec;
+    const effectiveOutSec = hasInstanceTrim
+      ? (effectiveSpans[effectiveSpans.length - 1]?.end ?? rawOutSec)
+      : rawOutSec;
+
+    for (const span of effectiveSpans) {
       const spanNodes =
         item.itemType === 'asset' || item.itemType === 'virtual_segment'
           ? allNodes.filter((node) => node.atSec > span.start + 0.04 && node.atSec < span.end - 0.04)
@@ -877,7 +914,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
           state = 'inside_hidden';
           code = 'node_in_hidden';
           message = `Nodo dentro de un tramo oculto: no se emitirá (${node.atSec}s)`;
-        } else if (atSec < inSec - 0.04 || atSec > rawOutSec + 0.04) {
+        } else if (atSec < effectiveInSec - 0.04 || atSec > effectiveOutSec + 0.04) {
           state = 'out_of_range';
           code = 'node_out_of_range';
           message = `Nodo fuera del rango programado: no se emitirá (${node.atSec}s)`;

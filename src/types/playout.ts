@@ -210,6 +210,13 @@ export interface ProgramSlotItem {
   /** Clip del que sale `sourceNodeId`; permite resolver la tanda actual del nodo. */
   sourceAssetId?: string;
   /**
+   * Recorte no destructivo del programa sobre el resultado visible del clip o
+   * segmento: segundos ocultos al principio y al final de la instancia. El
+   * material sigue en el clip; ampliar el borde lo vuelve a mostrar.
+   */
+  instanceTrimStartSec?: number;
+  instanceTrimEndSec?: number;
+  /**
    * Fundido a negro (dip to black) en las puntas de este bloque, en ms de
    * rampa (tiempo para llegar a negro y el mismo para recuperar imagen).
    * Si dos bloques de interrupción quedan pegados (p. ej. tanda SCTE ON seguida
