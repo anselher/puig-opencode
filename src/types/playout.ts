@@ -226,6 +226,19 @@ export interface ProgramSlotItem {
   fadeMs?: number;
   /** Per-appearance node on/off overrides. key = CueNode.id; false = disabled for this program occurrence. */
   nodeStates?: Record<string, boolean>;
+  /** Per-appearance pod override for an internal clip node. key = CueNode.id; value = podId. */
+  nodePodOverrides?: Record<string, string>;
+  /** Per-appearance duration override (seconds) for a clip node tanda. key = CueNode.id. */
+  nodeDurationOverrides?: Record<string, number>;
+  /**
+   * Explicit choice of tanda for an `ad_pod` block (including boundary blocks
+   * linked to a cue node). Wins over the node's pod when present.
+   */
+  podOverrideId?: string;
+  /** Duration override (seconds) for an explicit `ad_pod` block; capped to the pod's content. */
+  instanceDurationSec?: number;
+  /** Hidden for this program without deleting the block; it can be restored later. */
+  hidden?: boolean;
 }
 
 export interface ProgramContainer {

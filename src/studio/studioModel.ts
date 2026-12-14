@@ -12,6 +12,11 @@ import type {
 } from '../types/playout';
 import { expandProgram, type ExpandedBlock } from '../utils/programExpansion';
 import { isAdBreakNode } from '../utils/cueNodes';
+import {
+  effectiveNodeTanda,
+  podItemsDurationSec,
+  roundTandaSec,
+} from '../utils/programTandas';
 import { formatDuration, formatSecCompact, mergeHiddenRanges, roundSec, roundToFrame } from '../utils/formatters';
 
 export type StudioDocKind = 'program' | 'clip';
@@ -42,6 +47,8 @@ export interface StudioBlock {
   startSec: number;
   durationSec: number;
   itemId?: string;
+  /** Item del programa al que pertenece un bloque de capa anidada. */
+  parentItemId?: string;
   assetId?: string;
   segmentId?: string;
   podId?: string;
@@ -78,6 +85,18 @@ export interface StudioTrack {
   blocks: StudioBlock[];
 }
 
+export interface StudioHiddenTanda {
+  kind: 'item' | 'node';
+  /** id del item (kind item) o del nodo (kind node). */
+  id: string;
+  itemId: string;
+  assetId?: string;
+  sourceNodeId?: string;
+  title: string;
+  podId?: string;
+  durationSec: number;
+}
+
 export interface StudioTimelineModel {
   docKind: StudioDocKind;
   durationSec: number;
@@ -85,6 +104,7 @@ export interface StudioTimelineModel {
   fps: number;
   tracks: StudioTrack[];
   markers: StudioMarker[];
+  hiddenTandas?: StudioHiddenTanda[];
   stats: {
     contentSec?: number;
     breaksSec?: number;
@@ -291,13 +311,22 @@ function buildNestedTrack(
         i += 1;
       }
       const node = cueEntry?.nodes?.find((candidate) => candidate.id === nodeId);
-      const pod = node?.podId ? podById.get(node.podId) : undefined;
-      const isAd = node ? isAdBreakNode(node) : true;
+      const overridePodId = item.nodePodOverrides?.[nodeId];
+      const effectivePodId = overridePodId ?? node?.podId ?? block.podId;
+      const pod = effectivePodId ? podById.get(effectivePodId) : undefined;
+      const isAd = overridePodId ? true : node ? isAdBreakNode(node) : true;
+      const durationOverridden = item.nodeDurationOverrides?.[nodeId] != null;
       const groupDur = roundSec(group.reduce((sum, b) => sum + b.durationSec, 0));
       if (groupDur < 0.04) continue;
       const seg = segmentForSource(cueEntry, node?.atSec ?? block.inSec);
       const kind: StudioBlock['kind'] = isAd ? 'pod' : 'slate';
       if (isAd) tandaCount += 1;
+      const fullPodDur = pod
+        ? podItemsDurationSec(pod) || pod.targetDurationSec
+        : node?.durationSec ?? groupDur;
+      const nestedBadges = ['Interno'];
+      if (overridePodId) nestedBadges.push('Tanda cambiada');
+      if (durationOverridden) nestedBadges.push('Duración personalizada');
       childBlocks.push({
         id: `nested:${item.id}:node:${nodeId}`,
         kind,
@@ -312,13 +341,15 @@ function buildNestedTrack(
         startSec: cursor,
         durationSec: groupDur,
         assetId: item.assetId,
+        parentItemId: item.id,
         segmentId: seg?.id,
-        podId: node?.podId,
+        podId: effectivePodId,
         sourceNodeId: nodeId,
+        fullDurationSec: fullPodDur,
         nested: true,
         trimmable: false,
         fadeMs: node?.fadeMs,
-        badges: ['Interno'],
+        badges: nestedBadges,
       });
       cursor = roundSec(cursor + groupDur);
       continue;
@@ -374,6 +405,7 @@ function buildNestedTrack(
         startSec: cursor,
         durationSec: pieceDur,
         assetId: item.assetId,
+        parentItemId: item.id,
         segmentId: piece.segment?.id,
         sourceAssetId: block.assetId,
         sourceStartSec: piece.start,
@@ -446,11 +478,15 @@ export function buildProgramTimelineModel(
         : item.itemType === 'bumper'
           ? 'bumper'
           : 'content';
-    const pod = item.podId ? podById.get(item.podId) : undefined;
+    const effectivePodId = item.podOverrideId || item.podId;
+    const pod = effectivePodId ? podById.get(effectivePodId) : undefined;
     const asset = item.assetId ? assetById.get(item.assetId) : undefined;
     const title = kind === 'pod'
       ? pod?.name ?? item.title
       : item.title || asset?.title || 'Bloque';
+    const fullPodDurationSec = pod
+      ? podItemsDurationSec(pod) || pod.targetDurationSec
+      : durationSec;
     const sourceSpans: StudioSourceSpan[] = blocks.map((b) => ({
       assetId: b.assetId,
       inSec: roundSec(b.inSec),
@@ -474,6 +510,8 @@ export function buildProgramTimelineModel(
     if (kind === 'pod') {
       if (pod) badges.push(`SCTE #${pod.scte35.spliceEventId}`);
       if (item.sourceNodeId) badges.push('Nodo');
+      if (item.podOverrideId) badges.push('Tanda cambiada');
+      if (item.instanceDurationSec != null) badges.push('Duración personalizada');
     }
     if (content && item.sourceNodeId) badges.push('Nodo');
     if (nestedLayer && nestedLayer.tandaCount > 0) {
@@ -494,10 +532,14 @@ export function buildProgramTimelineModel(
       itemId: item.id,
       assetId: item.assetId,
       segmentId: item.segmentId,
-      podId: item.podId,
+      podId: kind === 'pod' ? effectivePodId : item.podId,
       sourceAssetId: content ? item.assetId : kind === 'slate' || kind === 'bumper' ? item.assetId : undefined,
       sourceSpans,
-      fullDurationSec: content ? Math.max(fullDurationSec, durationSec) : durationSec,
+      fullDurationSec: content
+        ? Math.max(fullDurationSec, durationSec)
+        : kind === 'pod'
+          ? fullPodDurationSec
+          : durationSec,
       trimStartSec,
       trimEndSec,
       trimmable: content && Math.max(fullDurationSec, durationSec) > MIN_TRIM_DURATION + 0.001,
@@ -519,6 +561,47 @@ export function buildProgramTimelineModel(
       });
     }
     cursor = roundSec(cursor + durationSec);
+  }
+
+  const hiddenTandas: StudioHiddenTanda[] = [];
+  for (const item of manualItems) {
+    if (item.hidden && item.itemType === 'ad_pod') {
+      const podId = item.podOverrideId || item.podId;
+      const pod = podId ? podById.get(podId) : undefined;
+      const full = pod ? podItemsDurationSec(pod) || pod.targetDurationSec : item.durationSec;
+      const custom = Number(item.instanceDurationSec);
+      const duration = Number.isFinite(custom) && custom > 0 ? Math.min(full, custom) : full;
+      hiddenTandas.push({
+        kind: 'item',
+        id: item.id,
+        itemId: item.id,
+        title: pod?.name ?? item.title,
+        podId,
+        durationSec: roundSec(duration),
+      });
+    }
+    if (isContentProgramItem(item) && item.assetId) {
+      const cueEntry = ctx.cues[item.assetId];
+      if (!cueEntry?.nodes?.length) continue;
+      for (const node of cueEntry.nodes) {
+        if (item.nodeStates?.[node.id] !== false) continue;
+        const eff = effectiveNodeTanda(item, node);
+        if (!eff.isAd) continue;
+        const pod = eff.podId ? podById.get(eff.podId) : undefined;
+        const full = pod ? podItemsDurationSec(pod) || pod.targetDurationSec : node.durationSec;
+        const duration = eff.durationOverrideSec != null ? Math.min(full, eff.durationOverrideSec) : full;
+        hiddenTandas.push({
+          kind: 'node',
+          id: node.id,
+          itemId: item.id,
+          assetId: item.assetId,
+          sourceNodeId: node.id,
+          title: pod?.name ?? node.note ?? 'Tanda interna',
+          podId: eff.podId,
+          durationSec: roundSec(duration),
+        });
+      }
+    }
   }
 
   const fillerSec = roundSec(expanded.fillerSec);
@@ -552,6 +635,7 @@ export function buildProgramTimelineModel(
       ...nestedTracks,
     ],
     markers,
+    hiddenTandas,
     stats: {
       contentSec,
       breaksSec,
@@ -824,6 +908,266 @@ export function appendProgramPod(program: ProgramContainer, pod: AdPod): Program
   const manual = program.items.filter((item) => !item.autoGenerated);
   const auto = program.items.filter((item) => item.autoGenerated);
   return { ...program, items: [...manual, next, ...auto] };
+}
+
+export function setProgramPodSelection(
+  program: ProgramContainer,
+  itemId: string,
+  pod: AdPod
+): ProgramContainer {
+  const full = podItemsDurationSec(pod) || pod.targetDurationSec || 1;
+  return {
+    ...program,
+    items: program.items.map((item) => {
+      if (item.id !== itemId || item.itemType !== 'ad_pod') return item;
+      const existingCustom = Number(item.instanceDurationSec);
+      const nextDur =
+        Number.isFinite(existingCustom) && existingCustom > 0
+          ? Math.max(1, Math.min(full, roundSec(existingCustom)))
+          : roundSec(full);
+      const custom = nextDur < full - 0.001;
+      const { instanceDurationSec: _dropDur, ...rest } = item;
+      return {
+        ...rest,
+        podId: pod.id,
+        podOverrideId: pod.id,
+        title: pod.name,
+        durationSec: nextDur,
+        scteEventId: String(pod.scte35.spliceEventId),
+        ...(custom ? { instanceDurationSec: nextDur } : {}),
+      };
+    }),
+  };
+}
+
+export function setProgramPodDuration(
+  program: ProgramContainer,
+  itemId: string,
+  durationSec: number,
+  maxSec: number
+): ProgramContainer {
+  const max = Math.max(1, roundSec(maxSec || 1));
+  const parsed = Number(durationSec);
+  if (!Number.isFinite(parsed) || parsed <= 0) return program;
+  const dur = Math.max(1, Math.min(max, roundSec(parsed)));
+  const custom = dur < max - 0.001;
+  return {
+    ...program,
+    items: program.items.map((item) => {
+      if (item.id !== itemId || item.itemType !== 'ad_pod') return item;
+      const { instanceDurationSec: _dropDur, ...rest } = item;
+      return {
+        ...rest,
+        durationSec: dur,
+        ...(custom ? { instanceDurationSec: dur } : {}),
+      };
+    }),
+  };
+}
+
+export function setProgramItemHidden(
+  program: ProgramContainer,
+  itemId: string,
+  hidden: boolean
+): ProgramContainer {
+  return {
+    ...program,
+    items: program.items.map((item) => {
+      if (item.id !== itemId) return item;
+      if (!hidden) {
+        const { hidden: _drop, ...rest } = item;
+        return rest;
+      }
+      return { ...item, hidden: true };
+    }),
+  };
+}
+
+export function setProgramNodePod(
+  program: ProgramContainer,
+  itemId: string,
+  nodeId: string,
+  podId: string
+): ProgramContainer {
+  if (!podId) return program;
+  return {
+    ...program,
+    items: program.items.map((item) =>
+      item.id === itemId
+        ? { ...item, nodePodOverrides: { ...(item.nodePodOverrides ?? {}), [nodeId]: podId } }
+        : item
+    ),
+  };
+}
+
+export function setProgramNodeDuration(
+  program: ProgramContainer,
+  itemId: string,
+  nodeId: string,
+  durationSec: number,
+  maxSec: number
+): ProgramContainer {
+  const max = Math.max(1, roundSec(maxSec || 1));
+  const parsed = Number(durationSec);
+  if (!Number.isFinite(parsed) || parsed <= 0) return program;
+  const dur = Math.max(1, Math.min(max, roundSec(parsed)));
+  const custom = dur < max - 0.001;
+  return {
+    ...program,
+    items: program.items.map((item) => {
+      if (item.id !== itemId) return item;
+      const next = { ...(item.nodeDurationOverrides ?? {}) };
+      if (custom) next[nodeId] = dur;
+      else delete next[nodeId];
+      const { nodeDurationOverrides: _drop, ...rest } = item;
+      return { ...rest, ...(Object.keys(next).length > 0 ? { nodeDurationOverrides: next } : {}) };
+    }),
+  };
+}
+
+export function setProgramNodeHidden(
+  program: ProgramContainer,
+  itemId: string,
+  nodeId: string,
+  hidden: boolean
+): ProgramContainer {
+  return {
+    ...program,
+    items: program.items.map((item) =>
+      item.id === itemId
+        ? { ...item, nodeStates: { ...(item.nodeStates ?? {}), [nodeId]: !hidden } }
+        : item
+    ),
+  };
+}
+
+export function restoreProgramHiddenTanda(
+  program: ProgramContainer,
+  tanda: StudioHiddenTanda
+): ProgramContainer {
+  if (tanda.kind === 'item') return setProgramItemHidden(program, tanda.itemId, false);
+  return setProgramNodeHidden(program, tanda.itemId, tanda.id, false);
+}
+
+export interface InsertProgramPodResult {
+  program: ProgramContainer;
+  insertedItemId: string;
+}
+
+export function insertProgramPodAtBlock(
+  program: ProgramContainer,
+  pod: AdPod,
+  cues: VodCueMap,
+  assets: MediaAsset[],
+  block: StudioBlock | null,
+  placement: 'before' | 'after' | 'end',
+  durationSec?: number
+): InsertProgramPodResult | null {
+  const podFull = podItemsDurationSec(pod) || pod.targetDurationSec || 1;
+  const parsed = Number(durationSec);
+  const customDur =
+    Number.isFinite(parsed) && parsed > 0
+      ? Math.max(1, Math.min(podFull, roundTandaSec(parsed)))
+      : undefined;
+  const effectiveDur = customDur ?? roundTandaSec(podFull);
+  const custom = customDur != null && customDur < podFull - 0.001;
+
+  const makePodItem = (boundaryNodeId?: string, boundaryAssetId?: string): ProgramSlotItem => ({
+    id: studioItemId('studio-pod'),
+    itemType: 'ad_pod',
+    podId: pod.id,
+    podOverrideId: pod.id,
+    title: pod.name,
+    durationSec: effectiveDur,
+    ...(custom ? { instanceDurationSec: effectiveDur } : {}),
+    scteEmitCueOut: true,
+    scteEmitCueIn: true,
+    scteEventId: String(pod.scte35.spliceEventId),
+    ...(boundaryNodeId
+      ? { sourceNodeId: boundaryNodeId, sourceAssetId: boundaryAssetId }
+      : {}),
+  });
+
+  if (placement === 'end' || !block) {
+    const nextItem = makePodItem();
+    const manual = program.items.filter((item) => !item.autoGenerated);
+    const auto = program.items.filter((item) => item.autoGenerated);
+    return {
+      program: { ...program, items: [...manual, nextItem, ...auto] },
+      insertedItemId: nextItem.id,
+    };
+  }
+
+  // Capa anidada: insertar entre capítulos del clip divide el item en ese punto.
+  if (
+    !block.itemId &&
+    block.parentItemId &&
+    block.kind === 'content' &&
+    block.sourceStartSec != null
+  ) {
+    const parent = program.items.find((item) => item.id === block.parentItemId);
+    const parentIndex = program.items.findIndex((item) => item.id === block.parentItemId);
+    if (parent && parentIndex >= 0 && parent.assetId && isContentProgramItem(parent)) {
+      const asset = assets.find((candidate) => candidate.id === parent.assetId);
+      const cueEntry = cues[parent.assetId];
+      const seg =
+        parent.segmentId && cueEntry
+          ? cueEntry.segments.find((candidate) => candidate.id === parent.segmentId)
+          : undefined;
+      const parentIn = roundSec(parent.inSec ?? seg?.inSec ?? 0);
+      const parentOut = roundSec(
+        parent.outSec ?? seg?.outSec ?? (parent.inSec ?? seg?.inSec ?? 0) + parent.durationSec
+      );
+      const fallbackOut = asset?.durationSec ?? parentIn + parent.durationSec;
+      const safeParentOut =
+        roundSec(parentOut) > parentIn + 0.04 ? roundSec(parentOut) : roundSec(fallbackOut);
+      const hasTrim =
+        (Number(parent.instanceTrimStartSec) || 0) > 0.001 ||
+        (Number(parent.instanceTrimEndSec) || 0) > 0.001;
+      const requestedSplit = roundSec(
+        placement === 'before'
+          ? block.sourceStartSec
+          : (block.sourceEndSec ?? block.sourceStartSec)
+      );
+      const canSplit =
+        !hasTrim && requestedSplit > parentIn + 0.04 && requestedSplit < safeParentOut - 0.04;
+      if (canSplit) {
+        const { segmentId: _seg, inSec: _in, outSec: _out, durationSec: _dur, instanceTrimStartSec: _ts, instanceTrimEndSec: _te, hidden: _h, sourceNodeId: _sn, sourceAssetId: _sa, ...rest } = parent;
+        const makeHalf = (start: number, end: number): ProgramSlotItem => ({
+          ...rest,
+          id: studioItemId('studio-seg'),
+          itemType: 'virtual_segment',
+          inSec: roundSec(start),
+          outSec: roundSec(end),
+          durationSec: roundSec(end - start),
+        });
+        const left = makeHalf(parentIn, requestedSplit);
+        const right = makeHalf(requestedSplit, safeParentOut);
+        const boundaryNode = cueEntry?.nodes?.find(
+          (node) => Math.abs(node.atSec - requestedSplit) <= 0.04
+        );
+        const podItem = makePodItem(boundaryNode?.id, parent.assetId);
+        const items = [...program.items];
+        items.splice(parentIndex, 1, left, podItem, right);
+        return { program: { ...program, items }, insertedItemId: podItem.id };
+      }
+      const podItem = makePodItem();
+      const insertAt = placement === 'before' ? parentIndex : parentIndex + 1;
+      const items = [...program.items];
+      items.splice(insertAt, 0, podItem);
+      return { program: { ...program, items }, insertedItemId: podItem.id };
+    }
+  }
+
+  const refIndex = block.itemId
+    ? program.items.findIndex((item) => item.id === block.itemId)
+    : -1;
+  if (refIndex < 0) return null;
+  const podItem = makePodItem();
+  const insertAt = placement === 'before' ? refIndex : refIndex + 1;
+  const items = [...program.items];
+  items.splice(insertAt, 0, podItem);
+  return { program: { ...program, items }, insertedItemId: podItem.id };
 }
 
 export function trimClipBlock(

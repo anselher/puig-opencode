@@ -11,6 +11,13 @@ import type {
   VodCueMap,
 } from '../types/playout.ts';
 import { isAdBreakNode } from './cueNodes.ts';
+import {
+  effectiveNodeTanda,
+  nodePodLimitSec,
+  podInstanceLimitSec,
+  podItemsDurationSec,
+  slicePodItemsForDuration,
+} from './programTandas.ts';
 
 export type ExpandedBlockState =
   | 'active'
@@ -275,16 +282,70 @@ export function reconcileBoundaryPodItems(
   pods: AdPod[]
 ): ProgramContainer {
   let changed = false;
+  const linkedNodeFor = (
+    item: ProgramSlotItem
+  ): { assetId: string; node: CueNode; pod?: AdPod } | null => {
+    if (!item.sourceNodeId) return null;
+    const entries: Array<[string, VodCueMap[string]]> = item.sourceAssetId && cues[item.sourceAssetId]
+      ? [[item.sourceAssetId, cues[item.sourceAssetId]]]
+      : Object.entries(cues);
+    for (const [assetId, entry] of entries) {
+      const node = entry?.nodes?.find((candidate) => candidate.id === item.sourceNodeId);
+      if (!node) continue;
+      const pod =
+        isAdBreakNode(node) && node.podId
+          ? pods.find((candidate) => candidate.id === node.podId)
+          : undefined;
+      return { assetId, node, pod };
+    }
+    return null;
+  };
   const items = (program.items ?? []).map((item) => {
-    if (item.itemType !== 'ad_pod' || !item.sourceNodeId) return item;
-    const linked = resolveSourceNodePod(item, cues, pods);
-    if (!linked) return item;
+    if (!item.sourceNodeId) return item;
+    if (item.itemType === 'ad_pod' && item.podOverrideId) return item;
+
+    // Un bloque de frontera creado como slate y cuyo nodo el operador cambió a
+    // Ad Break en el Marcador debe convertirse en tanda, no quedar congelado
+    // como slate de 180 s.
+    if (item.itemType === 'slate') {
+      const linked = linkedNodeFor(item);
+      if (!linked?.pod) return item;
+      const noteIsSlate = Boolean(linked.node.note && /slate|relleno/i.test(linked.node.note));
+      const title = noteIsSlate ? linked.pod.name : linked.node.note ?? linked.pod.name;
+      const fullDur = podItemsDurationSec(linked.pod) || linked.pod.targetDurationSec;
+      const customLimit = podInstanceLimitSec(item, linked.pod);
+      const {
+        assetId: _assetId,
+        inSec: _inSec,
+        outSec: _outSec,
+        ...rest
+      } = item;
+      const next: ProgramSlotItem = {
+        ...rest,
+        itemType: 'ad_pod',
+        podId: linked.pod.id,
+        title,
+        durationSec: customLimit ?? fullDur,
+        scteEmitCueOut: item.scteEmitCueOut ?? true,
+        scteEmitCueIn: item.scteEmitCueIn ?? true,
+        scteEventId: String(linked.pod.scte35.spliceEventId),
+        sourceAssetId: item.sourceAssetId ?? linked.assetId,
+      };
+      changed = true;
+      return next;
+    }
+
+    if (item.itemType !== 'ad_pod') return item;
+    const linked = linkedNodeFor(item);
+    if (!linked?.pod) return item;
     const noteIsSlate = Boolean(linked.node.note && /slate|relleno/i.test(linked.node.note));
     const title = noteIsSlate ? linked.pod.name : linked.node.note ?? linked.pod.name;
+    const fullDur = podItemsDurationSec(linked.pod) || linked.pod.targetDurationSec;
+    const customLimit = podInstanceLimitSec(item, linked.pod);
     const next: ProgramSlotItem = {
       ...item,
       podId: linked.pod.id,
-      durationSec: linked.pod.targetDurationSec,
+      durationSec: customLimit ?? fullDur,
       title,
       scteEventId: String(linked.pod.scte35.spliceEventId),
       sourceAssetId: item.sourceAssetId ?? linked.assetId,
@@ -340,8 +401,8 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     node: CueNode,
     state: ExpandedBlockState
   ): ExpandedBlock => {
-    const pod =
-      isAdBreakNode(node) && node.podId ? podMap.get(node.podId) : undefined;
+    const eff = effectiveNodeTanda(item, node);
+    const pod = eff.isAd && eff.podId ? podMap.get(eff.podId) : undefined;
     return {
       id: `${item.id}-state-${node.id}`,
       groupId: `group-node-${item.id}-${node.id}`,
@@ -349,7 +410,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
       kind: 'slate_filler',
       sourceItemId: item.id,
       sourceNodeId: node.id,
-      podId: node.podId,
+      podId: eff.podId,
       assetId: ctx.metadataConfig.autoFillerAssetId,
       slug: 'slate-margarita',
       filePath: '',
@@ -357,7 +418,9 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
       inSec: 0,
       outSec: 0,
       durationSec: 0,
-      nominalDurationSec: podDurationSec(pod, node.durationSec),
+      nominalDurationSec: pod
+        ? nodePodLimitSec(eff, pod, node.durationSec) ?? podDurationSec(pod, node.durationSec)
+        : eff.durationOverrideSec ?? node.durationSec,
       state,
       rating: program.rating,
     };
@@ -365,18 +428,23 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
 
   const emitNodeBlocks = (item: ProgramSlotItem, node: CueNode): void => {
     const groupId = `group-node-${item.id}-${node.id}`;
-    if (isAdBreakNode(node) && node.podId && podMap.has(node.podId)) {
-      const pod = podMap.get(node.podId)!;
-      const groupTitle = node.note ?? pod.name ?? 'Nodo Tanda';
-      for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
-        const podItem = pod.items[pIdx];
+    const eff = effectiveNodeTanda(item, node);
+    const pod = eff.isAd && eff.podId ? podMap.get(eff.podId) : undefined;
+    if (eff.isAd && pod) {
+      const groupTitle = eff.podOverride ? pod.name : node.note ?? pod.name ?? 'Nodo Tanda';
+      const limit = nodePodLimitSec(eff, pod, node.durationSec);
+      const spots = slicePodItemsForDuration(pod, limit);
+      for (let pIdx = 0; pIdx < spots.length; pIdx++) {
+        const { podItem, nominalSec } = spots[pIdx];
         const podAsset = assetMap.get(podItem.assetId);
-        const actualDur = applyTrim(podItem.durationSec);
+        const actualDur = applyTrim(nominalSec);
         if (actualDur < 0.04) continue;
 
+        const isFirst = pIdx === 0;
+        const isLast = pIdx === spots.length - 1;
         const signal: 'CUE-OUT' | 'CUE-IN' | 'NONE' =
-          pod.scte35.enabled && (pIdx === 0 || pIdx === pod.items.length - 1)
-            ? pIdx === 0
+          pod.scte35.enabled && (isFirst || isLast)
+            ? isFirst
               ? 'CUE-OUT'
               : 'CUE-IN'
             : 'NONE';
@@ -399,11 +467,14 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
           nominalDurationSec: podItem.durationSec,
           state: podAsset ? 'active' : 'missing_asset',
           rating: program.rating,
+          trimmed: actualDur < podItem.durationSec - 0.0005,
           scte35:
             signal !== 'NONE'
               ? {
                   signal,
-                  eventId: node.scte35EventId ?? String(pod.scte35.spliceEventId),
+                  eventId: eff.podOverride
+                    ? String(pod.scte35.spliceEventId)
+                    : node.scte35EventId ?? String(pod.scte35.spliceEventId),
                   upid: pod.scte35.upid,
                   availSec: pod.targetDurationSec,
                 }
@@ -427,10 +498,11 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
     }
 
     const slateAsset = assetMap.get(ctx.metadataConfig.autoFillerAssetId);
-    const actualDur = applyTrim(node.durationSec);
+    const effectiveNodeDur = eff.durationOverrideSec ?? node.durationSec;
+    const actualDur = applyTrim(effectiveNodeDur);
     if (actualDur < 0.04) return;
 
-    const adBreakFallback = isAdBreakNode(node);
+    const adBreakFallback = eff.isAd;
     if (adBreakFallback) {
       issues.push({
         code: 'missing_pod',
@@ -438,7 +510,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
         message: `Tanda no encontrada para el nodo ${node.id}: se emitirá slate de ${actualDur}s.`,
         itemId: item.id,
         nodeId: node.id,
-        podId: node.podId,
+        podId: eff.podId,
         atSec: node.atSec,
       });
     } else if (!slateAsset) {
@@ -460,7 +532,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
       kind: 'slate_filler',
       sourceItemId: item.id,
       sourceNodeId: node.id,
-      podId: node.podId,
+      podId: eff.podId,
       assetId: slateAsset?.id ?? 'asset-slate-margarita',
       slug: slateAsset?.slug ?? 'slate-margarita',
       filePath: slateAsset?.filePath ?? '',
@@ -468,7 +540,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
       inSec: 0,
       outSec: actualDur,
       durationSec: actualDur,
-      nominalDurationSec: node.durationSec,
+      nominalDurationSec: effectiveNodeDur,
       state: adBreakFallback ? 'missing_pod' : slateAsset ? 'active' : 'missing_asset',
       rating: program.rating,
     };
@@ -570,21 +642,27 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
   }
 
   for (const item of program.items) {
+    if (item.hidden) continue;
     if (trim && remainingNow() <= 0) break;
 
     if (item.itemType === 'ad_pod') {
-      const linked = resolveSourceNodePod(item, ctx.cues, ctx.pods);
-      const pod = linked?.pod ?? (item.podId ? podMap.get(item.podId) : undefined);
+      const overridePod = item.podOverrideId ? podMap.get(item.podOverrideId) : undefined;
+      const linked = item.podOverrideId ? null : resolveSourceNodePod(item, ctx.cues, ctx.pods);
+      const pod =
+        overridePod ??
+        linked?.pod ??
+        (item.podId ? podMap.get(item.podId) : undefined);
       if (!pod) {
-        const code: ProgramIssueCode = item.podId ? 'missing_pod' : 'invalid_pod_block';
+        const podForError = item.podOverrideId ?? item.podId;
+        const code: ProgramIssueCode = podForError ? 'missing_pod' : 'invalid_pod_block';
         issues.push({
           code,
           severity: 'error',
-          message: item.podId
-            ? `Tanda ${item.podId} no encontrada: el bloque no se puede guardar ni compilar.`
+          message: podForError
+            ? `Tanda ${podForError} no encontrada: el bloque no se puede guardar ni compilar.`
             : `Bloque de tanda sin pod: el bloque no se puede guardar ni compilar.`,
           itemId: item.id,
-          podId: item.podId,
+          podId: podForError,
         });
         addDiagnostic(
           {
@@ -610,14 +688,16 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
         continue;
       }
 
-      for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
-        const podItem = pod.items[pIdx];
+      const podLimit = podInstanceLimitSec(item, pod);
+      const podSpots = slicePodItemsForDuration(pod, podLimit);
+      for (let pIdx = 0; pIdx < podSpots.length; pIdx++) {
+        const { podItem, nominalSec } = podSpots[pIdx];
         const asset = assetMap.get(podItem.assetId) ?? assetMap.get(pod.fallbackAssetId);
-        const dur = applyTrim(podItem.durationSec);
+        const dur = applyTrim(nominalSec);
         if (dur <= 0) continue;
 
         const isFirst = pIdx === 0;
-        const isLast = pIdx === pod.items.length - 1;
+        const isLast = pIdx === podSpots.length - 1;
         const emitCueOut = pod.scte35.enabled && (item.scteEmitCueOut ?? true);
         const emitCueIn = pod.scte35.enabled && (item.scteEmitCueIn ?? true);
         const signal: 'CUE-OUT' | 'CUE-IN' | 'NONE' =
@@ -644,22 +724,25 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
             signal !== 'NONE'
               ? {
                   signal,
-                  eventId: linked
-                    ? String(pod.scte35.spliceEventId)
-                    : item.scteEventId ?? String(pod.scte35.spliceEventId),
+                  eventId:
+                    linked && !item.podOverrideId
+                      ? String(pod.scte35.spliceEventId)
+                      : item.podOverrideId
+                        ? String(pod.scte35.spliceEventId)
+                        : item.scteEventId ?? String(pod.scte35.spliceEventId),
                   upid: pod.scte35.upid,
                   availSec: pod.targetDurationSec,
                 }
               : undefined,
-          trimmed: dur < podItem.durationSec,
+          trimmed: dur < podItem.durationSec - 0.0005,
         };
         addBlock(
           block,
-          linked
+          linked && !item.podOverrideId
             ? linked.node.note && !/slate|relleno/i.test(linked.node.note)
               ? linked.node.note
               : linked.pod.name
-            : item.title,
+            : pod.name || item.title,
           true
         );
         if (!asset) {

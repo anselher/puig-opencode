@@ -172,21 +172,46 @@ export function pruneProgramNodeStates(
 ): ProgramContainer {
   let changed = false;
   const items = (program.items ?? []).map((item) => {
-    if (!item.nodeStates) return item;
+    const hasAny =
+      item.nodeStates || item.nodePodOverrides || item.nodeDurationOverrides;
+    if (!hasAny) return item;
     const validIds = new Set(
       (item.assetId ? cues[item.assetId]?.nodes ?? [] : []).map((node) => node.id)
     );
-    const next: Record<string, boolean> = {};
-    for (const [nodeId, enabled] of Object.entries(item.nodeStates)) {
-      if (validIds.has(nodeId)) next[nodeId] = enabled;
+    const nextStates: Record<string, boolean> = {};
+    for (const [nodeId, enabled] of Object.entries(item.nodeStates ?? {})) {
+      if (validIds.has(nodeId)) nextStates[nodeId] = enabled;
     }
-    if (Object.keys(next).length === Object.keys(item.nodeStates).length) return item;
+    const nextPodOverrides: Record<string, string> = {};
+    for (const [nodeId, podId] of Object.entries(item.nodePodOverrides ?? {})) {
+      if (validIds.has(nodeId) && podId) nextPodOverrides[nodeId] = podId;
+    }
+    const nextDurationOverrides: Record<string, number> = {};
+    for (const [nodeId, seconds] of Object.entries(item.nodeDurationOverrides ?? {})) {
+      if (validIds.has(nodeId) && Number.isFinite(Number(seconds))) {
+        nextDurationOverrides[nodeId] = Number(seconds);
+      }
+    }
+    const unchanged =
+      Object.keys(nextStates).length === Object.keys(item.nodeStates ?? {}).length &&
+      Object.keys(nextPodOverrides).length === Object.keys(item.nodePodOverrides ?? {}).length &&
+      Object.keys(nextDurationOverrides).length === Object.keys(item.nodeDurationOverrides ?? {}).length;
+    if (unchanged) return item;
     changed = true;
-    if (Object.keys(next).length === 0) {
-      const { nodeStates: _drop, ...rest } = item;
-      return rest;
-    }
-    return { ...item, nodeStates: next };
+    const {
+      nodeStates: _dropStates,
+      nodePodOverrides: _dropPods,
+      nodeDurationOverrides: _dropDurations,
+      ...rest
+    } = item;
+    return {
+      ...rest,
+      ...(Object.keys(nextStates).length > 0 ? { nodeStates: nextStates } : {}),
+      ...(Object.keys(nextPodOverrides).length > 0 ? { nodePodOverrides: nextPodOverrides } : {}),
+      ...(Object.keys(nextDurationOverrides).length > 0
+        ? { nodeDurationOverrides: nextDurationOverrides }
+        : {}),
+    };
   });
   return changed ? { ...program, items } : program;
 }

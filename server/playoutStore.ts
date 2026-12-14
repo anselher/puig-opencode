@@ -86,6 +86,13 @@ import {
 } from '../src/utils/programExpansion.ts';
 import { isAdBreakNode, normalizeCueNodeType } from '../src/utils/cueNodes.ts';
 import {
+  effectiveNodeTanda,
+  nodePodLimitSec,
+  podInstanceLimitSec,
+  podItemsDurationSec,
+  slicePodItemsForDuration,
+} from '../src/utils/programTandas.ts';
+import {
   type PresegStatusPatch,
   MEDIA_MASTERS_DIR,
   adDecisionCacheKey,
@@ -466,7 +473,7 @@ export function findMissingExplicitPods(
   const missing: MissingExplicitPodRef[] = [];
   for (const program of programs) {
     for (const item of program.items ?? []) {
-      if (item.itemType !== 'ad_pod') continue;
+      if (item.itemType !== 'ad_pod' || item.hidden) continue;
       if (item.podId && podIds.has(item.podId)) continue;
       missing.push({
         programId: program.id,
@@ -606,26 +613,29 @@ export function compileLinearSchedule(params: {
     let cursorSec = slotStartSec;
 
     for (const item of program.items) {
+      if (item.hidden) continue;
       if (cursorSec >= slotEndSec && metadataConfig.overflowPolicy === 'trim') {
         break;
       }
 
-      if (item.itemType === 'ad_pod' && item.podId) {
-        const pod = podMap.get(item.podId);
+      const adPodRef = item.podOverrideId || item.podId;
+      if (item.itemType === 'ad_pod' && adPodRef) {
+        const pod = podMap.get(adPodRef);
         if (pod) {
-          let podCursor = 0;
-          for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
-            const podItem = pod.items[pIdx];
+          const podLimit = podInstanceLimitSec(item, pod);
+          const podSpots = slicePodItemsForDuration(pod, podLimit);
+          for (let pIdx = 0; pIdx < podSpots.length; pIdx++) {
+            const { podItem, nominalSec } = podSpots[pIdx];
             const asset = assetMap.get(podItem.assetId) ?? assetMap.get(pod.fallbackAssetId);
             const remainingSlot = Math.max(0, slotEndSec - cursorSec);
             const dur =
               metadataConfig.overflowPolicy === 'trim'
-                ? Math.min(podItem.durationSec, remainingSlot)
-                : podItem.durationSec;
+                ? Math.min(nominalSec, remainingSlot)
+                : nominalSec;
             if (dur <= 0) continue;
 
             const isFirst = pIdx === 0;
-            const isLast = pIdx === pod.items.length - 1;
+            const isLast = pIdx === podSpots.length - 1;
             const emitCueOut = pod.scte35.enabled && (item.scteEmitCueOut ?? true);
             const emitCueIn = pod.scte35.enabled && (item.scteEmitCueIn ?? true);
             const signal: 'CUE-OUT' | 'CUE-IN' | 'NONE' =
@@ -669,10 +679,9 @@ export function compileLinearSchedule(params: {
                       poolId: pod.id,
                     }
                   : undefined,
-              trimmed: dur < podItem.durationSec,
+              trimmed: dur < podItem.durationSec - 0.0005,
             });
             cursorSec += dur;
-            podCursor += dur;
           }
           continue;
         }
@@ -758,7 +767,7 @@ export function compileLinearSchedule(params: {
 
       for (const span of effectiveSpans) {
         const spanNodes =
-          item.itemType === 'asset'
+          item.itemType === 'asset' || item.itemType === 'virtual_segment'
             ? allNodes.filter((n) => n.atSec > span.start + 0.04 && n.atSec < span.end - 0.04)
             : [];
 
@@ -800,16 +809,23 @@ export function compileLinearSchedule(params: {
               }
             }
 
-            if (isAdBreakNode(node) && node.podId && podMap.has(node.podId)) {
-              const pod = podMap.get(node.podId)!;
-              for (let pIdx = 0; pIdx < pod.items.length; pIdx++) {
-                const podItem = pod.items[pIdx];
+            const nodeTanda = effectiveNodeTanda(item, node);
+            const nodePod =
+              nodeTanda.isAd && nodeTanda.podId ? podMap.get(nodeTanda.podId) : undefined;
+            if (nodeTanda.isAd && nodePod) {
+              const pod = nodePod;
+              const nodeLimit = nodePodLimitSec(nodeTanda, pod, node.durationSec);
+              const podSpots = slicePodItemsForDuration(pod, nodeLimit);
+              for (let pIdx = 0; pIdx < podSpots.length; pIdx++) {
+                const { podItem, nominalSec } = podSpots[pIdx];
                 const podAsset = assetMap.get(podItem.assetId);
                 const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
                 const actualDur = roundSec(
-                  metadataConfig.overflowPolicy === 'trim' ? Math.min(podItem.durationSec, remainingSlot) : podItem.durationSec
+                  metadataConfig.overflowPolicy === 'trim' ? Math.min(nominalSec, remainingSlot) : nominalSec
                 );
                 if (actualDur < 0.04) continue;
+                const isFirst = pIdx === 0;
+                const isLast = pIdx === podSpots.length - 1;
                 const nextCursor = roundSec(cursorSec + actualDur);
                 queue.push({
                   index: idx++,
@@ -831,9 +847,9 @@ export function compileLinearSchedule(params: {
                   endSecOfDay: nextCursor,
                   rating: program.rating,
                   scte35:
-                    pod.scte35.enabled && (pIdx === 0 || pIdx === pod.items.length - 1)
+                    pod.scte35.enabled && (isFirst || isLast)
                       ? {
-                          signal: pIdx === 0 ? 'CUE-OUT' : 'CUE-IN',
+                          signal: isFirst ? 'CUE-OUT' : 'CUE-IN',
                           // La ventana manda; el campo del nodo puede haber
                           // quedado con el evento de una versión anterior.
                           eventId: String(pod.scte35.spliceEventId),
@@ -849,8 +865,9 @@ export function compileLinearSchedule(params: {
             } else {
               const slateAsset = assetMap.get(metadataConfig.autoFillerAssetId);
               const remainingSlot = Math.max(0, roundSec(slotEndSec - cursorSec));
+              const nodeDur = nodeTanda.durationOverrideSec ?? node.durationSec;
               const actualDur = roundSec(
-                metadataConfig.overflowPolicy === 'trim' ? Math.min(node.durationSec, remainingSlot) : node.durationSec
+                metadataConfig.overflowPolicy === 'trim' ? Math.min(nodeDur, remainingSlot) : nodeDur
               );
               if (actualDur >= 0.04) {
                 const nextCursor = roundSec(cursorSec + actualDur);
@@ -2741,6 +2758,7 @@ function syncProgramsToAdModule(state: LabWorkspaceState): void {
       let nodes = 0;
       let nodeSec = 0;
       for (const it of p.items ?? []) {
+        if (it.hidden) continue;
         if (it.itemType === 'ad_pod') {
           nodes += 1;
           nodeSec += Number(it.durationSec) || 0;
@@ -5178,21 +5196,46 @@ export function getLibraryHealth(): LibraryHealthReport {
 function pruneProgramNodeStates(program: ProgramContainer, cues: VodCueMap): ProgramContainer {
   let changed = false;
   const items = (program.items ?? []).map((item) => {
-    if (!item.nodeStates) return item;
+    const hasAny =
+      item.nodeStates || item.nodePodOverrides || item.nodeDurationOverrides;
+    if (!hasAny) return item;
     const validIds = new Set(
       (item.assetId ? cues[item.assetId]?.nodes ?? [] : []).map((node) => node.id)
     );
-    const next: Record<string, boolean> = {};
-    for (const [nodeId, enabled] of Object.entries(item.nodeStates)) {
-      if (validIds.has(nodeId)) next[nodeId] = enabled;
+    const nextStates: Record<string, boolean> = {};
+    for (const [nodeId, enabled] of Object.entries(item.nodeStates ?? {})) {
+      if (validIds.has(nodeId)) nextStates[nodeId] = enabled;
     }
-    if (Object.keys(next).length === Object.keys(item.nodeStates).length) return item;
+    const nextPodOverrides: Record<string, string> = {};
+    for (const [nodeId, podId] of Object.entries(item.nodePodOverrides ?? {})) {
+      if (validIds.has(nodeId) && podId) nextPodOverrides[nodeId] = podId;
+    }
+    const nextDurationOverrides: Record<string, number> = {};
+    for (const [nodeId, seconds] of Object.entries(item.nodeDurationOverrides ?? {})) {
+      if (validIds.has(nodeId) && Number.isFinite(Number(seconds))) {
+        nextDurationOverrides[nodeId] = Number(seconds);
+      }
+    }
+    const unchanged =
+      Object.keys(nextStates).length === Object.keys(item.nodeStates ?? {}).length &&
+      Object.keys(nextPodOverrides).length === Object.keys(item.nodePodOverrides ?? {}).length &&
+      Object.keys(nextDurationOverrides).length === Object.keys(item.nodeDurationOverrides ?? {}).length;
+    if (unchanged) return item;
     changed = true;
-    if (Object.keys(next).length === 0) {
-      const { nodeStates: _drop, ...rest } = item;
-      return rest;
-    }
-    return { ...item, nodeStates: next };
+    const {
+      nodeStates: _dropStates,
+      nodePodOverrides: _dropPods,
+      nodeDurationOverrides: _dropDurations,
+      ...rest
+    } = item;
+    return {
+      ...rest,
+      ...(Object.keys(nextStates).length > 0 ? { nodeStates: nextStates } : {}),
+      ...(Object.keys(nextPodOverrides).length > 0 ? { nodePodOverrides: nextPodOverrides } : {}),
+      ...(Object.keys(nextDurationOverrides).length > 0
+        ? { nodeDurationOverrides: nextDurationOverrides }
+        : {}),
+    };
   });
   return changed ? { ...program, items } : program;
 }

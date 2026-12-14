@@ -18,7 +18,14 @@ import type {
   VodCueEntry,
   VodCueMap,
 } from '../types/playout';
-import type { ClipDraft, StudioBlock, StudioDocKind, StudioDocTab, StudioTimelineModel } from './studioModel';
+import type {
+  ClipDraft,
+  StudioBlock,
+  StudioDocKind,
+  StudioDocTab,
+  StudioHiddenTanda,
+  StudioTimelineModel,
+} from './studioModel';
 import {
   appendProgramAsset,
   appendProgramPod,
@@ -30,10 +37,18 @@ import {
   cloneProgram,
   findBlockById,
   flattenBlocks,
+  insertProgramPodAtBlock,
   programKey,
   removeProgramItem,
   resetProgramItemTrim,
   resolvePlaybackAt,
+  restoreProgramHiddenTanda,
+  setProgramItemHidden,
+  setProgramNodeDuration,
+  setProgramNodeHidden,
+  setProgramNodePod,
+  setProgramPodDuration,
+  setProgramPodSelection,
   trimClipBlock,
   trimProgramItem,
 } from './studioModel';
@@ -173,6 +188,66 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
   const [programBaselines, setProgramBaselines] = useState<Record<string, ProgramContainer>>(initial.programBaselines);
   const [clipDrafts, setClipDrafts] = useState<Record<string, ClipDraft>>(initial.clipDrafts);
   const [clipBaselines, setClipBaselines] = useState<Record<string, ClipDraft>>(initial.clipBaselines);
+  const programDraftsRef = useRef(programDrafts);
+  const programBaselinesRef = useRef(programBaselines);
+  const clipDraftsRef = useRef(clipDrafts);
+  const clipBaselinesRef = useRef(clipBaselines);
+  programDraftsRef.current = programDrafts;
+  programBaselinesRef.current = programBaselines;
+  clipDraftsRef.current = clipDrafts;
+  clipBaselinesRef.current = clipBaselines;
+
+  // Sincroniza borradores limpios con cambios externos (Marcador Clip Largo,
+  // Programas, etc.) sin pisar ediciones sin guardar en STUDIO.
+  useEffect(() => {
+    const programUpdates: Record<string, ProgramContainer> = {};
+    for (const [id, base] of Object.entries(programBaselinesRef.current)) {
+      const draft = programDraftsRef.current[id];
+      if (!draft || !sameJson(draft, base)) continue;
+      const fresh = state.programs.find((program) => program.id === id);
+      if (fresh && !sameJson(base, fresh)) {
+        programUpdates[id] = cloneProgram(fresh);
+      }
+    }
+    if (Object.keys(programUpdates).length > 0) {
+      setProgramDrafts((prev) => ({
+        ...prev,
+        ...Object.fromEntries(
+          Object.entries(programUpdates).map(([id, program]) => [id, cloneProgram(program)])
+        ),
+      }));
+      setProgramBaselines((prev) => ({
+        ...prev,
+        ...Object.fromEntries(
+          Object.entries(programUpdates).map(([id, program]) => [id, cloneProgram(program)])
+        ),
+      }));
+    }
+
+    const clipUpdates: Record<string, ClipDraft> = {};
+    for (const [assetId, base] of Object.entries(clipBaselinesRef.current)) {
+      const draft = clipDraftsRef.current[assetId];
+      if (!draft || !sameJson(draft, base)) continue;
+      const fresh = clipDraftFromCue(assetId, state.cues[assetId]);
+      if (!sameJson(base, fresh)) {
+        clipUpdates[assetId] = fresh;
+      }
+    }
+    if (Object.keys(clipUpdates).length > 0) {
+      setClipDrafts((prev) => ({
+        ...prev,
+        ...Object.fromEntries(
+          Object.entries(clipUpdates).map(([id, draft]) => [id, cloneClipDraft(draft)])
+        ),
+      }));
+      setClipBaselines((prev) => ({
+        ...prev,
+        ...Object.fromEntries(
+          Object.entries(clipUpdates).map(([id, draft]) => [id, cloneClipDraft(draft)])
+        ),
+      }));
+    }
+  }, [state]);
 
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
@@ -638,6 +713,87 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
     mutateProgram(activeDoc.id, (program) => appendProgramPod(program, pod));
   };
 
+  const handleChangeTandaPod = (block: StudioBlock, podId: string) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    const pod = state.ad.pods.find((candidate) => candidate.id === podId);
+    if (!pod) return;
+    mutateProgram(activeDoc.id, (program) => {
+      if (block.itemId) return setProgramPodSelection(program, block.itemId, pod);
+      if (block.nested && block.parentItemId && block.sourceNodeId) {
+        return setProgramNodePod(program, block.parentItemId, block.sourceNodeId, pod.id);
+      }
+      return program;
+    });
+  };
+
+  const handleSetTandaDuration = (block: StudioBlock, durationSec: number) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    if (Math.abs(block.durationSec - durationSec) < 0.001) return;
+    const maxSec = Math.max(1, block.fullDurationSec ?? block.durationSec);
+    mutateProgram(activeDoc.id, (program) => {
+      if (block.itemId) {
+        return setProgramPodDuration(program, block.itemId, durationSec, maxSec);
+      }
+      if (block.nested && block.parentItemId && block.sourceNodeId) {
+        return setProgramNodeDuration(
+          program,
+          block.parentItemId,
+          block.sourceNodeId,
+          durationSec,
+          maxSec
+        );
+      }
+      return program;
+    });
+  };
+
+  const handleHideTanda = (block: StudioBlock) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    mutateProgram(activeDoc.id, (program) => {
+      if (block.itemId) return setProgramItemHidden(program, block.itemId, true);
+      if (block.nested && block.parentItemId && block.sourceNodeId) {
+        return setProgramNodeHidden(program, block.parentItemId, block.sourceNodeId, true);
+      }
+      return program;
+    });
+    setSelectedBlockId(null);
+  };
+
+  const handleRestoreHiddenTanda = (tanda: StudioHiddenTanda) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    mutateProgram(activeDoc.id, (program) => restoreProgramHiddenTanda(program, tanda));
+    setSelectedBlockId(
+      tanda.kind === 'item'
+        ? `item:${tanda.itemId}`
+        : `nested:${tanda.itemId}:node:${tanda.sourceNodeId ?? tanda.id}`
+    );
+  };
+
+  const handleInsertPod = (
+    pod: AdPod,
+    durationSec: number | undefined,
+    placement: 'before' | 'after' | 'end',
+    block: StudioBlock | null
+  ) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    let insertedItemId: string | null = null;
+    mutateProgram(activeDoc.id, (program) => {
+      const result = insertProgramPodAtBlock(
+        program,
+        pod,
+        previewCues,
+        state.sources,
+        block,
+        placement,
+        durationSec
+      );
+      if (!result) return program;
+      insertedItemId = result.insertedItemId;
+      return result.program;
+    });
+    if (insertedItemId) setSelectedBlockId(`item:${insertedItemId}`);
+  };
+
   const handleDeleteBlock = (block: StudioBlock) => {
     if (!activeDoc || activeDoc.kind !== 'program' || !block.itemId) return;
     mutateProgram(activeDoc.id, (program) => removeProgramItem(program, block.itemId as string));
@@ -937,15 +1093,10 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             docs={docs}
             activeKey={activeKey}
             activeKind={activeDoc?.kind ?? null}
-            tool={tool}
-            snap={snap}
-            onToolChange={setTool}
-            onSnapToggle={() => setSnap((value) => !value)}
             onOpenProgram={openProgram}
             onOpenClip={(assetId) => openClip(assetId)}
             onAddAsset={handleAddAsset}
             onAddPod={handleAddPod}
-            onResetClipCuts={handleResetClipCuts}
           />
         </div>
 
@@ -1003,6 +1154,10 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             model={model}
             selectedBlock={selectedBlock}
             dirty={activeDirty}
+            tool={tool}
+            snap={snap}
+            onToolChange={setTool}
+            onSnapToggle={() => setSnap((value) => !value)}
             onOpenNested={openNestedBlock}
             onBackToParent={() => {
               if (activeDoc?.parentKey) setActiveKey(activeDoc.parentKey);
@@ -1010,6 +1165,11 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             onDeleteBlock={handleDeleteBlock}
             onResetBlockTrim={handleResetBlockTrim}
             onResetClipCuts={handleResetClipCuts}
+            onChangeTandaPod={handleChangeTandaPod}
+            onSetTandaDuration={handleSetTandaDuration}
+            onHideTanda={handleHideTanda}
+            onRestoreHiddenTanda={handleRestoreHiddenTanda}
+            onInsertPod={handleInsertPod}
           />
         </div>
 

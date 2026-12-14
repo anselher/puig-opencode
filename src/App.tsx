@@ -228,6 +228,16 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [activeScreen, loadWorkspace]);
 
+  // STUDIO abierto: refresca el workspace para ver cambios hechos desde el
+  // Marcador, Programas u otra pestaña sin tener que recargar.
+  useEffect(() => {
+    if (activeScreen !== 'studio' || busy) return;
+    const t = window.setInterval(() => {
+      void loadWorkspace();
+    }, 5000);
+    return () => window.clearInterval(t);
+  }, [activeScreen, busy, loadWorkspace]);
+
   const hasActivePreseg =
     workspace?.sources.some((s) => s.hlsStatus === 'queued' || s.hlsStatus === 'processing') ?? false;
 

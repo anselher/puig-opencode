@@ -1,37 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import {
-  Clapperboard,
-  Layers,
-  Magnet,
-  MousePointer2,
-  Plus,
-  RotateCcw,
-  Scissors,
-  Search,
-  Tv,
-} from 'lucide-react';
+import { Clapperboard, Layers, Plus, Search, Tv } from 'lucide-react';
 import type { AdPod, LabWorkspaceState, MediaAsset } from '../types/playout';
 import type { StudioDocKind, StudioDocTab } from './studioModel';
 import { programKey } from './studioModel';
 import { BroadcastThumbnail } from '../components/BroadcastThumbnail';
 import { formatDuration } from '../utils/formatters';
 
-type ToolboxTab = 'tools' | 'programs' | 'media' | 'pods';
+type ToolboxTab = 'programs' | 'media' | 'pods';
 
 interface StudioToolboxProps {
   state: LabWorkspaceState;
   docs: StudioDocTab[];
   activeKey: string | null;
   activeKind: StudioDocKind | null;
-  tool: 'select' | 'trim';
-  snap: boolean;
-  onToolChange: (tool: 'select' | 'trim') => void;
-  onSnapToggle: () => void;
   onOpenProgram: (programId: string) => void;
   onOpenClip: (assetId: string) => void;
   onAddAsset: (asset: MediaAsset) => void;
   onAddPod: (pod: AdPod) => void;
-  onResetClipCuts: () => void;
 }
 
 export const StudioToolbox: React.FC<StudioToolboxProps> = ({
@@ -39,17 +24,12 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
   docs,
   activeKey,
   activeKind,
-  tool,
-  snap,
-  onToolChange,
-  onSnapToggle,
   onOpenProgram,
   onOpenClip,
   onAddAsset,
   onAddPod,
-  onResetClipCuts,
 }) => {
-  const [tab, setTab] = useState<ToolboxTab>('tools');
+  const [tab, setTab] = useState<ToolboxTab>('programs');
   const [query, setQuery] = useState('');
   const [programQuery, setProgramQuery] = useState('');
 
@@ -97,7 +77,6 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
           Caja de herramientas
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-1">
-          {tabButton('tools', 'Herramientas')}
           {tabButton('programs', 'Programas')}
           {tabButton('media', 'Medios')}
           {tabButton('pods', 'Tandas')}
@@ -105,76 +84,6 @@ export const StudioToolbox: React.FC<StudioToolboxProps> = ({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-2 text-[11px]">
-        {tab === 'tools' && (
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => onToolChange('select')}
-                className={`flex items-center gap-1.5 rounded border px-2 py-1.5 text-left text-[10px] font-semibold ${
-                  tool === 'select'
-                    ? 'border-[#2F6FED] bg-[#2F6FED]/15 text-blue-700 dark:text-blue-200'
-                    : 'border-slate-300 dark:border-[#2C384D] text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <MousePointer2 className="h-3.5 w-3.5" /> Seleccionar
-              </button>
-              <button
-                type="button"
-                onClick={() => onToolChange('trim')}
-                className={`flex items-center gap-1.5 rounded border px-2 py-1.5 text-left text-[10px] font-semibold ${
-                  tool === 'trim'
-                    ? 'border-[#2F6FED] bg-[#2F6FED]/15 text-blue-700 dark:text-blue-200'
-                    : 'border-slate-300 dark:border-[#2C384D] text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <Scissors className="h-3.5 w-3.5" /> Recortar
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={onSnapToggle}
-              className={`flex w-full items-center justify-between rounded border px-2 py-1.5 text-[10px] font-semibold ${
-                snap
-                  ? 'border-emerald-500 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200'
-                  : 'border-slate-300 text-slate-600 dark:border-[#2C384D] dark:text-slate-300'
-              }`}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Magnet className="h-3.5 w-3.5" /> Imán a cuadro
-              </span>
-              <span className="font-mono text-[9px]">{snap ? 'ON' : 'OFF'}</span>
-            </button>
-
-            <div className="rounded border border-slate-200 bg-slate-50 p-2 text-[10px] leading-relaxed text-slate-600 dark:border-[#232D3E] dark:bg-[#0F141C] dark:text-slate-400">
-              <div className="mb-1 font-semibold text-slate-700 dark:text-slate-200">Recorte no destructivo</div>
-              Arrastra el borde de un bloque hacia dentro para ocultar material y hacia fuera para recuperarlo.
-              El material no se borra: el clip de origen no cambia.
-            </div>
-
-            {activeKind === 'clip' && (
-              <button
-                type="button"
-                onClick={onResetClipCuts}
-                className="flex w-full items-center justify-center gap-1.5 rounded border border-slate-300 px-2 py-1.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-[#2C384D] dark:text-slate-200 dark:hover:bg-[#1B2433]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" /> Restaurar todos los recortes
-              </button>
-            )}
-
-            <div className="rounded border border-slate-200 p-2 text-[10px] text-slate-500 dark:border-[#232D3E] dark:text-slate-400">
-              <div className="mb-1 font-semibold text-slate-700 dark:text-slate-200">Documento activo</div>
-              {activeKey ? (
-                <span className="font-mono">
-                  {activeKind === 'program' ? 'Programa' : 'Clip'} · {activeKey.split(':')[1]}
-                </span>
-              ) : (
-                'Abre un programa o un clip.'
-              )}
-            </div>
-          </div>
-        )}
-
         {tab === 'media' && (
           <div className="space-y-2">
             <label className="relative block">
