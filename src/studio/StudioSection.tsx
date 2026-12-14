@@ -122,6 +122,40 @@ function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+const STUDIO_PANE_STORAGE_KEY = 'puig-studio-pane-widths';
+const STUDIO_LEFT_DEFAULT = 300;
+const STUDIO_RIGHT_DEFAULT = 350;
+const STUDIO_LEFT_MIN = 190;
+const STUDIO_RIGHT_MIN = 220;
+const STUDIO_SIDE_MAX = 650;
+const STUDIO_CENTER_MIN = 280;
+const STUDIO_SPLITTERS_TOTAL = 16;
+
+function loadStudioPaneWidths(): { left: number; right: number } {
+  if (typeof window === 'undefined') {
+    return { left: STUDIO_LEFT_DEFAULT, right: STUDIO_RIGHT_DEFAULT };
+  }
+  try {
+    const raw = window.localStorage.getItem(STUDIO_PANE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { left?: unknown; right?: unknown };
+      const left = Number(parsed.left);
+      const right = Number(parsed.right);
+      return {
+        left: Number.isFinite(left)
+          ? Math.min(STUDIO_SIDE_MAX, Math.max(STUDIO_LEFT_MIN, Math.round(left)))
+          : STUDIO_LEFT_DEFAULT,
+        right: Number.isFinite(right)
+          ? Math.min(STUDIO_SIDE_MAX, Math.max(STUDIO_RIGHT_MIN, Math.round(right)))
+          : STUDIO_RIGHT_DEFAULT,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { left: STUDIO_LEFT_DEFAULT, right: STUDIO_RIGHT_DEFAULT };
+}
+
 export const StudioSection: React.FC<StudioSectionProps> = ({
   state,
   onSaveProgram,
@@ -155,6 +189,152 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ key: string; segmentId: string } | null>(null);
   const trimSessionRef = useRef<TrimSession | null>(null);
+
+  // === Paneles redimensionables (caja de herramientas / visor / inspector) ===
+  const initialPaneRef = useRef<{ left: number; right: number } | null>(null);
+  if (!initialPaneRef.current) initialPaneRef.current = loadStudioPaneWidths();
+  const [leftWidth, setLeftWidth] = useState(initialPaneRef.current.left);
+  const [rightWidth, setRightWidth] = useState(initialPaneRef.current.right);
+  const leftWidthRef = useRef(leftWidth);
+  leftWidthRef.current = leftWidth;
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
+  const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
+  const paneDragRef = useRef<{
+    side: 'left' | 'right';
+    startX: number;
+    startLeft: number;
+    startRight: number;
+    containerWidth: number;
+  } | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const [isDesktopPanes, setIsDesktopPanes] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const update = () => setIsDesktopPanes(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
+
+  // Si la ventana o el lateral cambian de ancho, encoge los paneles lo justo
+  // para no dejar el visor por debajo del mínimo.
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el) return;
+    const clamp = () => {
+      if (window.innerWidth < 1024) return;
+      const width = el.getBoundingClientRect().width;
+      if (width < 100) return;
+      const maxSides = width - STUDIO_SPLITTERS_TOTAL - STUDIO_CENTER_MIN;
+      let l = leftWidthRef.current;
+      let r = rightWidthRef.current;
+      if (l + r > maxSides) {
+        const excess = l + r - maxSides;
+        const cutR = Math.min(Math.max(0, excess), Math.max(0, r - STUDIO_RIGHT_MIN));
+        r -= cutR;
+        const cutL = Math.min(Math.max(0, excess - cutR), Math.max(0, l - STUDIO_LEFT_MIN));
+        l -= cutL;
+        if (l !== leftWidthRef.current) setLeftWidth(Math.round(l));
+        if (r !== rightWidthRef.current) setRightWidth(Math.round(r));
+      }
+    };
+    clamp();
+    const observer = new ResizeObserver(clamp);
+    observer.observe(el);
+    window.addEventListener('resize', clamp);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', clamp);
+    };
+  }, []);
+
+  const persistPaneWidths = (left: number, right: number) => {
+    try {
+      window.localStorage.setItem(
+        STUDIO_PANE_STORAGE_KEY,
+        JSON.stringify({ left: Math.round(left), right: Math.round(right) })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const beginPaneResize = (side: 'left' | 'right', event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const el = gridRef.current;
+    if (!el) return;
+    event.preventDefault();
+    event.stopPropagation();
+    paneDragRef.current = {
+      side,
+      startX: event.clientX,
+      startLeft: leftWidthRef.current,
+      startRight: rightWidthRef.current,
+      containerWidth: el.getBoundingClientRect().width,
+    };
+    setResizingPane(side);
+  };
+
+  useEffect(() => {
+    if (!resizingPane) return;
+    const move = (event: PointerEvent) => {
+      const drag = paneDragRef.current;
+      if (!drag) return;
+      const dx = event.clientX - drag.startX;
+      if (drag.side === 'left') {
+        const maxLeft = Math.min(
+          STUDIO_SIDE_MAX,
+          drag.containerWidth - STUDIO_SPLITTERS_TOTAL - drag.startRight - STUDIO_CENTER_MIN
+        );
+        const next = Math.max(
+          STUDIO_LEFT_MIN,
+          Math.min(Math.max(STUDIO_LEFT_MIN, maxLeft), drag.startLeft + dx)
+        );
+        setLeftWidth(Math.round(next));
+      } else {
+        const maxRight = Math.min(
+          STUDIO_SIDE_MAX,
+          drag.containerWidth - STUDIO_SPLITTERS_TOTAL - drag.startLeft - STUDIO_CENTER_MIN
+        );
+        const next = Math.max(
+          STUDIO_RIGHT_MIN,
+          Math.min(Math.max(STUDIO_RIGHT_MIN, maxRight), drag.startRight - dx)
+        );
+        setRightWidth(Math.round(next));
+      }
+    };
+    const up = () => {
+      paneDragRef.current = null;
+      setResizingPane(null);
+      persistPaneWidths(leftWidthRef.current, rightWidthRef.current);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    return () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+  }, [resizingPane]);
+
+  const resetPaneWidth = (side: 'left' | 'right') => {
+    if (side === 'left') {
+      setLeftWidth(STUDIO_LEFT_DEFAULT);
+      persistPaneWidths(STUDIO_LEFT_DEFAULT, rightWidthRef.current);
+    } else {
+      setRightWidth(STUDIO_RIGHT_DEFAULT);
+      persistPaneWidths(leftWidthRef.current, STUDIO_RIGHT_DEFAULT);
+    }
+  };
+
+  const gridStyle: React.CSSProperties = isDesktopPanes
+    ? { gridTemplateColumns: `${leftWidth}px 8px minmax(0, 1fr) 8px ${rightWidth}px` }
+    : {};
 
   const activeDoc = docs.find((doc) => doc.key === activeKey) ?? null;
   const activeProgram = activeDoc?.kind === 'program' ? programDrafts[activeDoc.id] ?? null : null;
@@ -744,7 +924,13 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-hidden lg:grid-cols-[228px_minmax(0,1fr)_268px] lg:grid-rows-[minmax(0,1fr)_300px] xl:grid-cols-[300px_minmax(0,1fr)_350px]">
+      <div
+        ref={gridRef}
+        style={gridStyle}
+        className={`grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-hidden lg:grid-rows-[minmax(0,1fr)_300px] lg:gap-x-0 lg:gap-y-2 ${
+          resizingPane ? 'select-none cursor-col-resize' : ''
+        }`}
+      >
         <div className="min-h-0 lg:col-start-1 lg:row-start-1">
           <StudioToolbox
             state={state}
@@ -763,7 +949,21 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
           />
         </div>
 
-        <div className="min-h-0 lg:col-start-2 lg:row-start-1">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Ajustar ancho de la caja de herramientas"
+          title="Arrastra para ajustar el ancho; doble clic para restablecer"
+          onPointerDown={(event) => beginPaneResize('left', event)}
+          onDoubleClick={() => resetPaneWidth('left')}
+          className={`hidden cursor-col-resize touch-none items-center justify-center lg:col-start-2 lg:row-start-1 lg:flex ${
+            resizingPane === 'left' ? 'bg-[#2F6FED]/25' : 'hover:bg-slate-200/70 dark:hover:bg-[#1B2433]'
+          }`}
+        >
+          <div className="h-12 w-1 rounded-full bg-slate-400/70 dark:bg-slate-600" />
+        </div>
+
+        <div className="min-h-0 lg:col-start-3 lg:row-start-1">
           <StudioViewer
             asset={playbackAsset}
             sourceTime={playback?.sourceTime}
@@ -779,7 +979,21 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
           />
         </div>
 
-        <div className="min-h-0 lg:col-start-3 lg:row-start-1">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Ajustar ancho del inspector"
+          title="Arrastra para ajustar el ancho; doble clic para restablecer"
+          onPointerDown={(event) => beginPaneResize('right', event)}
+          onDoubleClick={() => resetPaneWidth('right')}
+          className={`hidden cursor-col-resize touch-none items-center justify-center lg:col-start-4 lg:row-start-1 lg:flex ${
+            resizingPane === 'right' ? 'bg-[#2F6FED]/25' : 'hover:bg-slate-200/70 dark:hover:bg-[#1B2433]'
+          }`}
+        >
+          <div className="h-12 w-1 rounded-full bg-slate-400/70 dark:bg-slate-600" />
+        </div>
+
+        <div className="min-h-0 lg:col-start-5 lg:row-start-1">
           <StudioInspector
             state={state}
             activeDoc={activeDoc}
@@ -799,7 +1013,7 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
           />
         </div>
 
-        <div className="h-[300px] min-h-0 lg:col-span-3 lg:col-start-1 lg:row-start-2 lg:h-auto">
+        <div className="h-[300px] min-h-0 lg:col-span-5 lg:col-start-1 lg:row-start-2 lg:h-auto">
           {model ? (
             <StudioTimeline
               model={model}
