@@ -2817,6 +2817,14 @@ async function pushPoolsToAdModule(
     durationSec: avail.targetDurationSec,
     scteEventId: String(avail.scte35?.spliceEventId ?? ''),
     creativeIds: availOrderItems(avail).map((item) => item.id),
+    // La duración que usa el adserver para decidir debe ser la misma que la
+    // ventana de PUIG. Si un spot se recorta (p. ej. bumper 15 s → 13 s), el
+    // adserver debe conocer la nueva duración o lo deja fuera de la decisión y
+    // el player tapa el final de la pausa en negro.
+    items: availOrderItems(avail).map((item) => ({
+      id: item.id,
+      durationSec: item.durationSec,
+    })),
   }));
   try {
     const res = await fetch(url.toString(), {

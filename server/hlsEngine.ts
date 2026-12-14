@@ -2426,6 +2426,7 @@ export function buildLiveHlsManifest(params: {
         continue;
       }
 
+      const isNewItem = prevQueueId !== null && prevQueueId !== item.id;
       // Check if there is a prefetched external ad spot overriding this item.
       // La clave incluye el inicio de la pausa: el mismo evento puede repetirse
       // en otra franja y no debe reutilizar una decisión vieja.
@@ -2441,17 +2442,34 @@ export function buildLiveHlsManifest(params: {
             break;
           }
         }
+        // Solo una pausa con un único creativo puede sustituirse por la
+        // decisión externa. En una tanda de varios spots el feed base ya lleva
+        // sus spots programados; aplicar spots[0] al primer y al último ítem
+        // repetía el primer anuncio y dejaba al último con otro clip (o negro
+        // si la URL externa no era accesible).
+        let blockStart = itemIndex;
+        while (blockStart > 0 && adBlockIdx.has(blockStart - 1)) blockStart -= 1;
+        let blockEnd = itemIndex;
+        while (blockEnd + 1 < schedule.queue.length && adBlockIdx.has(blockEnd + 1)) blockEnd += 1;
+        let adCreativeCount = 0;
+        for (let k = blockStart; k <= blockEnd; k += 1) {
+          if (schedule.queue[k].itemType === 'ad_creative') adCreativeCount += 1;
+        }
         const cachedAd = externalAdCache.get(
           adDecisionCacheKey(item.gridSlotId, item.scte35.eventId, cueStart)
         );
-        if (cachedAd && cachedAd.spots.length > 0 && item.itemType === 'ad_creative') {
+        if (
+          cachedAd &&
+          cachedAd.spots.length > 0 &&
+          item.itemType === 'ad_creative' &&
+          adCreativeCount === 1
+        ) {
           const spot = cachedAd.spots[0];
           activeTitle = `${spot.title} [External Ad]`;
           externalUrl = spot.mediaUrl;
         }
       }
 
-      const isNewItem = prevQueueId !== null && prevQueueId !== item.id;
       // Entre dos ítems de la MISMA tanda (bumper → spot → slate, delimitada por
       // CUE-OUT/CUE-IN) no se marca discontinuidad: el PTS es continuo y cada
       // reset del reproductor se veía como un microcorte o un congelamiento al

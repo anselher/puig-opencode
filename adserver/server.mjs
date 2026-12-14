@@ -840,6 +840,21 @@ const server = http.createServer(async (req, res) => {
           // descartan ids que a?n no existen como creativo en el m?dulo.
           pool.creativeIds = item.creativeIds.map(String).filter((cid) => known.has(cid));
         }
+        if (Array.isArray(item.items)) {
+          // Mantiene las duraciones del modulo alineadas con la ventana Avail:
+          // un spot recortado en PUIG (bumper 15 -> 13 s) debe caber en la
+          // decision del adserver; si no, la pausa termina en negro.
+          for (const entry of item.items) {
+            const cid = String(entry.id || '').trim();
+            const dur = Number(entry.durationSec);
+            if (!cid || !Number.isFinite(dur) || dur < 0.04) continue;
+            const creative = state.creatives.find((c) => c.id === cid);
+            if (creative) {
+              creative.durationSec = Math.round(dur * 1000) / 1000;
+              creative.updatedAt = new Date().toISOString();
+            }
+          }
+        }
         pool.puigOrder = [...pool.creativeIds];
         pool.puigSyncedAt = new Date().toISOString();
         pool.puigChannel = String(body.channelSlug || '');
