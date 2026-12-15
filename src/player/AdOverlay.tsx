@@ -95,6 +95,7 @@ export function AdOverlay({
   showDuration = true,
   showTitle = true,
   showProgress = true,
+  showList = false,
   programVolume = 1,
   programMuted = false,
   onActiveChange,
@@ -116,6 +117,8 @@ export function AdOverlay({
   showDuration?: boolean;
   showTitle?: boolean;
   showProgress?: boolean;
+  /** Lista los ítems de la tanda y resalta el que está al aire. */
+  showList?: boolean;
   /** Volumen del programa para que los anuncios no entren a todo volumen. */
   programVolume?: number;
   /** Si el espectador silenció el programa, los anuncios también salen mudos. */
@@ -689,6 +692,39 @@ export function AdOverlay({
           ) : (
             debugLines.map((line, i) => <div key={i}>{line}</div>)
           )}
+        </div>
+      )}
+
+      {showList && (
+        <div className="pointer-events-none absolute bottom-10 left-3 z-20 max-h-[46vh] w-[min(78vw,340px)] overflow-y-auto rounded border border-white/10 bg-black/65 p-2">
+          <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.18em] text-white/40">
+            Tanda · {ads.length} {ads.length === 1 ? 'ítem' : 'ítems'}
+          </div>
+          <ol className="space-y-0.5">
+            {ads.map((spot, index) => {
+              const active = index === safeIndex;
+              const done = index < safeIndex;
+              return (
+                <li
+                  key={`${spot.spotId}:${index}`}
+                  className={[
+                    'flex items-baseline gap-2 font-mono text-[10px] leading-tight',
+                    active
+                      ? 'text-amber-300'
+                      : done
+                        ? 'text-white/30 line-through decoration-white/20'
+                        : 'text-white/65',
+                  ].join(' ')}
+                >
+                  <span className="w-3 shrink-0 text-right opacity-60">{index + 1}</span>
+                  <span className={`min-w-0 flex-1 truncate ${active ? 'font-bold' : ''}`}>
+                    {spot.title}
+                  </span>
+                  <span className="shrink-0 opacity-60">{Math.round(spotDuration(spot))}s</span>
+                </li>
+              );
+            })}
+          </ol>
         </div>
       )}
 

@@ -1736,6 +1736,7 @@ function seedInitialLab(): void {
     adOverlayShowDuration: true,
     adOverlayShowTitle: true,
     adOverlayShowProgress: true,
+    adOverlayShowList: false,
     continuityMode: 'feed',
     adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
@@ -2015,6 +2016,7 @@ export function onAirStateAt(
       adOverlayShowDuration: state.metadataConfig.adOverlayShowDuration !== false,
       adOverlayShowTitle: state.metadataConfig.adOverlayShowTitle !== false,
       adOverlayShowProgress: state.metadataConfig.adOverlayShowProgress !== false,
+      adOverlayShowList: state.metadataConfig.adOverlayShowList === true,
       continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
       continuity: null,
       transitions: [],
@@ -2184,6 +2186,7 @@ export function onAirStateAt(
     adOverlayShowDuration: state.metadataConfig.adOverlayShowDuration !== false,
     adOverlayShowTitle: state.metadataConfig.adOverlayShowTitle !== false,
     adOverlayShowProgress: state.metadataConfig.adOverlayShowProgress !== false,
+    adOverlayShowList: state.metadataConfig.adOverlayShowList === true,
     continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
     continuity,
     // Ventana amplia: el player puede ir varios segundos detrás del reloj del
@@ -2544,6 +2547,7 @@ export function getWorkspaceState(options?: {
     adOverlayShowDuration: true,
     adOverlayShowTitle: true,
     adOverlayShowProgress: true,
+    adOverlayShowList: false,
     continuityMode: 'feed',
     adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
@@ -2576,6 +2580,7 @@ export function getWorkspaceState(options?: {
     adOverlayShowDuration: rawMetadataConfig.adOverlayShowDuration !== false,
     adOverlayShowTitle: rawMetadataConfig.adOverlayShowTitle !== false,
     adOverlayShowProgress: rawMetadataConfig.adOverlayShowProgress !== false,
+    adOverlayShowList: rawMetadataConfig.adOverlayShowList === true,
     continuityMode: normalizeContinuityMode(rawMetadataConfig.continuityMode),
     adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(rawMetadataConfig.adBreakFadeDefaultMs),
     hlsSegmentDurationSec: rawMetadataConfig.hlsSegmentDurationSec || 4,
@@ -6263,6 +6268,9 @@ export function saveEngineSettings(payload: {
       adOverlayShowProgress:
         (payload.metadataConfig.adOverlayShowProgress ??
           state.metadataConfig.adOverlayShowProgress) !== false,
+      adOverlayShowList:
+        (payload.metadataConfig.adOverlayShowList ??
+          state.metadataConfig.adOverlayShowList) === true,
       continuityMode: normalizeContinuityMode(
         payload.metadataConfig.continuityMode ?? state.metadataConfig.continuityMode
       ),

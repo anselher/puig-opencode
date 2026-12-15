@@ -686,6 +686,8 @@ export interface OnAirState {
   adOverlayShowDuration?: boolean;
   adOverlayShowTitle?: boolean;
   adOverlayShowProgress?: boolean;
+  /** Lista todos los ítems de la tanda, con el que está al aire resaltado. */
+  adOverlayShowList?: boolean;
   /** Qué se muestra en un nodo de continuidad: feed, tarjeta de marca o cuenta atrás. */
   continuityMode?: ContinuityMode;
   updatedAt: string;
@@ -758,6 +760,8 @@ export interface MetadataConfig {
   adOverlayShowDuration?: boolean;
   adOverlayShowTitle?: boolean;
   adOverlayShowProgress?: boolean;
+  /** Muestra la tanda ítem por ítem, con el spot al aire resaltado. */
+  adOverlayShowList?: boolean;
   /** Qué mostrar en un nodo de continuidad sin tanda. */
   continuityMode?: ContinuityMode;
   /** Fundido a negro sugerido para tandas nuevas, en ms. `0` = sin fundido. */

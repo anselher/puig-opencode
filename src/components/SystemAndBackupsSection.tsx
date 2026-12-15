@@ -71,6 +71,7 @@ const AD_PLAYER_DEFAULTS: Pick<
   | 'adOverlayShowDuration'
   | 'adOverlayShowTitle'
   | 'adOverlayShowProgress'
+  | 'adOverlayShowList'
   | 'continuityMode'
   | 'adBreakFadeDefaultMs'
 > = {
@@ -82,6 +83,7 @@ const AD_PLAYER_DEFAULTS: Pick<
   adOverlayShowDuration: true,
   adOverlayShowTitle: true,
   adOverlayShowProgress: true,
+  adOverlayShowList: false,
   continuityMode: 'feed',
   adBreakFadeDefaultMs: 0,
 };
@@ -721,10 +723,22 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                       />
                       Barra de progreso e índice del spot
                     </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.adOverlayShowList === true}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, adOverlayShowList: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Mostrar cada ítem por separado
+                    </label>
                   </div>
                   <p className="text-[11px] text-slate-600 dark:text-slate-400">
                     Cada elemento del overlay de tanda se activa o desactiva por separado; se aplica al
-                    instante en el player al guardar.
+                    instante en el player al guardar. «Mostrar cada ítem por separado» lista todos los
+                    spots de la tanda (nombre y duración) y resalta el que está al aire.
                   </p>
                 </div>
 
