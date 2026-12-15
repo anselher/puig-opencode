@@ -126,7 +126,7 @@ export function PlayerApp() {
     void loadEpg(controller.signal);
     const onAirTimer = window.setInterval(() => void loadOnAir(), POLL_ONAIR_MS);
     const epgTimer = window.setInterval(() => void loadEpg(), POLL_EPG_MS);
-    const tick = window.setInterval(() => setNowTick(Date.now()), 250);
+    const tick = window.setInterval(() => setNowTick(Date.now()), 100);
     return () => {
       controller.abort();
       window.clearInterval(onAirTimer);
@@ -684,6 +684,8 @@ export function PlayerApp() {
                 recovery={onAir?.adRecovery ?? 'none'}
                 stallWatchdogSec={onAir?.adStallWatchdogSec ?? 0}
                 debug={onAir?.adDebug ?? false}
+                programVolume={volume}
+                programMuted={muted}
               />
             )}
 

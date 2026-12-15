@@ -91,6 +91,8 @@ export function AdOverlay({
   recovery = 'none',
   stallWatchdogSec = 0,
   debug = false,
+  programVolume = 1,
+  programMuted = false,
   onActiveChange,
 }: {
   ads: OnAirAdSpot[];
@@ -105,6 +107,10 @@ export function AdOverlay({
   stallWatchdogSec?: number;
   /** Fuerza el panel de diagnóstico (además de `?debug=ads`). */
   debug?: boolean;
+  /** Volumen del programa para que los anuncios no entren a todo volumen. */
+  programVolume?: number;
+  /** Si el espectador silenció el programa, los anuncios también salen mudos. */
+  programMuted?: boolean;
   onActiveChange?: (active: boolean) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -113,6 +119,12 @@ export function AdOverlay({
   const retryRef = useRef(0);
   const [muted, setMuted] = useState(false);
   const [needsSound, setNeedsSound] = useState(false);
+  const programVolumeRef = useRef(programVolume);
+  programVolumeRef.current = programVolume;
+  const programMutedRef = useRef(Boolean(programMuted));
+  programMutedRef.current = Boolean(programMuted);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
 
   const adsKey = ads.map((ad) => `${ad.spotId}:${ad.durationSec}`).join('|');
   const adsRef = useRef(ads);
@@ -244,8 +256,25 @@ export function AdOverlay({
     destroy();
     retryRef.current = 0;
     loadedSpotRef.current = `${safeIndex}:${ad.spotId}`;
-    video.muted = muted;
-    const startAt = (ad.inSec ?? 0) + (slot?.offsetSec ?? 0);
+    try {
+      video.volume = Math.max(0, Math.min(1, Number(programVolumeRef.current) || 0));
+    } catch {
+      // iOS Safari: volumen de solo lectura.
+    }
+    video.muted = Boolean(programMutedRef.current) || mutedRef.current;
+    // El creativo puede tardar en cargar: al tener metadata buscamos el offset
+    // real del reloj del feed, no el que había cuando arrancó la carga.
+    const seekToClockNow = () => {
+      const list = adsRef.current;
+      const nowSlot = locateAd(list, elapsedRef.current);
+      const offset =
+        nowSlot && nowSlot.index === safeIndex ? nowSlot.offsetSec : slot?.offsetSec ?? 0;
+      try {
+        video.currentTime = Math.max(0, (ad.inSec ?? 0) + offset);
+      } catch {
+        // ignore
+      }
+    };
     const push = (message: string) => pushDebugRef.current(`${ad.title}: ${message}`);
     const onWaiting = () => push('video waiting');
     const onStalled = () => push('video stalled');
@@ -287,11 +316,7 @@ export function AdOverlay({
           if (cancelled || !media) return;
           video.src = media;
           const onMeta = () => {
-            try {
-              video.currentTime = Math.max(0, startAt);
-            } catch {
-              // ignore
-            }
+            seekToClockNow();
             safePlay();
           };
           video.addEventListener('loadedmetadata', onMeta, { once: true });
@@ -311,11 +336,7 @@ export function AdOverlay({
       hls.loadSource(ad.mediaUrl);
       hls.attachMedia(video);
       const seekAndPlay = () => {
-        try {
-          video.currentTime = Math.max(0, startAt);
-        } catch {
-          // ignore
-        }
+        seekToClockNow();
         safePlay();
       };
       video.addEventListener('loadedmetadata', seekAndPlay, { once: true });
@@ -355,11 +376,7 @@ export function AdOverlay({
     } else {
       video.src = ad.mediaUrl;
       const onMeta = () => {
-        try {
-          video.currentTime = Math.max(0, startAt);
-        } catch {
-          // ignore
-        }
+        seekToClockNow();
         safePlay();
       };
       video.addEventListener('loadedmetadata', onMeta, { once: true });
@@ -371,6 +388,42 @@ export function AdOverlay({
     // misma tanda), no en cada tick del reloj.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [safeIndex, ad?.spotId, ad?.mediaUrl, ad?.kind, ad?.vastTagUrl]);
+
+  // Mantiene el volumen del anuncio igual al volumen del programa y respeta
+  // el silencio del espectador.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    try {
+      video.volume = Math.max(0, Math.min(1, Number(programVolume) || 0));
+    } catch {
+      // iOS Safari: volumen de solo lectura.
+    }
+    video.muted = Boolean(programMuted) || muted;
+  }, [programVolume, programMuted, muted, ad?.spotId]);
+
+  // En modo feed, si el creativo se atrasa por carga/buffer, se reajusta al
+  // offset real de la pausa para que termine completo y la línea amarilla
+  // llegue al final en vez de cortarse antes.
+  useEffect(() => {
+    if (clockMode !== 'feed' || !ad || !slot) return;
+    const id = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || video.seeking || video.ended || video.paused) return;
+      const list = adsRef.current;
+      const nowSlot = locateAd(list, elapsedRef.current);
+      if (!nowSlot || nowSlot.index !== safeIndex) return;
+      const target = Math.max(0, (ad.inSec ?? 0) + nowSlot.offsetSec);
+      if (Math.abs(video.currentTime - target) > 0.6) {
+        try {
+          video.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [clockMode, ad?.spotId, ad?.mediaUrl, ad?.inSec, safeIndex]);
 
   // Watchdog: si el video deja de avanzar estando al aire, se recarga el
   // creativo. Con recuperación `skip`, además pasa al siguiente spot.
@@ -586,7 +639,7 @@ export function AdOverlay({
       <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-6">
         <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/20">
           <div
-            className="h-full bg-amber-400 transition-[width] duration-500"
+            className="h-full bg-amber-400 transition-[width] duration-100"
             style={{
               width: `${Math.min(
                 100,
