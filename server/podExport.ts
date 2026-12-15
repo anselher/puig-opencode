@@ -53,7 +53,7 @@ export interface PodExportFragment {
   /** Nombre del fragmento cacheado (`<hash>.ts`). */
   file: string;
   durationSec: number;
-  /** Posición del fragmento dentro de la tanda exportada. */
+  /** Posición del fragmento dentro del spot exportado. */
   offsetSec: number;
   title: string;
   /** true = copia de flujo del segmento de la videoteca (sin recodificar). */
@@ -558,11 +558,11 @@ async function fragmentsForItem(
 
   const room = () =>
     maxContentSec > 0 ? round3(maxContentSec - deliveredSec) : Number.POSITIVE_INFINITY;
-  const pushFragment = (file: string, durationSec: number, offsetSec: number, copied: boolean) => {
+  const pushFragment = (file: string, durationSec: number, copied: boolean) => {
     fragments.push({
       file,
       durationSec: round3(durationSec),
-      offsetSec: round3(offsetSec),
+      offsetSec: deliveredSec,
       title: source.title,
       copied,
     });
@@ -582,7 +582,7 @@ async function fragmentsForItem(
       copied: false,
       metadata,
     });
-    pushFragment(`${hash}.ts`, useSec, 0, false);
+    pushFragment(`${hash}.ts`, useSec, false);
     return { fragments, deliveredSec };
   }
 
@@ -614,7 +614,7 @@ async function fragmentsForItem(
       copied: coversWhole,
       metadata,
     });
-    pushFragment(`${hash}.ts`, coversWhole ? declared : fragDur, fragStartOffset, coversWhole);
+    pushFragment(`${hash}.ts`, coversWhole ? declared : fragDur, coversWhole);
     if (fragDur < wantedDur - 0.001) break;
   }
 
