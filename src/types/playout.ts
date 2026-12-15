@@ -927,6 +927,8 @@ export interface AdPoolSyncItem {
   id: string;
   title: string;
   durationSec: number;
+  /** Punto de entrada del clip (recorte por la izquierda) en segundos. */
+  inSec?: number;
 }
 
 /** Comparación del orden del editor con el pool del módulo de publicidad. */

@@ -254,13 +254,24 @@ export function PlayerApp() {
   // termina, no hasta que el reloj del servidor la termina. Capturarla antes
   // permite montar el overlay exactamente en el corte, sin que se vea el slate
   // del feed durante el sondeo.
+  //
+  // El player va varios segundos detrás del reloj del servidor: cuando el
+  // servidor ya salió de la pausa (y anuncia la siguiente, sin anuncios), el
+  // video todavía está en la pausa anterior. Reemplazar la ventana ahí cortaba
+  // el último comercial (bumper) y dejaba el resto en negro hasta el corte.
+  const mediaNowRef = useRef(mediaNow);
+  mediaNowRef.current = mediaNow;
   useEffect(() => {
     const startMs = isoToMs(onAir?.break.startsAtIso);
     const endMs = isoToMs(onAir?.break.endsAtIso);
     if (startMs === null || endMs === null || endMs <= startMs) return;
     const incoming = onAir?.ads ?? [];
+    const nowMedia = mediaNowRef.current;
     setBreakWindow((prev) => {
       const sameWindow = prev !== null && Math.abs(prev.startMs - startMs) < 1500;
+      // Una ventana posterior no debe pisar la pausa que el video aún está
+      // reproduciendo (el servidor ya la dio por terminada).
+      if (prev && !sameWindow && nowMedia < prev.endMs) return prev;
       // La decisión publicitaria caduca: si ya teníamos spots para esta misma
       // pausa, no los borramos porque el estado llegue sin `ads`.
       const ads = incoming.length > 0 || !sameWindow ? incoming : prev!.ads;

@@ -1957,9 +1957,13 @@ export function onAirStateAt(
 ): OnAirState {
   const clock = getChannelClockParts(state.metadataConfig.channelTimezone, new Date(nowMs));
   const sec = clock.secOfDay;
+  // `secOfDay` viene truncado al segundo. Anclar los ISO a un instante exacto
+  // evita que `startsAtIso`/`transitions.atIso` se desplacen hasta 1 s en cada
+  // sondeo (y que el fundido `from_black` arranque tarde y dé un salto a negro).
+  const secExact = sec + (nowMs - Math.floor(nowMs / 1000) * 1000) / 1000;
   const queue = state.schedule.queue;
   const toIso = (secOfDay: number) =>
-    new Date(nowMs + (secOfDay - sec) * 1000).toISOString();
+    new Date(nowMs + (secOfDay - secExact) * 1000).toISOString();
 
   if (state.loop.active) {
     return {
@@ -2932,6 +2936,7 @@ function availOrderItems(avail: AdAvailTemplate): AdPoolSyncItem[] {
       id: String(item.id),
       title: item.title,
       durationSec: Number(item.durationSec) || 0,
+      inSec: Math.max(0, Number(item.inSec) || 0),
     }));
 }
 
@@ -2966,6 +2971,7 @@ async function pushPoolsToAdModule(
     items: availOrderItems(avail).map((item) => ({
       id: item.id,
       durationSec: item.durationSec,
+      inSec: item.inSec,
     })),
   }));
   try {

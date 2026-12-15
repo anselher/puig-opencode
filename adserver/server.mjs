@@ -868,6 +868,12 @@ const server = http.createServer(async (req, res) => {
             const creative = state.creatives.find((c) => c.id === cid);
             if (creative) {
               creative.durationSec = Math.round(dur * 1000) / 1000;
+              if (entry.inSec !== undefined) {
+                // El punto de entrada lo manda PUIG: un inSec viejo sumado a la
+                // duración real hacía que el clip se acabara antes de tiempo.
+                const inSec = Math.max(0, Number(entry.inSec) || 0);
+                creative.inSec = Math.round(inSec * 1000) / 1000;
+              }
               creative.updatedAt = new Date().toISOString();
             }
           }
