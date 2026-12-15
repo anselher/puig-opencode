@@ -452,6 +452,69 @@ export function recalculateAdPod(pod: AdPod, assets: MediaAsset[]): AdPod {
   };
 }
 
+/**
+ * Alinea las duraciones de todos los creativos de una tanda con la duración
+ * real del medio en la videoteca. Si la suma real supera el objetivo, amplía
+ * el objetivo para que la pausa no corte el último comercial. Es la misma
+ * regla para todas las tandas (existentes y nuevas).
+ */
+export function reconcileAdAvailMediaDurations(
+  avails: AdAvailTemplate[],
+  assets: MediaAsset[],
+  creatives: AdCreative[] = []
+): { avails: AdAvailTemplate[]; changed: boolean } {
+  const assetById = new Map(assets.map((asset) => [asset.id, asset]));
+  const creativeById = new Map(creatives.map((creative) => [creative.id, creative]));
+  let changed = false;
+  const next = avails.map((avail) => {
+    let itemChanged = false;
+    const items = (avail.items ?? []).map((item) => {
+      if (item.autoFiller) return item;
+      const assetId =
+        item.assetId || (item.creativeId ? creativeById.get(item.creativeId)?.assetId : undefined);
+      const asset = assetId ? assetById.get(assetId) : undefined;
+      if (!asset) return item;
+      const mediaDuration = Number(asset.durationSec) || 0;
+      if (mediaDuration <= 0) return item;
+      const inSec = Math.max(0, Number(item.inSec) || 0);
+      const fullDuration = Math.max(1, Math.round(mediaDuration));
+      const remaining = Math.max(1, Math.round(mediaDuration - Math.min(inSec, mediaDuration - 1)));
+      const desired = inSec > 0 ? remaining : fullDuration;
+      if (Math.abs((Number(item.durationSec) || 0) - desired) < 0.001) return item;
+      itemChanged = true;
+      return { ...item, durationSec: desired };
+    });
+    const contentSum =
+      Math.round(
+        items
+          .filter((item) => !item.autoFiller)
+          .reduce((sum, item) => sum + Math.max(0, Number(item.durationSec) || 0), 0) * 1000
+      ) / 1000;
+    const oldTarget = Math.max(1, Math.round(Number(avail.targetDurationSec) || 0));
+    const target = Math.max(oldTarget, Math.ceil(contentSum));
+    const actualContentSec = contentSum;
+    const slatePaddingSec = Math.round(Math.max(0, target - contentSum) * 1000) / 1000;
+    const overflowSec = Math.round(Math.max(0, contentSum - target) * 1000) / 1000;
+    const targetChanged = target !== avail.targetDurationSec;
+    const derivedChanged =
+      avail.actualContentSec !== actualContentSec ||
+      avail.slatePaddingSec !== slatePaddingSec ||
+      avail.overflowSec !== overflowSec;
+    if (!itemChanged && !targetChanged && !derivedChanged) return avail;
+    changed = true;
+    return {
+      ...avail,
+      targetDurationSec: target,
+      actualContentSec,
+      slatePaddingSec,
+      overflowSec,
+      items,
+      updatedAt: new Date().toISOString(),
+    };
+  });
+  return { avails: changed ? next : avails, changed };
+}
+
 export interface MissingExplicitPodRef {
   programId: string;
   programTitle: string;
@@ -624,6 +687,8 @@ export function compileLinearSchedule(params: {
         if (pod) {
           const podLimit = podInstanceLimitSec(item, pod);
           const podSpots = slicePodItemsForDuration(pod, podLimit);
+          const podEmittedSec =
+            roundSec(podSpots.reduce((sum, spot) => sum + spot.nominalSec, 0)) || pod.targetDurationSec;
           for (let pIdx = 0; pIdx < podSpots.length; pIdx++) {
             const { podItem, nominalSec } = podSpots[pIdx];
             const asset = assetMap.get(podItem.assetId) ?? assetMap.get(pod.fallbackAssetId);
@@ -675,7 +740,7 @@ export function compileLinearSchedule(params: {
                       // la pausa apuntando a un pool distinto.
                       eventId: String(pod.scte35.spliceEventId),
                       upid: pod.scte35.upid,
-                      availSec: pod.targetDurationSec,
+                      availSec: podEmittedSec,
                       poolId: pod.id,
                     }
                   : undefined,
@@ -816,6 +881,9 @@ export function compileLinearSchedule(params: {
               const pod = nodePod;
               const nodeLimit = nodePodLimitSec(nodeTanda, pod, node.durationSec);
               const podSpots = slicePodItemsForDuration(pod, nodeLimit);
+              const podEmittedSec =
+                roundSec(podSpots.reduce((sum, spot) => sum + spot.nominalSec, 0)) ||
+                pod.targetDurationSec;
               for (let pIdx = 0; pIdx < podSpots.length; pIdx++) {
                 const { podItem, nominalSec } = podSpots[pIdx];
                 const podAsset = assetMap.get(podItem.assetId);
@@ -854,7 +922,7 @@ export function compileLinearSchedule(params: {
                           // quedado con el evento de una versión anterior.
                           eventId: String(pod.scte35.spliceEventId),
                           upid: pod.scte35.upid,
-                          availSec: pod.targetDurationSec,
+                          availSec: podEmittedSec,
                         }
                       : undefined,
                   blockId: node.id,
@@ -2491,6 +2559,14 @@ export function getWorkspaceState(options?: {
   if (!fs.existsSync(asRunPath)) {
     asRunLog = lastDelivery.asRunLog ?? [];
     writeJson(asRunPath, asRunLog);
+  }
+
+  // Todas las tandas: duración de cada creativo = duración real del medio.
+  const reconciledAvails = reconcileAdAvailMediaDurations(avails, sources, creatives);
+  if (reconciledAvails.changed) {
+    avails = reconciledAvails.avails;
+    writeJson(availsPath, avails);
+    writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), avails);
   }
 
   // Keep pods synchronized cleanly with avails for Step 2 & Step 4 selectors
@@ -5358,12 +5434,15 @@ export function saveAdAvail(availInput: AdAvailTemplate): LabWorkspaceState {
   };
 
   const exists = state.avails.some((p) => p.id === asAvail.id);
-  const nextAvails = exists
+  let nextAvails = exists
     ? state.avails.map((p) => (p.id === asAvail.id ? asAvail : p))
     : [asAvail, ...state.avails];
+  // La regla de duraciones reales también aplica al guardar/crear una tanda.
+  nextAvails = reconcileAdAvailMediaDurations(nextAvails, state.sources, state.ad.creatives).avails;
+  const effectiveAvail = nextAvails.find((p) => p.id === asAvail.id) ?? asAvail;
 
   const nextPodsForRecalc: AdPod[] = state.ad.pods.map((pod) =>
-    pod.id === asAvail.id ? (asAvail as AdPod) : pod
+    pod.id === asAvail.id ? (effectiveAvail as AdPod) : pod
   );
 
   const nextPrograms = state.programs.map((prog) =>
@@ -5371,8 +5450,8 @@ export function saveAdAvail(availInput: AdAvailTemplate): LabWorkspaceState {
       {
         ...prog,
         items: prog.items.map((item) =>
-          item.itemType === 'ad_pod' && item.podId === asAvail.id
-            ? { ...item, title: asAvail.name, durationSec: asAvail.targetDurationSec }
+          item.itemType === 'ad_pod' && item.podId === effectiveAvail.id
+            ? { ...item, title: effectiveAvail.name, durationSec: effectiveAvail.targetDurationSec }
             : item
         ),
       },
@@ -5389,8 +5468,8 @@ export function saveAdAvail(availInput: AdAvailTemplate): LabWorkspaceState {
   const nextLastDelivery: LastDeliveryState = {
     ...state.ad.lastDelivery,
     lastUpdatedAt: new Date().toISOString(),
-    lastPodId: asAvail.id,
-    lastScteEventId: String(asAvail.scte35.spliceEventId),
+    lastPodId: effectiveAvail.id,
+    lastScteEventId: String(effectiveAvail.scte35.spliceEventId),
   };
 
   writeJson(resolveConfinedPath(LAB_DIR, 'avails.json'), nextAvails);

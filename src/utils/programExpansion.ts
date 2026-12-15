@@ -434,6 +434,8 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
       const groupTitle = eff.podOverride ? pod.name : node.note ?? pod.name ?? 'Nodo Tanda';
       const limit = nodePodLimitSec(eff, pod, node.durationSec);
       const spots = slicePodItemsForDuration(pod, limit);
+      const nodePodEmittedSec =
+        roundSec(spots.reduce((sum, spot) => sum + spot.nominalSec, 0)) || pod.targetDurationSec;
       for (let pIdx = 0; pIdx < spots.length; pIdx++) {
         const { podItem, nominalSec } = spots[pIdx];
         const podAsset = assetMap.get(podItem.assetId);
@@ -476,7 +478,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
                     ? String(pod.scte35.spliceEventId)
                     : node.scte35EventId ?? String(pod.scte35.spliceEventId),
                   upid: pod.scte35.upid,
-                  availSec: pod.targetDurationSec,
+                  availSec: nodePodEmittedSec,
                 }
               : undefined,
         };
@@ -690,6 +692,8 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
 
       const podLimit = podInstanceLimitSec(item, pod);
       const podSpots = slicePodItemsForDuration(pod, podLimit);
+      const podEmittedSec =
+        roundSec(podSpots.reduce((sum, spot) => sum + spot.nominalSec, 0)) || pod.targetDurationSec;
       for (let pIdx = 0; pIdx < podSpots.length; pIdx++) {
         const { podItem, nominalSec } = podSpots[pIdx];
         const asset = assetMap.get(podItem.assetId) ?? assetMap.get(pod.fallbackAssetId);
@@ -731,7 +735,7 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
                         ? String(pod.scte35.spliceEventId)
                         : item.scteEventId ?? String(pod.scte35.spliceEventId),
                   upid: pod.scte35.upid,
-                  availSec: pod.targetDurationSec,
+                  availSec: podEmittedSec,
                 }
               : undefined,
           trimmed: dur < podItem.durationSec - 0.0005,
