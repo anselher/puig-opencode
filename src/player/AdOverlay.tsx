@@ -389,6 +389,44 @@ export function AdOverlay({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [safeIndex, ad?.spotId, ad?.mediaUrl, ad?.kind, ad?.vastTagUrl]);
 
+  // Precarga el manifiesto y los primeros segmentos del siguiente creativo
+  // para que al cambiar de spot arranque sin retraso (y no pierda sus primeros
+  // segundos por carga).
+  const prefetchedMediaRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const next = ads[safeIndex + 1];
+    if (!next || next.kind === 'vast' || !next.mediaUrl) return;
+    const key = next.mediaUrl;
+    if (prefetchedMediaRef.current.has(key)) return;
+    prefetchedMediaRef.current.add(key);
+    void (async () => {
+      try {
+        const res = await fetch(next.mediaUrl, { cache: 'force-cache' });
+        if (!res.ok) return;
+        if (!isHls(next.mediaUrl)) {
+          await res.arrayBuffer().catch(() => {});
+          return;
+        }
+        const text = await res.text();
+        const urls = text
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && !line.startsWith('#'))
+          .slice(0, 4)
+          .map((line) => new URL(line, window.location.href).toString());
+        await Promise.all(
+          urls.map((url) =>
+            fetch(url, { cache: 'force-cache' })
+              .then((r) => r.arrayBuffer())
+              .catch(() => {})
+          )
+        );
+      } catch {
+        // La precarga es best-effort; el spot se cargará normalmente.
+      }
+    })();
+  }, [safeIndex, ads]);
+
   // Mantiene el volumen del anuncio igual al volumen del programa y respeta
   // el silencio del espectador.
   useEffect(() => {
@@ -513,9 +551,10 @@ export function AdOverlay({
         playerUrl: window.location.origin,
       }),
     }).catch(() => {});
-    // Un creativo que termina antes de su pauta no debe dejar el último frame
-    // clavado: se pasa al siguiente spot de inmediato.
-    skipRef.current();
+    // En modo `feed` el índice lo manda el reloj del feed: si el video termina
+    // unas décimas antes, se espera el corte exacto sin adelantar el siguiente
+    // spot (eso desincronizaba la barra y recortaba el último comercial).
+    if (clockMode !== 'feed') skipRef.current();
   };
 
   // Recupera el sonido cuando la pestaña vuelve al frente o el usuario toca.

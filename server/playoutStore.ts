@@ -458,6 +458,34 @@ export function recalculateAdPod(pod: AdPod, assets: MediaAsset[]): AdPod {
  * el objetivo para que la pausa no corte el último comercial. Es la misma
  * regla para todas las tandas (existentes y nuevas).
  */
+function assetMediaDurationSec(asset: MediaAsset): number {
+  const slugCandidates: string[] = [];
+  for (const raw of [asset.mediaUrl, asset.filePath, asset.externalMediaUrl, asset.hlsPlaylistUrl]) {
+    const value = String(raw || '').trim();
+    if (!value) continue;
+    try {
+      if (/^https?:\/\//i.test(value)) {
+        const first = new URL(value).pathname.split('/').filter(Boolean)[0];
+        if (first) slugCandidates.push(decodeURIComponent(first));
+      } else if (value.startsWith('/api/vod-hls/')) {
+        const first = value.slice('/api/vod-hls/'.length).split('?')[0].split('/').filter(Boolean)[0];
+        if (first) slugCandidates.push(decodeURIComponent(first));
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (asset.slug) slugCandidates.push(asset.slug);
+  for (const slug of Array.from(new Set(slugCandidates))) {
+    const parsed = parseVodHlsManifest(slug);
+    const endSec = parsed?.segments?.length
+      ? parsed.segments[parsed.segments.length - 1]?.endSec
+      : undefined;
+    if (Number.isFinite(endSec) && (endSec as number) > 0) return endSec as number;
+  }
+  return Number(asset.durationSec) || 0;
+}
+
 export function reconcileAdAvailMediaDurations(
   avails: AdAvailTemplate[],
   assets: MediaAsset[],
@@ -474,12 +502,13 @@ export function reconcileAdAvailMediaDurations(
         item.assetId || (item.creativeId ? creativeById.get(item.creativeId)?.assetId : undefined);
       const asset = assetId ? assetById.get(assetId) : undefined;
       if (!asset) return item;
-      const mediaDuration = Number(asset.durationSec) || 0;
+      // Duración real desde el manifiesto HLS de la videoteca/segmentado;
+      // si no existe manifiesto, cae a la duración registrada del activo.
+      const mediaDuration = assetMediaDurationSec(asset);
       if (mediaDuration <= 0) return item;
       const inSec = Math.max(0, Number(item.inSec) || 0);
-      const fullDuration = Math.max(1, Math.round(mediaDuration));
-      const remaining = Math.max(1, Math.round(mediaDuration - Math.min(inSec, mediaDuration - 1)));
-      const desired = inSec > 0 ? remaining : fullDuration;
+      const available = Math.max(0.04, mediaDuration - Math.min(inSec, mediaDuration));
+      const desired = Math.round(available * 1000) / 1000;
       if (Math.abs((Number(item.durationSec) || 0) - desired) < 0.001) return item;
       itemChanged = true;
       return { ...item, durationSec: desired };

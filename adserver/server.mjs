@@ -147,7 +147,10 @@ function pickPool(payload) {
 function decide(payload, options = {}) {
   const mutate = options.mutate !== false;
   const pool = pickPool(payload);
-  const requested = Math.max(1, Math.round(Number(payload.durationSec) || pool?.durationSec || 0));
+  const requested = Math.max(
+    0.04,
+    Math.round((Number(payload.durationSec) || pool?.durationSec || 0) * 1000) / 1000
+  );
   const ctx = {
     channelSlug: String(payload.channelSlug || ''),
     playerUrl: String(payload.playerUrl || ''),
@@ -228,14 +231,14 @@ function decide(payload, options = {}) {
     // repita por su cuenta. Si el ?ltimo creativo no cabe completo en el
     // objetivo elegido por el operador, se recorta al sobrante exacto.
     for (const cid of pool.creativeIds || []) {
-      if (remaining < 1) break;
+      if (remaining < 0.04) break;
       const c = eligibleCreatives.find((x) => x.id === cid);
       if (!c) continue;
       const dur = Number(c.durationSec) || 0;
       if (dur <= remaining + 0.01) {
         pushSpot(c);
-      } else if (remaining >= 1) {
-        pushSpot({ ...c, durationSec: remaining });
+      } else if (remaining >= 0.04) {
+        pushSpot({ ...c, durationSec: Math.round(remaining * 1000) / 1000 });
         break;
       }
     }
