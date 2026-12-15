@@ -67,6 +67,10 @@ const AD_PLAYER_DEFAULTS: Pick<
   | 'adRecovery'
   | 'adStallWatchdogSec'
   | 'adDebug'
+  | 'adOverlayShowBadge'
+  | 'adOverlayShowDuration'
+  | 'adOverlayShowTitle'
+  | 'adOverlayShowProgress'
   | 'continuityMode'
   | 'adBreakFadeDefaultMs'
 > = {
@@ -74,6 +78,10 @@ const AD_PLAYER_DEFAULTS: Pick<
   adRecovery: 'none',
   adStallWatchdogSec: 0,
   adDebug: false,
+  adOverlayShowBadge: true,
+  adOverlayShowDuration: true,
+  adOverlayShowTitle: true,
+  adOverlayShowProgress: true,
   continuityMode: 'feed',
   adBreakFadeDefaultMs: 0,
 };
@@ -662,6 +670,62 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                       </div>
                     </button>
                   </div>
+                </div>
+
+                <div className="space-y-1.5 border-t border-slate-200 dark:border-[#2B3342] pt-2">
+                  <div className="font-semibold text-slate-700 dark:text-slate-300">
+                    Información visible sobre la tanda
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.adOverlayShowBadge !== false}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, adOverlayShowBadge: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Pastilla amarilla «ANUNCIO»
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.adOverlayShowDuration !== false}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, adOverlayShowDuration: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Duración en segundos
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.adOverlayShowTitle !== false}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, adOverlayShowTitle: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Nombre editado del clip
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.adOverlayShowProgress !== false}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, adOverlayShowProgress: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Barra de progreso e índice del spot
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Cada elemento del overlay de tanda se activa o desactiva por separado; se aplica al
+                    instante en el player al guardar.
+                  </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 dark:border-[#2B3342] pt-2">

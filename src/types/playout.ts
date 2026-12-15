@@ -681,6 +681,11 @@ export interface OnAirState {
   adStallWatchdogSec?: number;
   /** Muestra el panel de diagnóstico de la tanda (también con `?debug=ads`). */
   adDebug?: boolean;
+  /** Elementos informativos visibles en el overlay de la tanda. */
+  adOverlayShowBadge?: boolean;
+  adOverlayShowDuration?: boolean;
+  adOverlayShowTitle?: boolean;
+  adOverlayShowProgress?: boolean;
   /** Qué se muestra en un nodo de continuidad: feed, tarjeta de marca o cuenta atrás. */
   continuityMode?: ContinuityMode;
   updatedAt: string;
@@ -748,6 +753,11 @@ export interface MetadataConfig {
   adStallWatchdogSec?: number;
   /** Diagnóstico visible de la tanda en el player. */
   adDebug?: boolean;
+  /** Mostrar/ocultar cada elemento del overlay de tanda en el player. */
+  adOverlayShowBadge?: boolean;
+  adOverlayShowDuration?: boolean;
+  adOverlayShowTitle?: boolean;
+  adOverlayShowProgress?: boolean;
   /** Qué mostrar en un nodo de continuidad sin tanda. */
   continuityMode?: ContinuityMode;
   /** Fundido a negro sugerido para tandas nuevas, en ms. `0` = sin fundido. */

@@ -695,6 +695,10 @@ export function PlayerApp() {
                 recovery={onAir?.adRecovery ?? 'none'}
                 stallWatchdogSec={onAir?.adStallWatchdogSec ?? 0}
                 debug={onAir?.adDebug ?? false}
+                showBadge={onAir?.adOverlayShowBadge !== false}
+                showDuration={onAir?.adOverlayShowDuration !== false}
+                showTitle={onAir?.adOverlayShowTitle !== false}
+                showProgress={onAir?.adOverlayShowProgress !== false}
                 programVolume={volume}
                 programMuted={muted}
               />

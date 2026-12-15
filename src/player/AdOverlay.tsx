@@ -91,6 +91,10 @@ export function AdOverlay({
   recovery = 'none',
   stallWatchdogSec = 0,
   debug = false,
+  showBadge = true,
+  showDuration = true,
+  showTitle = true,
+  showProgress = true,
   programVolume = 1,
   programMuted = false,
   onActiveChange,
@@ -107,6 +111,11 @@ export function AdOverlay({
   stallWatchdogSec?: number;
   /** Fuerza el panel de diagnóstico (además de `?debug=ads`). */
   debug?: boolean;
+  /** Elementos visibles del overlay de tanda (configurables en Ajustes). */
+  showBadge?: boolean;
+  showDuration?: boolean;
+  showTitle?: boolean;
+  showProgress?: boolean;
   /** Volumen del programa para que los anuncios no entren a todo volumen. */
   programVolume?: number;
   /** Si el espectador silenció el programa, los anuncios también salen mudos. */
@@ -611,22 +620,30 @@ export function AdOverlay({
         onEnded={onEnded}
       />
 
-      <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2">
-        <span className="rounded bg-amber-400 px-2 py-0.5 font-mono text-[10px] font-bold tracking-[0.18em] text-amber-950">
-          ANUNCIO
-        </span>
-        <span className="rounded border border-white/20 bg-black/50 px-2 py-0.5 font-mono text-[10px] text-white/80">
-          {Math.max(0, Math.ceil(displayedRemainingSec))}s
-        </span>
-        <span className="max-w-[50vw] truncate rounded border border-white/10 bg-black/50 px-2 py-0.5 text-[11px] text-white/70">
-          {ad.title}
-        </span>
-        {debugEnabled && (
-          <span className="rounded border border-emerald-400/40 bg-emerald-950/70 px-2 py-0.5 font-mono text-[10px] text-emerald-200">
-            {clockMode === 'spot' ? 'RELOJ PROPIO' : 'RELOJ FEED'} · {recovery}
-          </span>
-        )}
-      </div>
+      {(showBadge || showDuration || showTitle || debugEnabled) && (
+        <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2">
+          {showBadge && (
+            <span className="rounded bg-amber-400 px-2 py-0.5 font-mono text-[10px] font-bold tracking-[0.18em] text-amber-950">
+              ANUNCIO
+            </span>
+          )}
+          {showDuration && (
+            <span className="rounded border border-white/20 bg-black/50 px-2 py-0.5 font-mono text-[10px] text-white/80">
+              {Math.max(0, Math.ceil(displayedRemainingSec))}s
+            </span>
+          )}
+          {showTitle && (
+            <span className="max-w-[50vw] truncate rounded border border-white/10 bg-black/50 px-2 py-0.5 text-[11px] text-white/70">
+              {ad.title}
+            </span>
+          )}
+          {debugEnabled && (
+            <span className="rounded border border-emerald-400/40 bg-emerald-950/70 px-2 py-0.5 font-mono text-[10px] text-emerald-200">
+              {clockMode === 'spot' ? 'RELOJ PROPIO' : 'RELOJ FEED'} · {recovery}
+            </span>
+          )}
+        </div>
+      )}
 
       {needsSound && (
         <button
@@ -675,26 +692,28 @@ export function AdOverlay({
         </div>
       )}
 
-      <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-6">
-        <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/20">
-          <div
-            className="h-full bg-amber-400 transition-[width] duration-100"
-            style={{
-              width: `${Math.min(
-                100,
-                progressMode === 'per_break'
-                  ? ((clockMode === 'spot' ? prefixSec + slot.offsetSec : elapsedSec) /
-                      Math.max(0.04, adsTotalSec)) *
-                    100
-                  : (slot.offsetSec / spotDuration(ad)) * 100
-              )}%`,
-            }}
-          />
+      {showProgress && (
+        <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-6">
+          <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/20">
+            <div
+              className="h-full bg-amber-400 transition-[width] duration-100"
+              style={{
+                width: `${Math.min(
+                  100,
+                  progressMode === 'per_break'
+                    ? ((clockMode === 'spot' ? prefixSec + slot.offsetSec : elapsedSec) /
+                        Math.max(0.04, adsTotalSec)) *
+                      100
+                    : (slot.offsetSec / spotDuration(ad)) * 100
+                )}%`,
+              }}
+            />
+          </div>
+          <span className="font-mono text-[10px] text-white/60">
+            {safeIndex + 1}/{ads.length}
+          </span>
         </div>
-        <span className="font-mono text-[10px] text-white/60">
-          {safeIndex + 1}/{ads.length}
-        </span>
-      </div>
+      )}
     </div>
   );
 }

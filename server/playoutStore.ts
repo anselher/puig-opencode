@@ -502,16 +502,30 @@ export function reconcileAdAvailMediaDurations(
         item.assetId || (item.creativeId ? creativeById.get(item.creativeId)?.assetId : undefined);
       const asset = assetId ? assetById.get(assetId) : undefined;
       if (!asset) return item;
+      let nextItem = item;
+      let localChanged = false;
+      // El nombre visible debe ser el título editado en la videoteca, no el
+      // nombre original con que se importó el clip.
+      const editedTitle = String(asset.title || '').trim();
+      if (editedTitle && editedTitle !== item.title) {
+        nextItem = { ...nextItem, title: editedTitle };
+        localChanged = true;
+      }
       // Duración real desde el manifiesto HLS de la videoteca/segmentado;
       // si no existe manifiesto, cae a la duración registrada del activo.
       const mediaDuration = assetMediaDurationSec(asset);
-      if (mediaDuration <= 0) return item;
-      const inSec = Math.max(0, Number(item.inSec) || 0);
-      const available = Math.max(0.04, mediaDuration - Math.min(inSec, mediaDuration));
-      const desired = Math.round(available * 1000) / 1000;
-      if (Math.abs((Number(item.durationSec) || 0) - desired) < 0.001) return item;
+      if (mediaDuration > 0) {
+        const inSec = Math.max(0, Number(item.inSec) || 0);
+        const available = Math.max(0.04, mediaDuration - Math.min(inSec, mediaDuration));
+        const desired = Math.round(available * 1000) / 1000;
+        if (Math.abs((Number(nextItem.durationSec) || 0) - desired) >= 0.001) {
+          nextItem = { ...nextItem, durationSec: desired };
+          localChanged = true;
+        }
+      }
+      if (!localChanged) return item;
       itemChanged = true;
-      return { ...item, durationSec: desired };
+      return nextItem;
     });
     const contentSum =
       Math.round(
@@ -1718,6 +1732,10 @@ function seedInitialLab(): void {
     adRecovery: 'none',
     adStallWatchdogSec: 0,
     adDebug: false,
+    adOverlayShowBadge: true,
+    adOverlayShowDuration: true,
+    adOverlayShowTitle: true,
+    adOverlayShowProgress: true,
     continuityMode: 'feed',
     adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
@@ -1993,6 +2011,10 @@ export function onAirStateAt(
       adRecovery: normalizeAdRecovery(state.metadataConfig.adRecovery),
       adStallWatchdogSec: normalizeAdStallWatchdogSec(state.metadataConfig.adStallWatchdogSec),
       adDebug: state.metadataConfig.adDebug === true,
+      adOverlayShowBadge: state.metadataConfig.adOverlayShowBadge !== false,
+      adOverlayShowDuration: state.metadataConfig.adOverlayShowDuration !== false,
+      adOverlayShowTitle: state.metadataConfig.adOverlayShowTitle !== false,
+      adOverlayShowProgress: state.metadataConfig.adOverlayShowProgress !== false,
       continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
       continuity: null,
       transitions: [],
@@ -2095,9 +2117,18 @@ export function onAirStateAt(
     const cached =
       getCachedAdDecision(`${baseKey}${suffix}`) ?? getCachedAdDecision(baseKey);
     if (cached && Math.abs(cached.breakStartSecOfDay - breakStart) < 1.5) {
+      const editedTitleByItemId = new Map<string, string>();
+      const assetTitleById = new Map(state.sources.map((asset) => [asset.id, asset.title]));
+      for (const pod of [...(state.avails ?? []), ...state.ad.pods]) {
+        for (const item of pod.items ?? []) {
+          const edited = item.assetId ? assetTitleById.get(item.assetId) : undefined;
+          const title = String(edited || item.title || '').trim();
+          if (title) editedTitleByItemId.set(item.id, title);
+        }
+      }
       ads = cached.spots.map((spot) => ({
         spotId: spot.spotId,
-        title: spot.title,
+        title: editedTitleByItemId.get(spot.spotId) ?? spot.title,
         mediaUrl: /^https?:\/\//i.test(spot.mediaUrl)
           ? `/api/ads/media?src=${encodeURIComponent(spot.mediaUrl)}`
           : spot.mediaUrl,
@@ -2149,6 +2180,10 @@ export function onAirStateAt(
     adRecovery: normalizeAdRecovery(state.metadataConfig.adRecovery),
     adStallWatchdogSec: normalizeAdStallWatchdogSec(state.metadataConfig.adStallWatchdogSec),
     adDebug: state.metadataConfig.adDebug === true,
+    adOverlayShowBadge: state.metadataConfig.adOverlayShowBadge !== false,
+    adOverlayShowDuration: state.metadataConfig.adOverlayShowDuration !== false,
+    adOverlayShowTitle: state.metadataConfig.adOverlayShowTitle !== false,
+    adOverlayShowProgress: state.metadataConfig.adOverlayShowProgress !== false,
     continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
     continuity,
     // Ventana amplia: el player puede ir varios segundos detrás del reloj del
@@ -2505,6 +2540,10 @@ export function getWorkspaceState(options?: {
     adRecovery: 'none',
     adStallWatchdogSec: 0,
     adDebug: false,
+    adOverlayShowBadge: true,
+    adOverlayShowDuration: true,
+    adOverlayShowTitle: true,
+    adOverlayShowProgress: true,
     continuityMode: 'feed',
     adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
@@ -2533,6 +2572,10 @@ export function getWorkspaceState(options?: {
     adRecovery: normalizeAdRecovery(rawMetadataConfig.adRecovery),
     adStallWatchdogSec: normalizeAdStallWatchdogSec(rawMetadataConfig.adStallWatchdogSec),
     adDebug: rawMetadataConfig.adDebug === true,
+    adOverlayShowBadge: rawMetadataConfig.adOverlayShowBadge !== false,
+    adOverlayShowDuration: rawMetadataConfig.adOverlayShowDuration !== false,
+    adOverlayShowTitle: rawMetadataConfig.adOverlayShowTitle !== false,
+    adOverlayShowProgress: rawMetadataConfig.adOverlayShowProgress !== false,
     continuityMode: normalizeContinuityMode(rawMetadataConfig.continuityMode),
     adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(rawMetadataConfig.adBreakFadeDefaultMs),
     hlsSegmentDurationSec: rawMetadataConfig.hlsSegmentDurationSec || 4,
@@ -2970,6 +3013,7 @@ async function pushPoolsToAdModule(
     // el player tapa el final de la pausa en negro.
     items: availOrderItems(avail).map((item) => ({
       id: item.id,
+      title: item.title,
       durationSec: item.durationSec,
       inSec: item.inSec,
     })),
@@ -5038,12 +5082,29 @@ export function renameAndUpdateAssetWithoutBreakingLinks(input: {
       {
         ...pod,
         items: pod.items.map((pi) =>
-          pi.assetId === input.assetId && !pi.autoFiller ? { ...pi, title: nextTitle, durationSec: nextDuration } : pi
+          pi.assetId === input.assetId && !pi.autoFiller
+            ? { ...pi, title: nextTitle, durationSec: nextDuration }
+            : pi
         ),
       },
       nextSources
     )
   );
+  const nextAvails = (state.avails ?? []).map((avail) => {
+    const base = avail as unknown as AdPod;
+    const recalculated = recalculateAdPod(
+      {
+        ...base,
+        items: base.items.map((pi) =>
+          pi.assetId === input.assetId && !pi.autoFiller
+            ? { ...pi, title: nextTitle, durationSec: nextDuration }
+            : pi
+        ),
+      },
+      nextSources
+    );
+    return recalculated as unknown as AdAvailTemplate;
+  });
 
   const nextLoop: LoopConfig = {
     ...state.loop,
@@ -5057,6 +5118,7 @@ export function renameAndUpdateAssetWithoutBreakingLinks(input: {
   writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
   writeJson(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), nextCreatives);
   writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), nextPods);
+  writeJson(resolveConfinedPath(LAB_DIR, 'avails.json'), nextAvails);
   writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), nextLoop);
 
   syncVodSidecar(updatedAsset, state.cues[updatedAsset.id], state.vodMetaOverrides[updatedAsset.id]);
@@ -6189,6 +6251,18 @@ export function saveEngineSettings(payload: {
       ),
       adDebug:
         (payload.metadataConfig.adDebug ?? state.metadataConfig.adDebug) === true,
+      adOverlayShowBadge:
+        (payload.metadataConfig.adOverlayShowBadge ??
+          state.metadataConfig.adOverlayShowBadge) !== false,
+      adOverlayShowDuration:
+        (payload.metadataConfig.adOverlayShowDuration ??
+          state.metadataConfig.adOverlayShowDuration) !== false,
+      adOverlayShowTitle:
+        (payload.metadataConfig.adOverlayShowTitle ??
+          state.metadataConfig.adOverlayShowTitle) !== false,
+      adOverlayShowProgress:
+        (payload.metadataConfig.adOverlayShowProgress ??
+          state.metadataConfig.adOverlayShowProgress) !== false,
       continuityMode: normalizeContinuityMode(
         payload.metadataConfig.continuityMode ?? state.metadataConfig.continuityMode
       ),

@@ -868,6 +868,11 @@ const server = http.createServer(async (req, res) => {
             const creative = state.creatives.find((c) => c.id === cid);
             if (creative) {
               creative.durationSec = Math.round(dur * 1000) / 1000;
+              if (entry.title !== undefined && String(entry.title).trim()) {
+                // El título editado en la videoteca viaja con el clip y manda
+                // sobre el nombre original que quedó al importar el creativo.
+                creative.title = String(entry.title).trim();
+              }
               if (entry.inSec !== undefined) {
                 // El punto de entrada lo manda PUIG: un inSec viejo sumado a la
                 // duración real hacía que el clip se acabara antes de tiempo.
