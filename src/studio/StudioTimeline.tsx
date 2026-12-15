@@ -25,6 +25,15 @@ const RULER_H = 26;
 const MARKERS_H = 22;
 const HEADER_W = 156;
 
+const isFadeInterruptBlock = (block: StudioBlock) =>
+  block.kind === 'pod' || block.kind === 'slate' || block.kind === 'bumper';
+
+interface EdgeFadeVisual {
+  ms: number;
+  sourceBlock: StudioBlock;
+  side: 'before' | 'after';
+}
+
 export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   model,
   playheadSec,
@@ -211,6 +220,76 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
     }
     return { step, major, minor };
   }, [model.durationSec, pxPerSec]);
+
+  // Fundidos calculados sobre los clips/segmentos vecinos, no sobre la tanda/slate:
+  // el borde derecho del contenido anterior y el borde izquierdo del siguiente.
+  const blockEdgeFades = useMemo(() => {
+    const out = new Map<string, { left?: EdgeFadeVisual; right?: EdgeFadeVisual }>();
+    const process = (blocks: StudioBlock[]) => {
+      const sorted = [...blocks].sort((a, b) => a.startSec - b.startSec);
+      const fadeOf = (block: StudioBlock): number =>
+        block.fadeMs && block.fadeMs > 0 ? block.fadeMs : 0;
+      let i = 0;
+      while (i < sorted.length) {
+        const first = sorted[i];
+        if (!first || !isFadeInterruptBlock(first)) {
+          i += 1;
+          continue;
+        }
+        let j = i;
+        let maxFade: number = fadeOf(first);
+        while (j + 1 < sorted.length) {
+          const cur = sorted[j] ?? first;
+          const next = sorted[j + 1];
+          if (!next || !isFadeInterruptBlock(next)) break;
+          if (next.startSec > cur.startSec + cur.durationSec + 0.05) break;
+          j += 1;
+          maxFade = Math.max(maxFade, fadeOf(next));
+        }
+        if (maxFade > 0) {
+          const groupStart = first.startSec;
+          const groupEndBlock = sorted[j] ?? first;
+          const groupEnd = groupEndBlock.startSec + groupEndBlock.durationSec;
+          const sourceBlock =
+            sorted.slice(i, j + 1).find((block) => (block.fadeMs ?? 0) === maxFade) ?? first;
+          const before = [...sorted.slice(0, i)]
+            .reverse()
+            .find(
+              (block) =>
+                !isFadeInterruptBlock(block) &&
+                Math.abs(block.startSec + block.durationSec - groupStart) <= 0.05
+            );
+          if (before) {
+            const cur = out.get(before.id) ?? {};
+            cur.right = { ms: maxFade, sourceBlock, side: 'before' };
+            out.set(before.id, cur);
+          }
+          const after = sorted
+            .slice(j + 1)
+            .find(
+              (block) =>
+                !isFadeInterruptBlock(block) &&
+                Math.abs(block.startSec - groupEnd) <= 0.05
+            );
+          if (after) {
+            const cur = out.get(after.id) ?? {};
+            cur.left = { ms: maxFade, sourceBlock, side: 'after' };
+            out.set(after.id, cur);
+          }
+        }
+        i = j + 1;
+      }
+    };
+    process(
+      model.tracks
+        .filter((track) => track.kind === 'content' || track.kind === 'breaks')
+        .flatMap((track) => track.blocks)
+    );
+    for (const track of model.tracks) {
+      if (track.kind === 'nested') process(track.blocks);
+    }
+    return out;
+  }, [model]);
 
   const playheadX = playheadSec * pxPerSec;
 
@@ -406,11 +485,39 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                     const left = block.startSec * pxPerSec;
                     const width = Math.max(3, block.durationSec * pxPerSec);
                     const selected = selectedBlockId === block.id;
-                    const fadeMs = block.fadeMs && block.fadeMs > 0 ? block.fadeMs : 0;
-                    const edgeFadeWidth =
-                      fadeMs > 0
-                        ? Math.min(width * 0.35, Math.max(7, (fadeMs / 1000) * pxPerSec))
-                        : 0;
+                    const edgeFades = blockEdgeFades.get(block.id);
+                    const leftFade = edgeFades?.left;
+                    const rightFade = edgeFades?.right;
+                    const fadeWidth = (ms: number) =>
+                      Math.min(width * 0.35, Math.max(7, (ms / 1000) * pxPerSec));
+                    const fadeChip = (
+                      info: EdgeFadeVisual,
+                      labelWidthMin: number
+                    ) => {
+                      const when = info.side === 'before' ? 'antes de' : 'después de';
+                      return (
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          title={`Fundido a negro ${when} «${info.sourceBlock.title}» · ${(info.ms / 1000).toFixed(2)}s · clic para editar en la tanda`}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onSelectBlock(info.sourceBlock);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              onSelectBlock(info.sourceBlock);
+                            }
+                          }}
+                          className="relative z-[3] shrink-0 cursor-pointer rounded bg-black/75 px-0.5 font-mono text-[8px] font-bold text-amber-200 hover:bg-black"
+                        >
+                          {labelWidthMin >= 62 ? `◐ ${(info.ms / 1000).toFixed(2)}s` : '◐'}
+                        </span>
+                      );
+                    };
                     const base =
                       block.kind === 'pod'
                         ? 'bg-amber-600/90 border-amber-300 text-slate-950'
@@ -425,7 +532,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                       <div
                         key={block.id}
                         role="button"
-                        title={`${block.title}${block.subtitle ? ` · ${block.subtitle}` : ''} · ${formatSecCompact(block.durationSec)}${fadeMs > 0 ? ` · fundido a negro ${(fadeMs / 1000).toFixed(2)}s por punta` : ''}`}
+                        title={`${block.title}${block.subtitle ? ` · ${block.subtitle}` : ''} · ${formatSecCompact(block.durationSec)}${leftFade ? ` · fundido a negro ${(leftFade.ms / 1000).toFixed(2)}s después de la interrupción` : ''}${rightFade ? ` · fundido a negro ${(rightFade.ms / 1000).toFixed(2)}s antes de la interrupción` : ''}`}
                         onPointerDown={(event) => event.stopPropagation()}
                         onClick={(event) => {
                           event.stopPropagation();
@@ -440,6 +547,25 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                         }`}
                         style={{ left, width }}
                       >
+                        {leftFade && (
+                          <div
+                            className="pointer-events-none absolute inset-y-0 left-0 z-0"
+                            style={{
+                              width: fadeWidth(leftFade.ms),
+                              background: 'linear-gradient(to right, rgba(0,0,0,0.88), rgba(0,0,0,0))',
+                            }}
+                          />
+                        )}
+                        {rightFade && (
+                          <div
+                            className="pointer-events-none absolute inset-y-0 right-0 z-0"
+                            style={{
+                              width: fadeWidth(rightFade.ms),
+                              background: 'linear-gradient(to left, rgba(0,0,0,0.88), rgba(0,0,0,0))',
+                            }}
+                          />
+                        )}
+                        {leftFade && fadeChip(leftFade, width)}
                         {block.trimmable && (
                           <div
                             title="Arrastra para recortar; estira para recuperar material"
@@ -449,38 +575,12 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                             }`}
                           />
                         )}
-                        {edgeFadeWidth > 0 && (
-                          <>
-                            <div
-                              className="pointer-events-none absolute inset-y-0 left-0 z-0"
-                              style={{
-                                width: edgeFadeWidth,
-                                background: 'linear-gradient(to right, rgba(0,0,0,0.88), rgba(0,0,0,0))',
-                              }}
-                            />
-                            <div
-                              className="pointer-events-none absolute inset-y-0 right-0 z-0"
-                              style={{
-                                width: edgeFadeWidth,
-                                background: 'linear-gradient(to left, rgba(0,0,0,0.88), rgba(0,0,0,0))',
-                              }}
-                            />
-                          </>
-                        )}
                         {block.kind === 'content' || block.kind === 'clip' ? (
                           <Film className="h-2.5 w-2.5 shrink-0 opacity-75" />
                         ) : block.kind === 'pod' ? (
                           <span className="relative z-[2] shrink-0 font-mono text-[9px] font-bold">AD</span>
                         ) : null}
                         {block.nested && <Layers className="relative z-[2] h-2.5 w-2.5 shrink-0 opacity-75" />}
-                        {fadeMs > 0 && (
-                          <span
-                            className="relative z-[2] shrink-0 rounded bg-black/70 px-0.5 font-mono text-[8px] font-bold text-amber-200"
-                            title={`Fundido a negro ${(fadeMs / 1000).toFixed(2)}s por punta`}
-                          >
-                            {width >= 62 ? `◐ ${(fadeMs / 1000).toFixed(2)}s` : '◐'}
-                          </span>
-                        )}
                         <span className="relative z-[2] min-w-0 flex-1 truncate">{block.title}</span>
                         {width > 74 && (
                           <span className="relative z-[2] shrink-0 font-mono text-[9px] opacity-80">
@@ -492,6 +592,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                             {block.badges[0]}
                           </span>
                         )}
+                        {rightFade && fadeChip(rightFade, width)}
                         {block.trimmable && (
                           <div
                             title="Arrastra para recortar; estira para recuperar material"

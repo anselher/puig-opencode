@@ -149,8 +149,8 @@ export interface CueNode {
   enabledByDefault?: boolean;
   /**
    * Fundido a negro (dip to black) alrededor de esta interrupción, en ms de
-   * rampa: ese tiempo para llegar a negro antes del corte y el mismo para
-   * recuperar imagen después. El material no se atenúa, entra y sale en negro.
+   * rampa: el clip anterior llega a negro antes del corte y el clip siguiente
+   * recupera imagen desde negro después. La tanda/slate en sí no se funde.
    * 0/undefined = corte duro. Se emite una sola vez por grupo contiguo: dos
    * bloques pegados comparten una entrada y una salida, nunca un dip en medio.
    */
@@ -217,11 +217,11 @@ export interface ProgramSlotItem {
   instanceTrimStartSec?: number;
   instanceTrimEndSec?: number;
   /**
-   * Fundido a negro (dip to black) en las puntas de este bloque, en ms de
-   * rampa (tiempo para llegar a negro y el mismo para recuperar imagen).
-   * Si dos bloques de interrupción quedan pegados (p. ej. tanda SCTE ON seguida
-   * de imagen de planta SCTE OFF) forman un solo grupo: una entrada y una
-   * salida, sin dip entre ellos.
+   * Fundido a negro (dip to black) antes y después de este bloque de
+   * interrupción, en ms de rampa. El efecto se aplica a los clips/segmentos
+   * vecinos (el anterior sale a negro, el siguiente entra desde negro), no al
+   * contenido de la tanda o slate. Si dos bloques de interrupción quedan
+   * pegados forman un solo grupo: una entrada y una salida, sin dip entre ellos.
    */
   fadeMs?: number;
   /** Per-appearance node on/off overrides. key = CueNode.id; false = disabled for this program occurrence. */

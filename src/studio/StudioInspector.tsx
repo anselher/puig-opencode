@@ -545,9 +545,9 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
                         ))}
                       </select>
                       <div className="text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
-                        El dip se pega a las puntas de este bloque y de su grupo contiguo de interrupciones:
-                        una salida a negro antes del corte y una entrada desde negro después. Si dos bloques
-                        quedan pegados, comparten el fundido sin dip intermedio.
+                        El fundido se aplica a los clips/segmentos vecinos: el anterior sale a negro antes del
+                        corte y el siguiente entra desde negro después. La tanda/slate no se funde. Si dos
+                        bloques quedan pegados, comparten el fundido sin dip intermedio.
                       </div>
                     </div>
                   )}

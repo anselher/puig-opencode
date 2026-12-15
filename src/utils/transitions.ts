@@ -68,9 +68,10 @@ export function buildInterruptClusters(queue: PlayoutQueueItem[]): InterruptClus
 }
 
 /**
- * Convierte grupos de interrupción en rampas de fundido. Cada borde del grupo
- * es un dip completo: una rampa de salida que termina en el corte y una de
- * entrada que empieza en el corte. Se omite el borde que coincide con el
+ * Convierte grupos de interrupción en rampas de fundido sobre el CONTENIDO.
+ * El fundido no se aplica dentro de la tanda/slate: el clip anterior sale a
+ * negro antes del corte (to_black) y el clip siguiente entra desde negro
+ * después del corte (from_black). Se omite el borde que coincide con el
  * principio o el final de la cola (no hay contenido al otro lado).
  *
  * Nunca se emite un dip en el empalme entre dos bloques del mismo grupo: eso es
@@ -90,14 +91,23 @@ export function transitionsFromClusters(
   const transitions: PlayoutTransition[] = [];
   for (const cluster of clusters) {
     if (cluster.fadeMs <= 0) continue;
-    for (const edge of ['start', 'end'] as const) {
-      if (edge === 'start' && clusterAtHead(cluster)) continue;
-      if (edge === 'end' && clusterAtTail(cluster)) continue;
-      const atSecOfDay = edge === 'start' ? cluster.startSecOfDay : cluster.endSecOfDay;
-      transitions.push(
-        { atSecOfDay, fadeMs: cluster.fadeMs, dir: 'to_black', blockIds: [...cluster.blockIds] },
-        { atSecOfDay, fadeMs: cluster.fadeMs, dir: 'from_black', blockIds: [...cluster.blockIds] }
-      );
+    // Clip que entra a la tanda/slate: se va a negro antes del corte.
+    if (!clusterAtHead(cluster)) {
+      transitions.push({
+        atSecOfDay: cluster.startSecOfDay,
+        fadeMs: cluster.fadeMs,
+        dir: 'to_black',
+        blockIds: [...cluster.blockIds],
+      });
+    }
+    // Clip que sale de la tanda/slate: aparece desde negro después del corte.
+    if (!clusterAtTail(cluster)) {
+      transitions.push({
+        atSecOfDay: cluster.endSecOfDay,
+        fadeMs: cluster.fadeMs,
+        dir: 'from_black',
+        blockIds: [...cluster.blockIds],
+      });
     }
   }
   return transitions.sort((a, b) => a.atSecOfDay - b.atSecOfDay || (a.dir === 'to_black' ? -1 : 1));
