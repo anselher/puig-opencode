@@ -45,6 +45,7 @@ import { isAdBreakNode } from '../utils/cueNodes';
 import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 import { getChannelClockParts } from '../utils/channelClock';
 import { programGridUsages } from '../utils/gridUsage';
+import { useServerDraft } from '../utils/useServerDraft';
 import {
   findClipStretchLimit,
   findProgramSegmentOverlaps,
@@ -2042,8 +2043,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   // === CONECTOR AD-SERVER EXTERNO & TRIGGERS (Screen 09) ===
   const [mgrTab, setMgrTab] = useState<'connector' | 'avails' | 'triggers' | 'legacy'>('connector');
   const [mgrSearch, setMgrSearch] = useState('');
-  const [draftConnector, setDraftConnector] = useState<ExternalAdConnectorConfig>(state.adConnector);
-  const [draftTriggers, setDraftTriggers] = useState<ScteTriggerRule[]>(
+  // Borradores con guarda: el refresco del workspace no pisa lo que el
+  // operador está editando (conector y reglas SCTE-35).
+  const [draftConnector, setDraftConnector] = useServerDraft<ExternalAdConnectorConfig>(
+    state.adConnector
+  );
+  const [draftTriggers, setDraftTriggers] = useServerDraft<ScteTriggerRule[]>(
     state.scteTriggers.length > 0 ? state.scteTriggers : state.ad.triggers
   );
   const [selectedTriggerId, setSelectedTriggerId] = useState<string>(
@@ -2056,12 +2061,10 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   const [testDecisionResult, setTestDecisionResult] = useState<ExternalAdDecisionResult | null>(null);
 
   useEffect(() => {
-    setDraftConnector(state.adConnector);
-    setDraftTriggers(state.scteTriggers.length > 0 ? state.scteTriggers : state.ad.triggers);
     if (!testAvailId && (state.avails[0]?.id || state.ad.pods[0]?.id)) {
       setTestAvailId(state.avails[0]?.id ?? state.ad.pods[0]?.id ?? '');
     }
-  }, [state.adConnector, state.scteTriggers, state.ad.triggers, state.avails]);
+  }, [state.avails, state.ad.pods, testAvailId]);
 
   const createNewPod = () => {
     const newPod: AdPod = {

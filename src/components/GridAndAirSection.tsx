@@ -28,6 +28,7 @@ import type {
   SlateInfo,
 } from '../types/playout';
 import { getChannelClockParts } from '../utils/channelClock';
+import { useServerDraft } from '../utils/useServerDraft';
 import { formatDuration } from '../utils/formatters';
 import { BroadcastThumbnail } from './BroadcastThumbnail';
 import { ProgramMonitorModal } from './ProgramMonitorModal';
@@ -645,14 +646,11 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   ]);
 
   // === CONTINGENCY ===
-  const [draftLoop, setDraftLoop] = useState<LoopConfig>(state.loop);
-  const [draftSlate, setDraftSlate] = useState<SlateInfo>(state.slateInfo);
+  // La contingencia (loop y slate) también es un borrador: el refresco
+  // periódico del workspace no debe deshacer cambios sin guardar.
+  const [draftLoop, setDraftLoop] = useServerDraft<LoopConfig>(state.loop);
+  const [draftSlate, setDraftSlate] = useServerDraft<SlateInfo>(state.slateInfo);
   const [loopPickAssetId, setLoopPickAssetId] = useState(state.sources[0]?.id ?? '');
-
-  useEffect(() => {
-    setDraftLoop(state.loop);
-    setDraftSlate(state.slateInfo);
-  }, [state.loop, state.slateInfo]);
 
   const windowEndMin = Math.min(1440, windowStartMin + windowDurationMin);
   const activeSpanMin = Math.max(30, windowEndMin - windowStartMin);

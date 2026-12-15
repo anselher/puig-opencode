@@ -26,6 +26,7 @@ import {
   getChannelClockParts,
 } from '../utils/channelClock';
 import { formatBytes } from '../utils/formatters';
+import { useServerDraft } from '../utils/useServerDraft';
 import { playoutApi } from '../api/playoutClient';
 
 interface SystemAndBackupsSectionProps {
@@ -101,10 +102,12 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
   onReadRawFile,
   busy,
 }) => {
-  const [draftMeta, setDraftMeta] = useState<MetadataConfig>(state.metadataConfig);
-  const [draftEpg, setDraftEpg] = useState<EpgConfig>(state.epgConfig);
+  // Los borradores no se pisan con el refresco periódico del workspace: si el
+  // operador cambia un interruptor y aún no guardó, se conserva su cambio.
+  const [draftMeta, setDraftMeta] = useServerDraft<MetadataConfig>(state.metadataConfig);
+  const [draftEpg, setDraftEpg] = useServerDraft<EpgConfig>(state.epgConfig);
   const [configGroup, setConfigGroup] = useState<'adengine' | 'project' | 'clock' | 'grid' | 'meta' | 'scte' | 'slate' | 'backups'>('adengine');
-  const [draftConnector, setDraftConnector] = useState<ExternalAdConnectorConfig>(state.adConnector);
+  const [draftConnector, setDraftConnector] = useServerDraft<ExternalAdConnectorConfig>(state.adConnector);
   const [clockTick, setClockTick] = useState<Date>(() => new Date());
   const [liveServerClock, setLiveServerClock] = useState<ServerClockInfo | null>(state.serverInfo ?? null);
   const [clockLoading, setClockLoading] = useState(false);
@@ -123,11 +126,8 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
   const [rawLoading, setRawLoading] = useState(false);
 
   useEffect(() => {
-    setDraftMeta(state.metadataConfig);
-    setDraftEpg(state.epgConfig);
-    if (state.adConnector) setDraftConnector(state.adConnector);
     if (state.serverInfo) setLiveServerClock(state.serverInfo);
-  }, [state.metadataConfig, state.epgConfig, state.serverInfo, state.adConnector]);
+  }, [state.serverInfo]);
 
   const inspectFile = async (relPath: string) => {
     setSelectedFile(relPath);
