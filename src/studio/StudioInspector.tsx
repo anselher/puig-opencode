@@ -54,6 +54,7 @@ interface StudioInspectorProps {
     block: StudioBlock | null
   ) => void;
   onSetBlockFade: (block: StudioBlock, fadeMs: number) => void;
+  onSetProgramTargetMinutes: (minutes: number) => void;
 }
 
 const row = (label: string, value: React.ReactNode) => (
@@ -92,6 +93,7 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   onRestoreHiddenTanda,
   onInsertPod,
   onSetBlockFade,
+  onSetProgramTargetMinutes,
 }) => {
   const [tab, setTab] = useState<'inspector' | 'tools'>('inspector');
   const [durationDraft, setDurationDraft] = useState('');
@@ -257,6 +259,7 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   const selectedMaxDuration = selectedBlock
     ? Math.max(1, selectedBlock.fullDurationSec ?? selectedBlock.durationSec)
     : 1;
+  const programTargetMinutes = activeProgram?.targetMinutes ?? Math.round((model.targetSec ?? 0) / 60);
   const canEditFade =
     isProgram &&
     Boolean(selectedBlock) &&
@@ -339,6 +342,34 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
               {isProgram ? (
                 <>
                   {row('Objetivo', formatDuration(model.targetSec ?? 0))}
+                  <div className="mb-1 flex items-center justify-between gap-2 rounded bg-slate-100 px-1.5 py-1 dark:bg-[#0F141C]">
+                    <span className="text-[10px] text-slate-600 dark:text-slate-300">
+                      Tamaño del programa
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={programTargetMinutes <= 5}
+                        onClick={() => onSetProgramTargetMinutes(programTargetMinutes - 5)}
+                        title="Reducir 5 minutos"
+                        className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 hover:bg-white disabled:opacity-35 dark:border-[#2C384D] dark:text-slate-200 dark:hover:bg-[#1B2433]"
+                      >
+                        −5
+                      </button>
+                      <span className="min-w-[56px] text-center font-mono text-[10px] font-semibold tabular-nums text-slate-800 dark:text-slate-100">
+                        {programTargetMinutes} min
+                      </span>
+                      <button
+                        type="button"
+                        disabled={programTargetMinutes >= 720}
+                        onClick={() => onSetProgramTargetMinutes(programTargetMinutes + 5)}
+                        title="Aumentar 5 minutos"
+                        className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 hover:bg-white disabled:opacity-35 dark:border-[#2C384D] dark:text-slate-200 dark:hover:bg-[#1B2433]"
+                      >
+                        +5
+                      </button>
+                    </div>
+                  </div>
                   {row('Duración', formatDuration(model.durationSec))}
                   {row('Contenido', formatDuration(model.stats.contentSec ?? 0))}
                   {row('Tandas / continuidad', formatDuration(model.stats.breaksSec ?? 0))}

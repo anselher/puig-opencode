@@ -45,6 +45,7 @@ import {
   restoreProgramHiddenTanda,
   setProgramItemFade,
   setProgramItemHidden,
+  setProgramTargetMinutes,
   setProgramNodeDuration,
   setProgramNodeFade,
   setProgramNodeHidden,
@@ -761,6 +762,11 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
     setSelectedBlockId(null);
   };
 
+  const handleSetProgramTargetMinutes = (minutes: number) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    mutateProgram(activeDoc.id, (program) => setProgramTargetMinutes(program, minutes));
+  };
+
   const handleSetBlockFade = (block: StudioBlock, fadeMs: number) => {
     if (!activeDoc || activeDoc.kind !== 'program') return;
     mutateProgram(activeDoc.id, (program) => {
@@ -1184,6 +1190,7 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             onRestoreHiddenTanda={handleRestoreHiddenTanda}
             onInsertPod={handleInsertPod}
             onSetBlockFade={handleSetBlockFade}
+            onSetProgramTargetMinutes={handleSetProgramTargetMinutes}
           />
         </div>
 

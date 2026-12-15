@@ -1063,6 +1063,18 @@ export function setProgramNodeHidden(
   };
 }
 
+export function setProgramTargetMinutes(
+  program: ProgramContainer,
+  targetMinutes: number
+): ProgramContainer {
+  const parsed = Number(targetMinutes);
+  if (!Number.isFinite(parsed)) return program;
+  const steps = Math.round(parsed / 5);
+  const minutes = Math.max(5, Math.min(720, steps * 5));
+  if (minutes === program.targetMinutes) return program;
+  return { ...program, targetMinutes: minutes, targetSec: minutes * 60 };
+}
+
 export function setProgramItemFade(
   program: ProgramContainer,
   itemId: string,
