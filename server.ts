@@ -80,6 +80,7 @@ import {
   PLANTA_BG_DIR,
   PLANTA_CONT_DIR,
 } from './server/plantaSlates.ts';
+import { buildPodExport, ensurePodFragment } from './server/podExport.ts';
 import type { ServerSystemStats } from './src/types/playout.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1472,6 +1473,75 @@ async function startServer(): Promise<void> {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(native);
+  });
+
+  // Enlace de una tanda completa como manifiesto HLS (VOD), para usarla fuera
+  // de PUIG:
+  //   /api/hls/pod/<id-tanda>/index.m3u8              -> spots recortados al objetivo
+  //   /api/hls/pod/<id-tanda>/index.m3u8?duration=300 -> otro objetivo
+  // Es de solo lectura: no toca la emisión ni guarda nada. No lleva fundido,
+  // porque al aire el fundido a negro es de los clips vecinos del programa.
+  app.get('/api/hls/pod/:podId/index.m3u8', async (req, res) => {
+    try {
+      const durationSec = Math.max(0, Number(req.query.duration ?? req.query.target) || 0);
+      const result = await buildPodExport(decodeURIComponent(req.params.podId), { durationSec });
+      if (!result) {
+        res.status(404).json({ error: 'Tanda no encontrada.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(result.m3u8);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Resumen del enlace (duraciones reales, spots y huecos) para el panel.
+  app.get('/api/hls/pod/:podId/summary.json', async (req, res) => {
+    try {
+      const durationSec = Math.max(0, Number(req.query.duration ?? req.query.target) || 0);
+      const result = await buildPodExport(decodeURIComponent(req.params.podId), { durationSec });
+      if (!result) {
+        res.status(404).json({ error: 'Tanda no encontrada.' });
+        return;
+      }
+      const { m3u8: _m3u8, ...summary } = result;
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Fragmento del enlace de tanda: se genera la primera vez y queda cacheado por
+  // contenido. No interfiere con /api/hls/segments (que es el camino al aire).
+  app.get('/api/hls/pod-frag/:file', async (req, res) => {
+    const name = String(req.params.file || '');
+    const match = /^([a-f0-9]{16,32})\.ts$/.exec(name);
+    if (!match) {
+      res.status(400).json({ error: 'Fragmento inválido.' });
+      return;
+    }
+    try {
+      const filePath = await ensurePodFragment(match[1]);
+      if (!filePath) {
+        res.status(404).json({ error: 'Fragmento no disponible.' });
+        return;
+      }
+      const stat = fs.statSync(filePath);
+      res.setHeader('Content-Type', 'video/mp2t');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      const stream = fs.createReadStream(filePath);
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   // Regenera los segmentos con el código actual (la caché se indexa por contenido,

@@ -119,6 +119,7 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   const [nodeDurationInput, setNodeDurationInput] = useState('');
   const [nodeNoteInput, setNodeNoteInput] = useState('');
   const [nodeFadeInput, setNodeFadeInput] = useState(0);
+  const [podLinkCopied, setPodLinkCopied] = useState(false);
 
   useEffect(() => {
     setNodeEditorOpen(false);
@@ -295,6 +296,17 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
       selectedBlock!.kind === 'slate' ||
       selectedBlock!.kind === 'bumper');
   const selectedFadeMs = normalizeFadeMs(selectedBlock?.fadeMs);
+
+  // Enlace HLS de la tanda seleccionada. Se calcula al vuelo contra el servidor:
+  // no hay archivo que exportar ni caché que invalidar, y siempre refleja la
+  // tanda guardada. El objetivo se pasa para que el enlace coincida con esta
+  // ocurrencia (una tanda puede durar distinto en cada programa).
+  const podExportUrl =
+    typeof window !== 'undefined' && selectedBlock?.kind === 'pod' && selectedBlock.podId
+      ? `${window.location.origin}/api/hls/pod/${encodeURIComponent(selectedBlock.podId)}/index.m3u8?duration=${
+          Math.round(Math.max(1, selectedBlock.durationSec) * 10) / 10
+        }`
+      : '';
 
   const commitSelectedDuration = () => {
     if (!selectedBlock) return;
@@ -652,6 +664,38 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
                         El cambio se aplica a esta ocurrencia del programa. Ocultarla reduce la duración de
                         contenido y tandas (el relleno automático cubre el hueco si queda bajo el objetivo) y
                         puedes restaurarla desde «Tandas ocultas».
+                      </div>
+                    </div>
+                  )}
+
+                  {podExportUrl && (
+                    <div className="space-y-1.5 rounded border border-slate-200 p-2 dark:border-[#232D3E]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold text-slate-700 dark:text-slate-200">
+                          Enlace de la tanda (.m3u8)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(podExportUrl);
+                            setPodLinkCopied(true);
+                            window.setTimeout(() => setPodLinkCopied(false), 1500);
+                          }}
+                          className="shrink-0 rounded border border-slate-300 px-1.5 py-0.5 text-[9px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-[#2C384D] dark:text-slate-200 dark:hover:bg-[#1B2433]"
+                        >
+                          {podLinkCopied ? 'Copiado' : 'Copiar'}
+                        </button>
+                      </div>
+                      <input
+                        readOnly
+                        value={podExportUrl}
+                        onFocus={(event) => event.currentTarget.select()}
+                        className={fieldClass}
+                      />
+                      <div className="text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        Reproduce los spots de la tanda recortados al objetivo, sin fundido: al aire el fundido
+                        a negro es de los clips vecinos del programa, no de la tanda. Los segmentos que ya
+                        existen se sirven tal cual; solo se recodifican los bordes que caen a mitad de segmento.
                       </div>
                     </div>
                   )}
