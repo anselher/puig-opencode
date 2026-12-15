@@ -38,6 +38,7 @@ import {
   purgeMediaAsset,
   readRawLabFile,
   recompileAndSaveSchedule,
+  deleteProgramContainer,
   relinkMediaAsset,
   renameAndUpdateAssetWithoutBreakingLinks,
   renameProject,
@@ -1197,6 +1198,14 @@ async function startServer(): Promise<void> {
   app.post('/api/programs', (req, res) => {
     try {
       res.json(saveProgramContainer(req.body));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/programs/:programId', (req, res) => {
+    try {
+      res.json(deleteProgramContainer(req.params.programId));
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

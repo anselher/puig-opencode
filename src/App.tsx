@@ -417,6 +417,22 @@ export default function App() {
     );
   };
 
+  const handleDeleteProgram = async (programId: string): Promise<boolean> => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const updated = await playoutApi.deleteProgram(programId);
+      setWorkspace(updated);
+      notify('Programa eliminado de la lista.');
+      return true;
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveAvail = (avail: AdAvailTemplate) =>
     runAction(
       () => playoutApi.saveAvail(avail),
@@ -1005,6 +1021,7 @@ export default function App() {
                   onChangeSubTab={(tab) => setActiveScreen(tab)}
                   onGoNextStep={() => setActiveScreen('grid')}
                   onSaveProgram={handleSaveProgram}
+                  onDeleteProgram={handleDeleteProgram}
                   onSaveCues={handleSaveCues}
                   onCompile={handleCompile}
                   onSaveAvail={handleSaveAvail}

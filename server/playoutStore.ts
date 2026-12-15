@@ -5444,6 +5444,41 @@ export function saveProgramContainer(programInput: ProgramContainer): LabWorkspa
   return recompileAndSaveSchedule();
 }
 
+export function deleteProgramContainer(programId: string): LabWorkspaceState {
+  const id = String(programId || '').trim();
+  if (!id) throw new Error('Programa no encontrado.');
+  const state = getWorkspaceState();
+  const target = state.programs.find((p) => p.id === id);
+  if (!target) throw new Error('Programa no encontrado.');
+
+  // Un programa asignado a la parrilla (hoy o cualquier fecha programada) no
+  // se elimina hasta que el operador quite esos bloques: borrarlo dejaría
+  // huecos sin contenido en la emisión.
+  const usages: string[] = [];
+  for (const slot of state.grid) {
+    if (slot.programId === id) usages.push(`hoy ${slot.startTime}–${slot.endTime}`);
+  }
+  for (const [dateKey, slots] of Object.entries(state.gridsByDate ?? {})) {
+    // Solo importan las parrillas de hoy en adelante; las fechas pasadas no
+    // deben impedir limpiar programas viejos del catálogo.
+    if (dateKey <= state.activeGridDate) continue;
+    for (const slot of slots ?? []) {
+      if (slot.programId === id) usages.push(`${dateKey} ${slot.startTime}–${slot.endTime}`);
+    }
+  }
+  if (usages.length > 0) {
+    const sample = Array.from(new Set(usages)).slice(0, 3).join(', ');
+    throw new Error(
+      `No se puede eliminar «${target.title}»: está asignado en la parrilla (${sample}). ` +
+        'Quítalo de la parrilla primero.'
+    );
+  }
+
+  const nextPrograms = state.programs.filter((p) => p.id !== id);
+  writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+  return recompileAndSaveSchedule();
+}
+
 export function saveAdAvail(availInput: AdAvailTemplate): LabWorkspaceState {
   const state = getWorkspaceState();
   const backupName = `ad-meta-${Date.now()}.json`;

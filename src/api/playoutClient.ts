@@ -567,6 +567,12 @@ export const playoutApi = {
     }).then((r) => handleJson<LabWorkspaceState>(r));
   },
 
+  deleteProgram(programId: string): Promise<LabWorkspaceState> {
+    return fetch(`/api/programs/${encodeURIComponent(programId)}`, {
+      method: 'DELETE',
+    }).then((r) => handleJson<LabWorkspaceState>(r));
+  },
+
   getSystemClock(): Promise<ServerClockInfo> {
     return fetch('/api/system/clock').then((r) => handleJson<ServerClockInfo>(r));
   },
