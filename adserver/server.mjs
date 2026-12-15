@@ -124,6 +124,13 @@ function pickPool(payload) {
   const channel = String(payload.channelSlug || '').trim();
   const programName = String(payload.programName || '').trim();
   const programId = String(payload.programId || '').trim();
+  // Una ventana Avail de PUIG llega con availId/poolId explícito: ese pool
+  // manda. Un targeting de programa viejo en el módulo no debe hacer que la
+  // pausa caiga en otro pool (spots de otra tanda y hueco negro al final).
+  const direct = availId
+    ? state.pools.find((p) => p.id === availId && p.enabled !== false)
+    : null;
+  if (direct) return direct;
   const enabled = state.pools.filter(
     (p) =>
       p.enabled !== false &&
@@ -131,7 +138,6 @@ function pickPool(payload) {
       (matchesTarget(p.targetPrograms, programName) || matchesTarget(p.targetPrograms, programId))
   );
   return (
-    enabled.find((p) => p.id === availId) ||
     (eventId ? enabled.find((p) => String(p.scteEventId || '') === eventId) : null) ||
     enabled[0] ||
     null
