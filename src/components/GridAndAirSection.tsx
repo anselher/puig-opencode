@@ -399,13 +399,11 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
     const dateChanged = lastGridDateRef.current !== selectedDate;
     const draftKey = JSON.stringify(draftGridRef.current);
     if (!dateChanged && !dirtyGridRef.current && nextKey === lastSavedGridKeyRef.current) return;
-    // Un refresco externo no debe borrar una parrilla editada sin guardar.
-    if (
-      !dateChanged &&
-      dirtyGridRef.current &&
-      nextKey !== draftKey &&
-      lastSavedGridKeyRef.current !== nextKey
-    ) {
+    // Un refresco externo no debe borrar una parrilla editada sin guardar:
+    // si el borrador sucio aún no coincide con lo guardado en servidor, se
+    // conserva (cuando nuestro guardado responde, nextKey ya coincide con el
+    // borrador y sí se sincroniza).
+    if (!dateChanged && dirtyGridRef.current && nextKey !== draftKey) {
       return;
     }
     lastGridDateRef.current = selectedDate;
