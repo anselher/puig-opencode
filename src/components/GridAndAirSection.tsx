@@ -387,8 +387,29 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
     return dateIso === state.activeGridDate ? state.grid : [];
   };
 
+  const draftGridRef = useRef(draftGrid);
+  draftGridRef.current = draftGrid;
+  const dirtyGridRef = useRef(dirtyGrid);
+  dirtyGridRef.current = dirtyGrid;
+  const lastSavedGridKeyRef = useRef(JSON.stringify(state.gridsByDate?.[initialDate] ?? state.grid));
+  const lastGridDateRef = useRef(initialDate);
   useEffect(() => {
     const nextSaved = getSavedGridForDate(selectedDate);
+    const nextKey = JSON.stringify(nextSaved);
+    const dateChanged = lastGridDateRef.current !== selectedDate;
+    const draftKey = JSON.stringify(draftGridRef.current);
+    if (!dateChanged && !dirtyGridRef.current && nextKey === lastSavedGridKeyRef.current) return;
+    // Un refresco externo no debe borrar una parrilla editada sin guardar.
+    if (
+      !dateChanged &&
+      dirtyGridRef.current &&
+      nextKey !== draftKey &&
+      lastSavedGridKeyRef.current !== nextKey
+    ) {
+      return;
+    }
+    lastGridDateRef.current = selectedDate;
+    lastSavedGridKeyRef.current = nextKey;
     setDraftGrid(nextSaved);
     setDirtyGrid(false);
     if (!nextSaved.some((s) => s.id === selectedSlotId)) {

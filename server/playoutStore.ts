@@ -81,9 +81,9 @@ import {
 import {
   applyInstanceTrimToSpans,
   expandProgram,
-  reconcileBoundaryPodItems,
   type ExpansionContext,
 } from '../src/utils/programExpansion.ts';
+import { reconcileProgramWithCues } from '../src/utils/programReconciliation.ts';
 import { isAdBreakNode, normalizeCueNodeType } from '../src/utils/cueNodes.ts';
 import {
   effectiveNodeTanda,
@@ -3109,9 +3109,25 @@ export function recompileAndSaveSchedule(): LabWorkspaceState {
   // Un bloque de frontera guarda el nodo del que salió: si el operador cambió
   // la tanda de ese nodo, la parrilla debe emitir la nueva sin exigir que se
   // vuelva a insertar el bloque. Se persiste solo si hubo cambios.
-  const reconciledPrograms = state.programs.map((p) =>
-    reconcileBoundaryPodItems(p, state.cues, state.ad.pods)
-  );
+  const reconciledPrograms = state.programs.map((program) => {
+    const synced = reconcileProgramWithCues(
+      program,
+      state.cues,
+      state.ad.pods,
+      state.metadataConfig.autoFillerAssetId
+    );
+    if (synced === program) return program;
+    return recalculateProgram(
+      synced,
+      state.metadataConfig.overflowPolicy,
+      {
+        assets: state.sources,
+        pods: state.ad.pods,
+        cues: state.cues,
+        metadataConfig: state.metadataConfig,
+      }
+    );
+  });
   if (reconciledPrograms.some((p, index) => p !== state.programs[index])) {
     writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), reconciledPrograms);
     state.programs = reconciledPrograms;
@@ -5374,7 +5390,12 @@ export function saveProgramContainer(programInput: ProgramContainer): LabWorkspa
   const prevProg = state.programs.find((p) => p.id === programInput.id);
   const prevTarget = prevProg?.targetMinutes ?? mins;
 
-  programInput = reconcileBoundaryPodItems(programInput, state.cues, state.ad.pods);
+  programInput = reconcileProgramWithCues(
+    programInput,
+    state.cues,
+    state.ad.pods,
+    state.metadataConfig.autoFillerAssetId
+  );
   programInput = pruneProgramNodeStates(programInput, state.cues);
 
   const missingPods = findMissingExplicitPods([programInput], state.ad.pods);

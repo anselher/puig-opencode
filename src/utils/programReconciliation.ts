@@ -7,6 +7,7 @@ import type {
   VodCueMap,
 } from '../types/playout';
 import { isAdBreakNode } from './cueNodes';
+import { podInstanceLimitSec, podItemsDurationSec } from './programTandas';
 
 const EPS = 0.04;
 
@@ -226,6 +227,313 @@ export function pruneProgramNodeStates(
     };
   });
   return changed ? { ...program, items } : program;
+}
+
+const roundSec3 = (value: number): number => Math.round(value * 1000) / 1000;
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = stableValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(stableValue(value));
+}
+
+function itemRange(item: ProgramSlotItem): { inSec: number; outSec: number } {
+  const inSec = roundSec3(Math.max(0, Number(item.inSec) || 0));
+  const outSec = roundSec3(
+    item.outSec !== undefined
+      ? Math.max(inSec, Number(item.outSec) || 0)
+      : inSec + Math.max(0, Number(item.durationSec) || 0)
+  );
+  return { inSec, outSec };
+}
+
+function findNodeAcrossCues(
+  cues: VodCueMap,
+  nodeId: string,
+  preferredAssetId?: string
+): { assetId: string; node: CueNode } | null {
+  if (preferredAssetId) {
+    const node = cues[preferredAssetId]?.nodes?.find((candidate) => candidate.id === nodeId);
+    if (node) return { assetId: preferredAssetId, node };
+  }
+  for (const [assetId, entry] of Object.entries(cues)) {
+    if (assetId === preferredAssetId) continue;
+    const node = entry?.nodes?.find((candidate) => candidate.id === nodeId);
+    if (node) return { assetId, node };
+  }
+  return null;
+}
+
+function linkedBlockForNode(
+  item: ProgramSlotItem,
+  assetId: string,
+  node: CueNode,
+  pod: AdPod | undefined,
+  autoFillerAssetId?: string
+): ProgramSlotItem {
+  if (isAdBreakNode(node) && pod) {
+    const noteIsSlate = Boolean(node.note && /slate|relleno/i.test(node.note));
+    const limit = podInstanceLimitSec({ ...item, podId: pod.id }, pod);
+    const fullDur = podItemsDurationSec(pod) || pod.targetDurationSec;
+    const durationSec = roundSec3(limit != null && limit > 0 ? Math.min(limit, fullDur) : fullDur);
+    const {
+      assetId: _assetId,
+      inSec: _inSec,
+      outSec: _outSec,
+      ...rest
+    } = item;
+    return {
+      ...rest,
+      itemType: 'ad_pod',
+      podId: pod.id,
+      ...(item.podOverrideId ? { podOverrideId: item.podOverrideId } : {}),
+      title: noteIsSlate ? pod.name : node.note ?? pod.name,
+      durationSec,
+      scteEmitCueOut: item.scteEmitCueOut ?? true,
+      scteEmitCueIn: item.scteEmitCueIn ?? true,
+      scteEventId: String(pod.scte35.spliceEventId),
+      sourceNodeId: node.id,
+      sourceAssetId: assetId,
+    };
+  }
+  const custom = Number(item.instanceDurationSec);
+  const durationSec = roundSec3(
+    Number.isFinite(custom) && custom > 0
+      ? custom
+      : Number(node.durationSec) || Number(item.durationSec) || 180
+  );
+  const {
+    podId: _podId,
+    podOverrideId: _podOverride,
+    scteEventId: _scteEventId,
+    scteEmitCueOut: _cueOut,
+    scteEmitCueIn: _cueIn,
+    ...rest
+  } = item;
+  return {
+    ...rest,
+    itemType: 'slate',
+    assetId: autoFillerAssetId,
+    title: node.note ?? 'Nodo Slate / Relleno',
+    durationSec,
+    inSec: 0,
+    outSec: durationSec,
+    sourceNodeId: node.id,
+    sourceAssetId: assetId,
+  };
+}
+
+/**
+ * Mantiene cada programa sincronizado con la capitulación y los nodos actuales
+ * de sus clips. Cuando en el Marcador/STUDIO se edita la partición o las
+ * tandas de un clip, los `virtual_segment` guardados apuntan a ids de segmento
+ * viejos y los bloques `sourceNodeId` a nodos que ya no existen: sin esta
+ * reconciliación el programa (y la parrilla que lo expande) seguía emitiendo
+ * los cortes anteriores. Es idempotente y solo devuelve un objeto nuevo si
+ * realmente hubo cambios.
+ */
+export function reconcileProgramWithCues(
+  program: ProgramContainer,
+  cues: VodCueMap,
+  pods: AdPod[],
+  autoFillerAssetId?: string
+): ProgramContainer {
+  const podById = new Map(pods.map((pod) => [pod.id, pod]));
+  const originalJson = stableJson(program.items ?? []);
+
+  // 1) Segmentos virtuales: actualizar límites si el id sigue existiendo y
+  // re-mapear por solape cuando la partición cambió y renombró el segmento.
+  const mapped: ProgramSlotItem[] = [];
+  for (const item of program.items ?? []) {
+    if (item.itemType !== 'virtual_segment' || !item.assetId) {
+      mapped.push(item);
+      continue;
+    }
+    const entry = cues[item.assetId];
+    const segments = entry?.segments ?? [];
+    if (!entry || segments.length === 0) {
+      mapped.push(item);
+      continue;
+    }
+    const current = item.segmentId
+      ? segments.find((candidate) => candidate.id === item.segmentId)
+      : undefined;
+    if (current) {
+      const inSec = roundSec3(Number(current.inSec) || 0);
+      const outSec = roundSec3(Number(current.outSec) || 0);
+      const durationSec = roundSec3(Math.max(0, outSec - inSec));
+      if (
+        item.inSec !== inSec ||
+        item.outSec !== outSec ||
+        Math.abs(item.durationSec - durationSec) > 0.001
+      ) {
+        mapped.push({ ...item, inSec, outSec, durationSec });
+      } else {
+        mapped.push(item);
+      }
+      continue;
+    }
+    const oldRange = itemRange(item);
+    let best = segments[0];
+    let bestScore = -Infinity;
+    for (const candidate of segments) {
+      const cIn = Number(candidate.inSec) || 0;
+      const cOut = Number(candidate.outSec) || 0;
+      const overlap = Math.max(
+        0,
+        Math.min(oldRange.outSec, cOut) - Math.max(oldRange.inSec, cIn)
+      );
+      const distance =
+        overlap > 0
+          ? 0
+          : Math.min(
+              Math.abs(cIn - oldRange.outSec),
+              Math.abs(oldRange.inSec - cOut),
+              Math.abs((cIn + cOut) / 2 - (oldRange.inSec + oldRange.outSec) / 2)
+            );
+      const score = overlap > 0 ? overlap : -distance;
+      if (score > bestScore) {
+        bestScore = score;
+        best = candidate;
+      }
+    }
+    const inSec = roundSec3(Number(best.inSec) || 0);
+    const outSec = roundSec3(Number(best.outSec) || 0);
+    const durationSec = roundSec3(Math.max(0, outSec - inSec));
+    const prev = mapped[mapped.length - 1];
+    // Un segmento viejo duplicado que se re-mapea al mismo capítulo actual no
+    // debe duplicar su contenido en el programa.
+    if (
+      prev &&
+      prev.itemType === 'virtual_segment' &&
+      prev.assetId === item.assetId &&
+      prev.segmentId === best.id
+    ) {
+      continue;
+    }
+    mapped.push({ ...item, segmentId: best.id, inSec, outSec, durationSec });
+  }
+
+  // 2) Bloques de frontera (sourceNodeId): resolver el nodo actual por id o,
+  // si la partición renombró el nodo, por la frontera donde está el bloque.
+  const claimedSeamNodes = new Set<string>();
+  const normalized: ProgramSlotItem[] = [];
+  for (let index = 0; index < mapped.length; index += 1) {
+    const item = mapped[index];
+    if (!item.sourceNodeId) {
+      normalized.push(item);
+      continue;
+    }
+    const prev = mapped[index - 1];
+    const next = mapped[index + 1];
+    let seam: number | null = null;
+    let pairAssetId: string | undefined;
+    if (
+      prev &&
+      next &&
+      prev.assetId &&
+      prev.assetId === next.assetId &&
+      (prev.itemType === 'virtual_segment' || prev.itemType === 'asset') &&
+      (next.itemType === 'virtual_segment' || next.itemType === 'asset')
+    ) {
+      const prevRange = itemRange(prev);
+      const nextRange = itemRange(next);
+      if (Math.abs(prevRange.outSec - nextRange.inSec) <= 0.06) {
+        seam = nextRange.inSec;
+        pairAssetId = prev.assetId;
+      }
+    }
+
+    const found = findNodeAcrossCues(cues, item.sourceNodeId, item.sourceAssetId);
+    if (found) {
+      // Si el nodo se movió al interior de un capítulo, expandProgram ya lo
+      // emite dentro del contenido: mantener el bloque lo duplicaría.
+      if (seam !== null && Math.abs(roundSec3(Number(found.node.atSec) || 0) - seam) > 0.15) {
+        continue;
+      }
+      if (
+        item.itemType === 'ad_pod' &&
+        item.podOverrideId &&
+        podById.has(item.podOverrideId)
+      ) {
+        normalized.push(item);
+        continue;
+      }
+      const pod = isAdBreakNode(found.node) && found.node.podId
+        ? podById.get(found.node.podId)
+        : undefined;
+      if (isAdBreakNode(found.node) && !pod) {
+        normalized.push(item);
+        continue;
+      }
+      if (item.itemType === 'slate' || item.itemType === 'ad_pod') {
+        const selectedPod = item.podOverrideId
+          ? podById.get(item.podOverrideId) ?? pod
+          : pod;
+        const nextItem = linkedBlockForNode(
+          item,
+          found.assetId,
+          found.node,
+          selectedPod,
+          autoFillerAssetId
+        );
+        normalized.push(nextItem);
+      } else {
+        normalized.push(item);
+      }
+      continue;
+    }
+
+    // El nodo anterior ya no existe. Si el bloque sigue entre dos capítulos
+    // contiguos del mismo clip, vincularlo al nodo actual de esa frontera.
+    if (seam !== null && pairAssetId) {
+      const entry = cues[pairAssetId];
+      const candidates = (entry?.nodes ?? []).filter(
+        (node) =>
+          Math.abs(roundSec3(Number(node.atSec) || 0) - seam) <= 0.15 &&
+          !claimedSeamNodes.has(`${pairAssetId}:${node.id}`)
+      );
+      const node =
+        candidates.find(
+          (candidate) =>
+            isAdBreakNode(candidate) &&
+            Boolean(candidate.podId) &&
+            podById.has(candidate.podId as string)
+        ) ??
+        candidates.find((candidate) => isAdBreakNode(candidate)) ??
+        candidates[0];
+      if (node) {
+        claimedSeamNodes.add(`${pairAssetId}:${node.id}`);
+        const nodePod = isAdBreakNode(node) && node.podId ? podById.get(node.podId) : undefined;
+        const pod = item.podOverrideId
+          ? podById.get(item.podOverrideId) ?? nodePod
+          : nodePod;
+        normalized.push(
+          linkedBlockForNode(item, pairAssetId, node, pod, autoFillerAssetId)
+        );
+        continue;
+      }
+    }
+    // Bloque huérfano cuyo nodo ya no existe y no hay frontera que lo reciba.
+    // Se elimina para no seguir emitiendo una tanda que el clip ya no tiene.
+  }
+
+  let next: ProgramContainer =
+    stableJson(normalized) === originalJson ? program : { ...program, items: normalized };
+  next = pruneProgramNodeStates(next, cues);
+  if (stableJson(next.items) === originalJson) return program;
+  return { ...next, updatedAt: new Date().toISOString() };
 }
 
 export type ReconciliationKind =

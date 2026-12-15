@@ -217,26 +217,25 @@ export default function App() {
     loadWorkspace();
   }, [loadWorkspace]);
 
-  // Mientras se mira el monitor, la cola se refresca sola: la parrilla cambia
-  // con cada compilación y la tabla del paso 6 debe mostrar la actual, no la
-  // foto de cuando se abrió la pestaña.
+  // Refresco periódico del workspace en todas las secciones y pestañas: un
+  // cambio guardado en STUDIO (o en Marcador/Programas/parrilla) debe verse en
+  // el resto sin recargar. Los editores conservan sus borradores sin guardar.
   useEffect(() => {
-    if (activeScreen !== 'monitor') return;
-    const t = window.setInterval(() => {
+    if (busy) return;
+    const tick = () => {
+      if (document.visibilityState === 'hidden') return;
       void loadWorkspace();
-    }, 60000);
-    return () => window.clearInterval(t);
-  }, [activeScreen, loadWorkspace]);
-
-  // STUDIO abierto: refresca el workspace para ver cambios hechos desde el
-  // Marcador, Programas u otra pestaña sin tener que recargar.
-  useEffect(() => {
-    if (activeScreen !== 'studio' || busy) return;
-    const t = window.setInterval(() => {
-      void loadWorkspace();
-    }, 5000);
-    return () => window.clearInterval(t);
-  }, [activeScreen, busy, loadWorkspace]);
+    };
+    const t = window.setInterval(tick, 5000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [busy, loadWorkspace]);
 
   const hasActivePreseg =
     workspace?.sources.some((s) => s.hlsStatus === 'queued' || s.hlsStatus === 'processing') ?? false;
