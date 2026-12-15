@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import Hls from 'hls.js';
 import { Maximize2, Play, Radio, RefreshCw, Square, Volume2, VolumeX } from 'lucide-react';
 import type { EpgJson, EpgJsonEntry, OnAirAdSpot, OnAirState, OnAirTransition } from '../types/playout';
@@ -335,6 +336,14 @@ export function PlayerApp() {
   // preferencia del espectador ni sobrevivir al final de la tanda.
   const adPlayingRef = useRef(adPlaying);
   adPlayingRef.current = adPlaying;
+  const breakWindowRef = useRef(breakWindow);
+  breakWindowRef.current = breakWindow;
+  const adsRef = useRef(ads);
+  adsRef.current = ads;
+  // Fuerza un render exacto en los bordes de la pausa (no en cada frame) para
+  // que el overlay de anuncios monte/desmonte en el mismo frame que el velo.
+  const [, forceOverlaySync] = useState(0);
+  const lastOverlaySigRef = useRef('');
 
   // Si en esta pausa ya sonaron anuncios, el resto se tapa en negro aunque la
   // lista de ads desaparezca del estado (caducidad de la decisión).
@@ -428,6 +437,23 @@ export function PlayerApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const mediaNowMs = useCallback((): number => {
+    const video = videoRef.current;
+    const clock = mediaClockRef.current;
+    return video && clock
+      ? clock.pdtMs + (video.currentTime - clock.fragStart) * 1000
+      : serverNowRef.current;
+  }, []);
+
+  // Antes de pintar, el velo debe reflejar el nivel del fundido en el instante
+  // exacto del media. Así, cuando el overlay de la tanda se desmonta al cortar,
+  // el clip no enseña un frame claro antes de ponerse negro.
+  useLayoutEffect(() => {
+    const level = shouldPlay ? fadeLevelAt(parsedTransitionsRef.current, mediaNowMs()) : 0;
+    dipLevelRef.current = level;
+    if (veilRef.current) veilRef.current.style.opacity = level.toFixed(3);
+  });
+
   // Velo del dip to black + rampa de audio del video. Se calcula contra el
   // reloj de media (PROGRAM-DATE-TIME), así cae sobre el frame exacto aunque el
   // player vaya con retardo o el sondeo llegue tarde.
@@ -441,14 +467,33 @@ export function PlayerApp() {
     let lastLevel = 0;
     const tick = () => {
       const video = videoRef.current;
-      const clock = mediaClockRef.current;
-      const nowMs =
-        video && clock
-          ? clock.pdtMs + (video.currentTime - clock.fragStart) * 1000
-          : serverNowRef.current;
+      const nowMs = mediaNowMs();
       const level = fadeLevelAt(parsedTransitionsRef.current, nowMs);
       dipLevelRef.current = level;
       if (veilRef.current) veilRef.current.style.opacity = level.toFixed(3);
+
+      // Sincroniza el overlay de la pausa con el frame real de media en sus
+      // bordes (inicio, fin de anuncios y fin de pausa) para no adelantarlo ni
+      // dejarlo montado cuando ya volvió el programa.
+      const bw = breakWindowRef.current;
+      const currentAds = adsRef.current;
+      const adsTotal = currentAds.reduce(
+        (sum, ad) => sum + Math.max(0.04, Number(ad.durationSec) || 0),
+        0
+      );
+      const inBreak = Boolean(bw && nowMs >= bw.startMs - 50 && nowMs < bw.endMs);
+      const elapsed = bw ? Math.max(0, (nowMs - bw.startMs) / 1000) : 0;
+      const adOn = inBreak && currentAds.length > 0 && elapsed < adsTotal;
+      const sig = `${inBreak ? 1 : 0}:${adOn ? 1 : 0}:${bw?.startMs ?? 0}:${bw?.endMs ?? 0}:${
+        currentAds.length
+      }`;
+      if (sig !== lastOverlaySigRef.current) {
+        lastOverlaySigRef.current = sig;
+        // Commit sincrónico antes del paint de este frame: el overlay y el
+        // velo cambian juntos, sin un frame claro del clip antes del negro.
+        flushSync(() => forceOverlaySync((value) => value + 1));
+      }
+
       if (video && !video.muted) {
         // El fundido es una ganancia sobre el volumen elegido, nunca un valor
         // absoluto: así el espectador puede dejar el volumen donde quiera y el
@@ -470,7 +515,7 @@ export function PlayerApp() {
     };
     raf = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(raf);
-  }, [shouldPlay]);
+  }, [shouldPlay, mediaNowMs]);
 
   useEffect(() => {
     (window as unknown as { __puigClock?: unknown }).__puigClock = {
