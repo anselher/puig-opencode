@@ -330,6 +330,11 @@ export function PlayerApp() {
   const adPlaying = Boolean(
     !stopped && breakActive && ads.length > 0 && breakElapsedSec < adsTotalSec
   );
+  // Mientras hay tanda, el video de fondo se silencia solo para que el audio
+  // no se duplique con el overlay. Ese mute programático NO debe tocar la
+  // preferencia del espectador ni sobrevivir al final de la tanda.
+  const adPlayingRef = useRef(adPlaying);
+  adPlayingRef.current = adPlaying;
 
   // Si en esta pausa ya sonaron anuncios, el resto se tapa en negro aunque la
   // lista de ads desaparezca del estado (caducidad de la decisión).
@@ -388,7 +393,12 @@ export function PlayerApp() {
         // iOS Safari: volumen de solo lectura.
       }
     }
-  }, [adPlaying, muted]);
+    if (!adPlaying && !stopped) {
+      // Si el navegador pausó o quedó atrasado el feed durante la tanda,
+      // retomar la reproducción del programa al instante.
+      void video.play().catch(() => {});
+    }
+  }, [adPlaying, muted, stopped]);
 
   // Mantiene el estado del control de volumen en sintonía con el elemento
   // (incluido el silenciado nativo de los controles del propio <video>).
@@ -401,6 +411,10 @@ export function PlayerApp() {
       // iOS Safari: volumen de solo lectura.
     }
     const onVolumeChange = () => {
+      // Durante la tanda el silencio del feed de fondo es programático; no es
+      // una decisión del espectador y no debe dejar el programa muteado al
+      // volver de los comerciales.
+      if (adPlayingRef.current) return;
       // Durante un fundido la ganancia la mueve el rAF; no confundirla con una
       // decisión del espectador.
       if (dipLevelRef.current > 0.001) return;
