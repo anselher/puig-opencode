@@ -43,6 +43,8 @@ import { computeEditedClipStats, formatDuration } from '../utils/formatters';
 import { expandProgram } from '../utils/programExpansion';
 import { isAdBreakNode } from '../utils/cueNodes';
 import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
+import { getChannelClockParts } from '../utils/channelClock';
+import { programGridUsages } from '../utils/gridUsage';
 import {
   findClipStretchLimit,
   findProgramSegmentOverlaps,
@@ -1204,16 +1206,27 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
   }, [isNewProgramDraft, activeProgram, draftProgram]);
   const hasMeaningfulUnsavedChanges =
     hasUnsavedProgramChanges && (draftProgram.items.length > 0 || !isNewProgramDraft);
-  const programInActiveGrid = state.grid.some((slot) => slot.programId === draftProgram.id);
-  const programInAnyGrid = useMemo(
+  // Solo cuentan los bloques que están en emisión o en el futuro: los de hoy
+  // ya terminados y los de días pasados no deben impedir eliminar el programa.
+  const programGridUsage = useMemo(
     () =>
-      programInActiveGrid ||
-      Object.values(state.gridsByDate ?? {}).some(
-        (slots) =>
-          Array.isArray(slots) && slots.some((slot) => slot.programId === draftProgram.id)
-      ),
-    [programInActiveGrid, state.gridsByDate, draftProgram.id]
+      programGridUsages({
+        programId: draftProgram.id,
+        activeGridDate: state.activeGridDate,
+        grid: state.grid,
+        gridsByDate: state.gridsByDate,
+        clock: getChannelClockParts(state.metadataConfig.channelTimezone),
+      }),
+    [
+      draftProgram.id,
+      state.activeGridDate,
+      state.grid,
+      state.gridsByDate,
+      state.metadataConfig.channelTimezone,
+    ]
   );
+  const programInActiveGrid = programGridUsage.length > 0;
+  const programInAnyGrid = programInActiveGrid;
   const [deleteProgramBusy, setDeleteProgramBusy] = useState(false);
   const discardNewProgramDraft = () => {
     const fallback = state.programs[0];
@@ -2306,7 +2319,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   isNewProgramDraft
                     ? 'Descartar este borrador nuevo sin guardar'
                     : programInAnyGrid
-                      ? 'Está asignado en la parrilla; quítalo de la parrilla antes de eliminarlo'
+                      ? `Está asignado en la parrilla (${programGridUsage.slice(0, 3).join(', ')}); quítalo de la parrilla antes de eliminarlo`
                       : 'Eliminar este programa de la lista'
                 }
                 className="inline-flex items-center gap-1 rounded border border-red-400/70 bg-red-50 dark:bg-red-950/30 px-2 py-1 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 disabled:cursor-not-allowed disabled:opacity-40"

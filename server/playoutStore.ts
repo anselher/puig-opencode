@@ -62,6 +62,7 @@ import {
   getChannelClockParts,
   isValidTimeZone,
 } from '../src/utils/channelClock.ts';
+import { programGridUsages, slotStillPending } from '../src/utils/gridUsage.ts';
 import {
   boundariesFromSegments,
   isOnGrid,
@@ -5539,23 +5540,21 @@ export function deleteProgramContainer(programId: string): LabWorkspaceState {
   const target = state.programs.find((p) => p.id === id);
   if (!target) throw new Error('Programa no encontrado.');
 
-  // Un programa asignado a la parrilla (hoy o cualquier fecha programada) no
-  // se elimina hasta que el operador quite esos bloques: borrarlo dejaría
-  // huecos sin contenido en la emisión.
-  const usages: string[] = [];
-  for (const slot of state.grid) {
-    if (slot.programId === id) usages.push(`hoy ${slot.startTime}–${slot.endTime}`);
-  }
-  for (const [dateKey, slots] of Object.entries(state.gridsByDate ?? {})) {
-    // Solo importan las parrillas de hoy en adelante; las fechas pasadas no
-    // deben impedir limpiar programas viejos del catálogo.
-    if (dateKey <= state.activeGridDate) continue;
-    for (const slot of slots ?? []) {
-      if (slot.programId === id) usages.push(`${dateKey} ${slot.startTime}–${slot.endTime}`);
-    }
-  }
+  // Un programa asignado a la parrilla (en emisión ahora o en cualquier fecha
+  // futura) no se elimina hasta que el operador quite esos bloques: borrarlo
+  // dejaría huecos sin contenido en la emisión. Los bloques que ya terminaron
+  // (días pasados o bloques de hoy ya emitidos) no cuentan: si contaran, el
+  // programa quedaría imposible de eliminar para siempre.
+  const clock = getChannelClockParts(state.metadataConfig.channelTimezone);
+  const usages = programGridUsages({
+    programId: id,
+    activeGridDate: state.activeGridDate,
+    grid: state.grid,
+    gridsByDate: state.gridsByDate,
+    clock,
+  });
   if (usages.length > 0) {
-    const sample = Array.from(new Set(usages)).slice(0, 3).join(', ');
+    const sample = usages.slice(0, 3).join(', ');
     throw new Error(
       `No se puede eliminar «${target.title}»: está asignado en la parrilla (${sample}). ` +
         'Quítalo de la parrilla primero.'
@@ -5564,6 +5563,22 @@ export function deleteProgramContainer(programId: string): LabWorkspaceState {
 
   const nextPrograms = state.programs.filter((p) => p.id !== id);
   writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+
+  // Limpiar de la parrilla activa los bloques ya terminados de este programa
+  // para no dejar referencias huérfanas en pantalla.
+  const activeDate = state.activeGridDate;
+  const previousGrid = state.grid ?? [];
+  const cleanedGrid = previousGrid.filter(
+    (slot) => !(slot.programId === id && !slotStillPending(activeDate, slot, clock))
+  );
+  if (cleanedGrid.length !== previousGrid.length) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), cleanedGrid);
+    writeJson(resolveConfinedPath(LAB_GRIDS_DIR, `${activeDate}.json`), {
+      date: activeDate,
+      updatedAt: new Date().toISOString(),
+      grid: cleanedGrid,
+    });
+  }
   return recompileAndSaveSchedule();
 }
 
