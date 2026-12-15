@@ -858,7 +858,7 @@ export function compileLinearSchedule(params: {
                         }
                       : undefined,
                   blockId: node.id,
-                  fadeMs: normalizeFadeMs(node.fadeMs),
+                  fadeMs: nodeTanda.fadeMs,
                 });
                 cursorSec = nextCursor;
               }
@@ -891,7 +891,7 @@ export function compileLinearSchedule(params: {
                   endSecOfDay: nextCursor,
                   rating: program.rating,
                   blockId: node.id,
-                  fadeMs: normalizeFadeMs(node.fadeMs),
+                  fadeMs: nodeTanda.fadeMs,
                 });
                 cursorSec = nextCursor;
               }
@@ -5197,7 +5197,10 @@ function pruneProgramNodeStates(program: ProgramContainer, cues: VodCueMap): Pro
   let changed = false;
   const items = (program.items ?? []).map((item) => {
     const hasAny =
-      item.nodeStates || item.nodePodOverrides || item.nodeDurationOverrides;
+      item.nodeStates ||
+      item.nodePodOverrides ||
+      item.nodeDurationOverrides ||
+      item.nodeFadeOverrides;
     if (!hasAny) return item;
     const validIds = new Set(
       (item.assetId ? cues[item.assetId]?.nodes ?? [] : []).map((node) => node.id)
@@ -5216,16 +5219,24 @@ function pruneProgramNodeStates(program: ProgramContainer, cues: VodCueMap): Pro
         nextDurationOverrides[nodeId] = Number(seconds);
       }
     }
+    const nextFadeOverrides: Record<string, number> = {};
+    for (const [nodeId, fadeMs] of Object.entries(item.nodeFadeOverrides ?? {})) {
+      if (validIds.has(nodeId) && Number.isFinite(Number(fadeMs))) {
+        nextFadeOverrides[nodeId] = Number(fadeMs);
+      }
+    }
     const unchanged =
       Object.keys(nextStates).length === Object.keys(item.nodeStates ?? {}).length &&
       Object.keys(nextPodOverrides).length === Object.keys(item.nodePodOverrides ?? {}).length &&
-      Object.keys(nextDurationOverrides).length === Object.keys(item.nodeDurationOverrides ?? {}).length;
+      Object.keys(nextDurationOverrides).length === Object.keys(item.nodeDurationOverrides ?? {}).length &&
+      Object.keys(nextFadeOverrides).length === Object.keys(item.nodeFadeOverrides ?? {}).length;
     if (unchanged) return item;
     changed = true;
     const {
       nodeStates: _dropStates,
       nodePodOverrides: _dropPods,
       nodeDurationOverrides: _dropDurations,
+      nodeFadeOverrides: _dropFades,
       ...rest
     } = item;
     return {
@@ -5235,6 +5246,7 @@ function pruneProgramNodeStates(program: ProgramContainer, cues: VodCueMap): Pro
       ...(Object.keys(nextDurationOverrides).length > 0
         ? { nodeDurationOverrides: nextDurationOverrides }
         : {}),
+      ...(Object.keys(nextFadeOverrides).length > 0 ? { nodeFadeOverrides: nextFadeOverrides } : {}),
     };
   });
   return changed ? { ...program, items } : program;

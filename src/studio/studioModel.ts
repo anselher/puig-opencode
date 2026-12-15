@@ -17,6 +17,7 @@ import {
   podItemsDurationSec,
   roundTandaSec,
 } from '../utils/programTandas';
+import { normalizeFadeMs } from '../utils/transitions';
 import { formatDuration, formatSecCompact, mergeHiddenRanges, roundSec, roundToFrame } from '../utils/formatters';
 
 export type StudioDocKind = 'program' | 'clip';
@@ -316,6 +317,12 @@ function buildNestedTrack(
       const pod = effectivePodId ? podById.get(effectivePodId) : undefined;
       const isAd = overridePodId ? true : node ? isAdBreakNode(node) : true;
       const durationOverridden = item.nodeDurationOverrides?.[nodeId] != null;
+      const hasFadeOverride =
+        Boolean(item.nodeFadeOverrides) &&
+        Object.prototype.hasOwnProperty.call(item.nodeFadeOverrides, nodeId);
+      const fadeMs = normalizeFadeMs(
+        hasFadeOverride ? item.nodeFadeOverrides![nodeId] : node?.fadeMs
+      );
       const groupDur = roundSec(group.reduce((sum, b) => sum + b.durationSec, 0));
       if (groupDur < 0.04) continue;
       const seg = segmentForSource(cueEntry, node?.atSec ?? block.inSec);
@@ -327,6 +334,7 @@ function buildNestedTrack(
       const nestedBadges = ['Interno'];
       if (overridePodId) nestedBadges.push('Tanda cambiada');
       if (durationOverridden) nestedBadges.push('Duración personalizada');
+      if (fadeMs > 0) nestedBadges.push(`◐ ${(fadeMs / 1000).toFixed(2)}s`);
       childBlocks.push({
         id: `nested:${item.id}:node:${nodeId}`,
         kind,
@@ -348,7 +356,7 @@ function buildNestedTrack(
         fullDurationSec: fullPodDur,
         nested: true,
         trimmable: false,
-        fadeMs: node?.fadeMs,
+        fadeMs: fadeMs > 0 ? fadeMs : undefined,
         badges: nestedBadges,
       });
       cursor = roundSec(cursor + groupDur);
@@ -487,6 +495,7 @@ export function buildProgramTimelineModel(
     const fullPodDurationSec = pod
       ? podItemsDurationSec(pod) || pod.targetDurationSec
       : durationSec;
+    const blockFadeMs = normalizeFadeMs(item.fadeMs);
     const sourceSpans: StudioSourceSpan[] = blocks.map((b) => ({
       assetId: b.assetId,
       inSec: roundSec(b.inSec),
@@ -506,7 +515,7 @@ export function buildProgramTimelineModel(
       : null;
     const badges: string[] = [];
     if (content && (trimStartSec > 0.001 || trimEndSec > 0.001)) badges.push('Recortado');
-    if (item.fadeMs && item.fadeMs > 0) badges.push(`◐ ${(item.fadeMs / 1000).toFixed(2)}s`);
+    if (blockFadeMs > 0) badges.push(`◐ ${(blockFadeMs / 1000).toFixed(2)}s`);
     if (kind === 'pod') {
       if (pod) badges.push(`SCTE #${pod.scte35.spliceEventId}`);
       if (item.sourceNodeId) badges.push('Nodo');
@@ -544,7 +553,7 @@ export function buildProgramTimelineModel(
       trimEndSec,
       trimmable: content && Math.max(fullDurationSec, durationSec) > MIN_TRIM_DURATION + 0.001,
       nested: content && Boolean(item.assetId),
-      fadeMs: item.fadeMs,
+      fadeMs: blockFadeMs > 0 ? blockFadeMs : undefined,
       badges: badges.length ? badges : undefined,
     };
     if (kind === 'content') contentBlocks.push(block);
@@ -552,12 +561,12 @@ export function buildProgramTimelineModel(
     if (nestedLayer) nestedTracks.push(nestedLayer.track);
     if (kind === 'content') contentSec = roundSec(contentSec + durationSec);
     else breaksSec = roundSec(breaksSec + durationSec);
-    if (item.fadeMs && item.fadeMs > 0) {
+    if (blockFadeMs > 0) {
       markers.push({
         id: `fade-${item.id}`,
         atSec: cursor,
         kind: 'fade',
-        label: `◐ ${(item.fadeMs / 1000).toFixed(2)}s`,
+        label: `◐ ${(blockFadeMs / 1000).toFixed(2)}s`,
       });
     }
     cursor = roundSec(cursor + durationSec);
@@ -1036,6 +1045,42 @@ export function setProgramNodeHidden(
     items: program.items.map((item) =>
       item.id === itemId
         ? { ...item, nodeStates: { ...(item.nodeStates ?? {}), [nodeId]: !hidden } }
+        : item
+    ),
+  };
+}
+
+export function setProgramItemFade(
+  program: ProgramContainer,
+  itemId: string,
+  fadeMs: number
+): ProgramContainer {
+  const normalized = normalizeFadeMs(fadeMs);
+  return {
+    ...program,
+    items: program.items.map((item) => {
+      if (item.id !== itemId) return item;
+      const { fadeMs: _drop, ...rest } = item;
+      return normalized > 0 ? { ...rest, fadeMs: normalized } : rest;
+    }),
+  };
+}
+
+export function setProgramNodeFade(
+  program: ProgramContainer,
+  itemId: string,
+  nodeId: string,
+  fadeMs: number
+): ProgramContainer {
+  const normalized = normalizeFadeMs(fadeMs);
+  return {
+    ...program,
+    items: program.items.map((item) =>
+      item.id === itemId
+        ? {
+            ...item,
+            nodeFadeOverrides: { ...(item.nodeFadeOverrides ?? {}), [nodeId]: normalized },
+          }
         : item
     ),
   };

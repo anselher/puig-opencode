@@ -406,6 +406,11 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                     const left = block.startSec * pxPerSec;
                     const width = Math.max(3, block.durationSec * pxPerSec);
                     const selected = selectedBlockId === block.id;
+                    const fadeMs = block.fadeMs && block.fadeMs > 0 ? block.fadeMs : 0;
+                    const edgeFadeWidth =
+                      fadeMs > 0
+                        ? Math.min(width * 0.35, Math.max(7, (fadeMs / 1000) * pxPerSec))
+                        : 0;
                     const base =
                       block.kind === 'pod'
                         ? 'bg-amber-600/90 border-amber-300 text-slate-950'
@@ -420,7 +425,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                       <div
                         key={block.id}
                         role="button"
-                        title={`${block.title}${block.subtitle ? ` · ${block.subtitle}` : ''} · ${formatSecCompact(block.durationSec)}`}
+                        title={`${block.title}${block.subtitle ? ` · ${block.subtitle}` : ''} · ${formatSecCompact(block.durationSec)}${fadeMs > 0 ? ` · fundido a negro ${(fadeMs / 1000).toFixed(2)}s por punta` : ''}`}
                         onPointerDown={(event) => event.stopPropagation()}
                         onClick={(event) => {
                           event.stopPropagation();
@@ -439,25 +444,51 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                           <div
                             title="Arrastra para recortar; estira para recuperar material"
                             onPointerDown={(event) => startTrim(event, block, 'left')}
-                            className={`absolute inset-y-0 left-0 w-2 cursor-ew-resize bg-white/75 ${
+                            className={`absolute inset-y-0 left-0 z-[3] w-2 cursor-ew-resize bg-white/75 ${
                               selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                             }`}
                           />
                         )}
+                        {edgeFadeWidth > 0 && (
+                          <>
+                            <div
+                              className="pointer-events-none absolute inset-y-0 left-0 z-0"
+                              style={{
+                                width: edgeFadeWidth,
+                                background: 'linear-gradient(to right, rgba(0,0,0,0.88), rgba(0,0,0,0))',
+                              }}
+                            />
+                            <div
+                              className="pointer-events-none absolute inset-y-0 right-0 z-0"
+                              style={{
+                                width: edgeFadeWidth,
+                                background: 'linear-gradient(to left, rgba(0,0,0,0.88), rgba(0,0,0,0))',
+                              }}
+                            />
+                          </>
+                        )}
                         {block.kind === 'content' || block.kind === 'clip' ? (
                           <Film className="h-2.5 w-2.5 shrink-0 opacity-75" />
                         ) : block.kind === 'pod' ? (
-                          <span className="shrink-0 font-mono text-[9px] font-bold">AD</span>
+                          <span className="relative z-[2] shrink-0 font-mono text-[9px] font-bold">AD</span>
                         ) : null}
-                        {block.nested && <Layers className="h-2.5 w-2.5 shrink-0 opacity-75" />}
-                        <span className="min-w-0 flex-1 truncate">{block.title}</span>
+                        {block.nested && <Layers className="relative z-[2] h-2.5 w-2.5 shrink-0 opacity-75" />}
+                        {fadeMs > 0 && (
+                          <span
+                            className="relative z-[2] shrink-0 rounded bg-black/70 px-0.5 font-mono text-[8px] font-bold text-amber-200"
+                            title={`Fundido a negro ${(fadeMs / 1000).toFixed(2)}s por punta`}
+                          >
+                            {width >= 62 ? `◐ ${(fadeMs / 1000).toFixed(2)}s` : '◐'}
+                          </span>
+                        )}
+                        <span className="relative z-[2] min-w-0 flex-1 truncate">{block.title}</span>
                         {width > 74 && (
-                          <span className="shrink-0 font-mono text-[9px] opacity-80">
+                          <span className="relative z-[2] shrink-0 font-mono text-[9px] opacity-80">
                             {formatSecCompact(block.durationSec)}
                           </span>
                         )}
                         {block.badges && block.badges.length > 0 && width > 120 && (
-                          <span className="shrink-0 rounded bg-black/25 px-1 font-mono text-[8px] opacity-90">
+                          <span className="relative z-[2] shrink-0 rounded bg-black/25 px-1 font-mono text-[8px] opacity-90">
                             {block.badges[0]}
                           </span>
                         )}
@@ -465,7 +496,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                           <div
                             title="Arrastra para recortar; estira para recuperar material"
                             onPointerDown={(event) => startTrim(event, block, 'right')}
-                            className={`absolute inset-y-0 right-0 w-2 cursor-ew-resize bg-white/75 ${
+                            className={`absolute inset-y-0 right-0 z-[3] w-2 cursor-ew-resize bg-white/75 ${
                               selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                             }`}
                           />

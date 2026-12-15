@@ -43,8 +43,10 @@ import {
   resetProgramItemTrim,
   resolvePlaybackAt,
   restoreProgramHiddenTanda,
+  setProgramItemFade,
   setProgramItemHidden,
   setProgramNodeDuration,
+  setProgramNodeFade,
   setProgramNodeHidden,
   setProgramNodePod,
   setProgramPodDuration,
@@ -759,6 +761,17 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
     setSelectedBlockId(null);
   };
 
+  const handleSetBlockFade = (block: StudioBlock, fadeMs: number) => {
+    if (!activeDoc || activeDoc.kind !== 'program') return;
+    mutateProgram(activeDoc.id, (program) => {
+      if (block.itemId) return setProgramItemFade(program, block.itemId, fadeMs);
+      if (block.nested && block.parentItemId && block.sourceNodeId) {
+        return setProgramNodeFade(program, block.parentItemId, block.sourceNodeId, fadeMs);
+      }
+      return program;
+    });
+  };
+
   const handleRestoreHiddenTanda = (tanda: StudioHiddenTanda) => {
     if (!activeDoc || activeDoc.kind !== 'program') return;
     mutateProgram(activeDoc.id, (program) => restoreProgramHiddenTanda(program, tanda));
@@ -1170,6 +1183,7 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             onHideTanda={handleHideTanda}
             onRestoreHiddenTanda={handleRestoreHiddenTanda}
             onInsertPod={handleInsertPod}
+            onSetBlockFade={handleSetBlockFade}
           />
         </div>
 

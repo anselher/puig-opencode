@@ -230,6 +230,8 @@ export interface ProgramSlotItem {
   nodePodOverrides?: Record<string, string>;
   /** Per-appearance duration override (seconds) for a clip node tanda. key = CueNode.id. */
   nodeDurationOverrides?: Record<string, number>;
+  /** Per-appearance fade-to-black override (ms; 0 = hard cut) for a clip node. key = CueNode.id. */
+  nodeFadeOverrides?: Record<string, number>;
   /**
    * Explicit choice of tanda for an `ad_pod` block (including boundary blocks
    * linked to a cue node). Wins over the node's pod when present.

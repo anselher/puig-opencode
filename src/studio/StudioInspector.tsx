@@ -23,6 +23,7 @@ import type {
 } from './studioModel';
 import { formatDuration, formatSecCompact, formatTimecode } from '../utils/formatters';
 import { podItemsDurationSec } from '../utils/programTandas';
+import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 
 interface StudioInspectorProps {
   state: LabWorkspaceState;
@@ -52,6 +53,7 @@ interface StudioInspectorProps {
     placement: 'before' | 'after' | 'end',
     block: StudioBlock | null
   ) => void;
+  onSetBlockFade: (block: StudioBlock, fadeMs: number) => void;
 }
 
 const row = (label: string, value: React.ReactNode) => (
@@ -89,6 +91,7 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   onHideTanda,
   onRestoreHiddenTanda,
   onInsertPod,
+  onSetBlockFade,
 }) => {
   const [tab, setTab] = useState<'inspector' | 'tools'>('inspector');
   const [durationDraft, setDurationDraft] = useState('');
@@ -254,6 +257,13 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   const selectedMaxDuration = selectedBlock
     ? Math.max(1, selectedBlock.fullDurationSec ?? selectedBlock.durationSec)
     : 1;
+  const canEditFade =
+    isProgram &&
+    Boolean(selectedBlock) &&
+    (selectedBlock!.kind === 'pod' ||
+      selectedBlock!.kind === 'slate' ||
+      selectedBlock!.kind === 'bumper');
+  const selectedFadeMs = normalizeFadeMs(selectedBlock?.fadeMs);
 
   const commitSelectedDuration = () => {
     if (!selectedBlock) return;
@@ -507,6 +517,37 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
                         El cambio se aplica a esta ocurrencia del programa. Ocultarla reduce la duración de
                         contenido y tandas (el relleno automático cubre el hueco si queda bajo el objetivo) y
                         puedes restaurarla desde «Tandas ocultas».
+                      </div>
+                    </div>
+                  )}
+
+                  {canEditFade && (
+                    <div className="space-y-1.5 rounded border border-slate-200 p-2 dark:border-[#232D3E]">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">
+                          Fundido a negro (dip)
+                        </span>
+                        <span className="font-mono text-[9px] text-slate-500">
+                          {selectedFadeMs > 0
+                            ? `${(selectedFadeMs / 1000).toFixed(2)} s por punta`
+                            : 'Corte duro'}
+                        </span>
+                      </div>
+                      <select
+                        value={selectedFadeMs}
+                        onChange={(event) => onSetBlockFade(selectedBlock!, Number(event.target.value))}
+                        className={fieldClass}
+                      >
+                        {FADE_OPTIONS_MS.map((ms) => (
+                          <option key={ms} value={ms}>
+                            {ms === 0 ? 'Corte duro (sin fundido)' : `${(ms / 1000).toFixed(2)} s`}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        El dip se pega a las puntas de este bloque y de su grupo contiguo de interrupciones:
+                        una salida a negro antes del corte y una entrada desde negro después. Si dos bloques
+                        quedan pegados, comparten el fundido sin dip intermedio.
                       </div>
                     </div>
                   )}

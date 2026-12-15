@@ -1,5 +1,6 @@
 import type { AdPod, CueNode, ProgramSlotItem } from '../types/playout';
 import { isAdBreakNode } from './cueNodes';
+import { normalizeFadeMs } from './transitions';
 
 export function roundTandaSec(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -54,6 +55,7 @@ export interface EffectiveNodeTanda {
   isAd: boolean;
   podOverride: boolean;
   durationOverrideSec?: number;
+  fadeMs: number;
 }
 
 /** Resuelve la tanda efectiva de un nodo interno para esta ocurrencia del programa. */
@@ -64,11 +66,16 @@ export function effectiveNodeTanda(item: ProgramSlotItem, node: CueNode): Effect
     typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0
       ? roundTandaSec(rawDuration)
       : undefined;
+  const fadeOverrides = item.nodeFadeOverrides;
+  const hasFadeOverride =
+    Boolean(fadeOverrides) && Object.prototype.hasOwnProperty.call(fadeOverrides, node.id);
+  const fadeMs = normalizeFadeMs(hasFadeOverride ? fadeOverrides![node.id] : node.fadeMs);
   return {
     podId: overridePodId || node.podId,
     isAd: overridePodId ? true : isAdBreakNode(node),
     podOverride: Boolean(overridePodId),
     durationOverrideSec,
+    fadeMs,
   };
 }
 
