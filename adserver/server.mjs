@@ -181,20 +181,21 @@ function decide(payload, options = {}) {
     return base;
   }
 
-  let candidates = state.creatives.filter((c) => isCreativeEligible(c, ctx));
+  let eligibleCreatives = state.creatives.filter((c) => isCreativeEligible(c, ctx));
   if (Array.isArray(pool.creativeIds) && pool.creativeIds.length > 0) {
     const allowed = new Set(pool.creativeIds);
-    candidates = candidates.filter((c) => allowed.has(c.id));
+    eligibleCreatives = eligibleCreatives.filter((c) => allowed.has(c.id));
   }
-  candidates = candidates.filter((c) => Number(c.durationSec) <= requested + 0.01);
-
-  if (candidates.length === 0) {
+  if (eligibleCreatives.length === 0) {
     base.message = 'Sin creativos elegibles para esta pausa (fechas, targeting o pacing).';
     return base;
   }
+  const candidates = eligibleCreatives.filter(
+    (c) => Number(c.durationSec) <= requested + 0.01
+  );
 
   const scores = new Map();
-  for (const c of candidates) {
+  for (const c of eligibleCreatives) {
     scores.set(c.id, Number(state.cursors[c.id]?.score) || 0);
   }
 
@@ -224,12 +225,19 @@ function decide(payload, options = {}) {
   if (pool.mode === 'ordered') {
     // La lista del editor manda: si un creativo aparece dos veces a prop?sito,
     // se emite dos veces. `used` solo frena que la rotaci?n de relleno lo
-    // repita por su cuenta.
+    // repita por su cuenta. Si el ?ltimo creativo no cabe completo en el
+    // objetivo elegido por el operador, se recorta al sobrante exacto.
     for (const cid of pool.creativeIds || []) {
       if (remaining < 1) break;
-      const c = candidates.find((x) => x.id === cid);
-      if (!c || Number(c.durationSec) > remaining + 0.01) continue;
-      pushSpot(c);
+      const c = eligibleCreatives.find((x) => x.id === cid);
+      if (!c) continue;
+      const dur = Number(c.durationSec) || 0;
+      if (dur <= remaining + 0.01) {
+        pushSpot(c);
+      } else if (remaining >= 1) {
+        pushSpot({ ...c, durationSec: remaining });
+        break;
+      }
     }
   }
 

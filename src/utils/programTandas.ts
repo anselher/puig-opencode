@@ -13,12 +13,21 @@ export function podItemsDurationSec(pod: AdPod | undefined): number {
   return roundTandaSec(pod.items.reduce((sum, item) => sum + (Number(item.durationSec) || 0), 0));
 }
 
-/** Tope de duración de una tanda explícita del programa, si tiene override. */
+/**
+ * Tope efectivo de una tanda explícita: manda el objetivo elegido por el
+ * operador (targetDurationSec) y, si existe, el override de esta ocurrencia.
+ * Si los creativos suman más que el objetivo, el sobrante se corta.
+ */
 export function podInstanceLimitSec(item: ProgramSlotItem, pod: AdPod | undefined): number | undefined {
+  const total = pod ? podItemsDurationSec(pod) : undefined;
+  const target = pod ? roundTandaSec(Number(pod.targetDurationSec) || 0) : 0;
+  let limit =
+    target > 0 ? Math.min(total && total > 0 ? total : target, target) : total;
   const custom = Number(item.instanceDurationSec);
-  if (!Number.isFinite(custom) || custom <= 0) return undefined;
-  const total = pod ? podItemsDurationSec(pod) : custom;
-  return Math.max(0, roundTandaSec(Math.min(total, custom)));
+  if (Number.isFinite(custom) && custom > 0) {
+    limit = Math.min(limit ?? custom, custom);
+  }
+  return limit != null ? Math.max(0, roundTandaSec(limit)) : undefined;
 }
 
 /**
@@ -85,8 +94,10 @@ export function nodePodLimitSec(
   pod: AdPod | undefined,
   fallbackDurationSec?: number
 ): number | undefined {
-  if (eff.durationOverrideSec == null) return undefined;
   if (!pod) return eff.durationOverrideSec;
-  const total = podItemsDurationSec(pod) || fallbackDurationSec || eff.durationOverrideSec;
-  return Math.max(0, roundTandaSec(Math.min(total, eff.durationOverrideSec)));
+  const total = podItemsDurationSec(pod) || fallbackDurationSec || 0;
+  const target = roundTandaSec(Number(pod.targetDurationSec) || 0);
+  let limit = target > 0 ? Math.min(total > 0 ? total : target, target) : total;
+  if (eff.durationOverrideSec != null) limit = Math.min(limit || eff.durationOverrideSec, eff.durationOverrideSec);
+  return limit > 0 ? Math.max(0, roundTandaSec(limit)) : eff.durationOverrideSec;
 }

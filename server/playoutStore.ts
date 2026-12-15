@@ -490,8 +490,9 @@ export function reconcileAdAvailMediaDurations(
           .filter((item) => !item.autoFiller)
           .reduce((sum, item) => sum + Math.max(0, Number(item.durationSec) || 0), 0) * 1000
       ) / 1000;
-    const oldTarget = Math.max(1, Math.round(Number(avail.targetDurationSec) || 0));
-    const target = Math.max(oldTarget, Math.ceil(contentSum));
+    // El objetivo de la tanda lo decide el operador: no se amplía solo.
+    // Si los creativos suman más, queda overflow y el sobrante se corta.
+    const target = Math.max(1, Math.round(Number(avail.targetDurationSec) || 0));
     const actualContentSec = contentSum;
     const slatePaddingSec = Math.round(Math.max(0, target - contentSum) * 1000) / 1000;
     const overflowSec = Math.round(Math.max(0, contentSum - target) * 1000) / 1000;
