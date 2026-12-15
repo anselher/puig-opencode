@@ -36,6 +36,7 @@ import {
   cloneClipDraft,
   cloneProgram,
   findBlockById,
+  findProgramInternalCuts,
   flattenBlocks,
   insertProgramPodAtBlock,
   programKey,
@@ -59,6 +60,9 @@ import { StudioTimeline } from './StudioTimeline';
 import { StudioViewer } from './StudioViewer';
 import { StudioToolbox } from './StudioToolbox';
 import { StudioInspector } from './StudioInspector';
+import { podItemsDurationSec } from '../utils/programTandas';
+import { normalizeFadeMs } from '../utils/transitions';
+import { formatDuration } from '../utils/formatters';
 
 interface StudioSectionProps {
   state: LabWorkspaceState;
@@ -829,6 +833,287 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
     mutateClip(activeDoc.id, (draft) => ({ ...draft, hiddenRanges: [] }));
   };
 
+  const handleAddClipNode = (assetId: string, node: CueNode) => {
+    mutateClip(assetId, (draft) => ({
+      ...draft,
+      nodes: [...draft.nodes, node].sort((a, b) => a.atSec - b.atSec),
+    }));
+  };
+
+  const handleUpdateClipNode = (
+    assetId: string,
+    nodeId: string,
+    patch: Partial<CueNode>
+  ) => {
+    mutateClip(assetId, (draft) => ({
+      ...draft,
+      nodes: draft.nodes
+        .map((node) => {
+          if (node.id !== nodeId) return node;
+          const merged: CueNode = { ...node, ...patch };
+          for (const key of Object.keys(patch) as Array<keyof CueNode>) {
+            if (patch[key] === undefined) delete (merged as unknown as Record<string, unknown>)[key];
+          }
+          return merged;
+        })
+        .sort((a, b) => a.atSec - b.atSec),
+    }));
+  };
+
+  const handleDeleteClipNode = (assetId: string, nodeId: string) => {
+    mutateClip(assetId, (draft) => ({
+      ...draft,
+      nodes: draft.nodes.filter((node) => node.id !== nodeId),
+    }));
+  };
+
+  const programCuts = useMemo(
+    () => (activeProgram ? findProgramInternalCuts(activeProgram, previewCues) : []),
+    [activeProgram, previewCues]
+  );
+  const [autoNodesOpen, setAutoNodesOpen] = useState(false);
+  const [autoNodesCount, setAutoNodesCount] = useState('1');
+  const [autoNodesPodId, setAutoNodesPodId] = useState(state.ad.pods[0]?.id ?? '');
+  const [autoNodesAtStart, setAutoNodesAtStart] = useState(false);
+  const [autoNodesAtEnd, setAutoNodesAtEnd] = useState(false);
+  const [autoNodesBoundaryKind, setAutoNodesBoundaryKind] = useState<'pod' | 'asset'>('pod');
+  const [autoNodesBoundaryAssetId, setAutoNodesBoundaryAssetId] = useState(
+    state.metadataConfig.autoFillerAssetId ?? ''
+  );
+  const [autoNodesError, setAutoNodesError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (state.ad.pods.length > 0 && !state.ad.pods.some((pod) => pod.id === autoNodesPodId)) {
+      setAutoNodesPodId(state.ad.pods[0].id);
+    }
+  }, [state.ad.pods, autoNodesPodId]);
+
+  const autoBoundaryAssets = useMemo(
+    () =>
+      state.sources.filter(
+        (asset) =>
+          (asset.status ?? 'active') === 'active' &&
+          (asset.kind === 'slate' ||
+            asset.kind === 'bumper' ||
+            asset.kind === 'promo' ||
+            asset.id === state.metadataConfig.autoFillerAssetId ||
+            (asset.tags ?? []).some((tag) => /continuidad|filler|relleno|bumper|slate/i.test(tag)))
+      ),
+    [state.sources, state.metadataConfig.autoFillerAssetId]
+  );
+
+  const openAutoNodes = () => {
+    if (!activeProgram || activeDoc?.kind !== 'program') return;
+    setAutoNodesError(null);
+    setAutoNodesCount('1');
+    setAutoNodesAtStart(false);
+    setAutoNodesAtEnd(false);
+    setAutoNodesBoundaryKind('pod');
+    if (
+      autoBoundaryAssets.length > 0 &&
+      !autoBoundaryAssets.some((asset) => asset.id === autoNodesBoundaryAssetId)
+    ) {
+      setAutoNodesBoundaryAssetId(
+        autoBoundaryAssets.find((asset) => asset.id === state.metadataConfig.autoFillerAssetId)?.id ??
+          autoBoundaryAssets[0].id
+      );
+    }
+    if (state.ad.pods.length > 0 && !state.ad.pods.some((pod) => pod.id === autoNodesPodId)) {
+      setAutoNodesPodId(state.ad.pods[0].id);
+    }
+    setAutoNodesOpen(true);
+  };
+
+  const pickEvenly = <T,>(list: T[], count: number): T[] => {
+    if (count <= 0 || list.length === 0) return [];
+    if (count >= list.length) return list;
+    if (count === 1) return [list[Math.floor(list.length / 2)]];
+    const indices = new Set<number>();
+    for (let i = 0; i < count; i += 1) {
+      let idx = Math.round((i * (list.length - 1)) / (count - 1));
+      while (indices.has(idx) && idx < list.length - 1) idx += 1;
+      while (indices.has(idx) && idx > 0) idx -= 1;
+      indices.add(idx);
+    }
+    return [...indices].sort((a, b) => a - b).map((idx) => list[idx]);
+  };
+
+  const applyAutoCutNodes = () => {
+    if (!activeProgram || activeDoc?.kind !== 'program') return;
+    const pod = state.ad.pods.find((candidate) => candidate.id === autoNodesPodId) ?? state.ad.pods[0];
+    const cuts = findProgramInternalCuts(activeProgram, previewCues);
+    const boundaryAsset =
+      state.sources.find((asset) => asset.id === autoNodesBoundaryAssetId) ??
+      state.sources.find((asset) => asset.id === state.metadataConfig.autoFillerAssetId) ??
+      state.sources.find((asset) => asset.kind === 'slate');
+    const wantBoundaries = autoNodesAtStart || autoNodesAtEnd;
+    const needPod = cuts.length > 0 || (wantBoundaries && autoNodesBoundaryKind === 'pod');
+    if (needPod && !pod) {
+      setAutoNodesError('No hay tandas disponibles para insertar.');
+      return;
+    }
+    if (wantBoundaries && autoNodesBoundaryKind === 'asset' && !boundaryAsset) {
+      setAutoNodesError('No hay un activo de continuidad disponible.');
+      return;
+    }
+    const parseCount = Math.round(Number(autoNodesCount) || 1);
+    const count =
+      cuts.length > 0 ? Math.max(1, Math.min(cuts.length, parseCount)) : 0;
+    const chosen = cuts.length > 0 ? pickEvenly(cuts, count) : [];
+    if (chosen.length === 0 && !wantBoundaries) {
+      setAutoNodesError(
+        cuts.length === 0
+          ? 'El programa no tiene cortes internos libres. Puedes marcar «Al inicio» o «Al final».'
+          : 'Indica al menos un nodo o marca inicio/fin.'
+      );
+      return;
+    }
+    const safePod = pod ?? state.ad.pods[0];
+    const podTotal = safePod ? podItemsDurationSec(safePod) || safePod.targetDurationSec : 0;
+    const podTarget = safePod ? Number(safePod.targetDurationSec) || 0 : 0;
+    const podDur =
+      Math.round(
+        (podTarget > 0 ? Math.min(podTotal > 0 ? podTotal : podTarget, podTarget) : podTotal) * 1000
+      ) / 1000;
+    const nodeDuration = Math.max(5, Math.round(podTarget || podDur || 180));
+    const fadeMs = normalizeFadeMs(state.metadataConfig.adBreakFadeDefaultMs ?? 0);
+    const nextClipDrafts: Record<string, ClipDraft> = { ...clipDraftsRef.current };
+    const nextClipBaselines: Record<string, ClipDraft> = { ...clipBaselinesRef.current };
+    const manualItems = activeProgram.items
+      .filter((item) => !item.autoGenerated)
+      .map((item) => ({ ...item }));
+    const autoItems = activeProgram.items
+      .filter((item) => item.autoGenerated)
+      .map((item) => ({ ...item }));
+    const touchedAssets = new Set<string>();
+    let programChanged = false;
+    const makeNodeId = (nodes: CueNode[]) => {
+      let id = `node-${Math.floor(10000 + Math.random() * 90000)}`;
+      while (nodes.some((node) => node.id === id)) {
+        id = `node-${Math.floor(10000 + Math.random() * 90000)}`;
+      }
+      return id;
+    };
+    for (const cut of chosen) {
+      if (!safePod) continue;
+      let nodeId: string | undefined;
+      if (cut.assetId && cut.sourceAtSec != null) {
+        let draft = nextClipDrafts[cut.assetId];
+        if (!draft) {
+          draft = clipDraftFromCue(cut.assetId, state.cues[cut.assetId]);
+          nextClipBaselines[cut.assetId] = cloneClipDraft(draft);
+        }
+        const existing = draft.nodes.find((node) => Math.abs(node.atSec - cut.sourceAtSec!) <= 0.2);
+        if (existing) {
+          nodeId = existing.id;
+        } else {
+          nodeId = makeNodeId(draft.nodes);
+          const node: CueNode = {
+            id: nodeId,
+            atSec: cut.sourceAtSec,
+            type: 'ad_break',
+            podId: safePod.id,
+            durationSec: nodeDuration,
+            scte35EventId: String(safePod.scte35.spliceEventId),
+            note: safePod.name,
+            enabledByDefault: true,
+            ...(fadeMs > 0 ? { fadeMs } : {}),
+          };
+          draft = {
+            ...draft,
+            nodes: [...draft.nodes, node].sort((a, b) => a.atSec - b.atSec),
+          };
+          nextClipDrafts[cut.assetId] = draft;
+          touchedAssets.add(cut.assetId);
+        }
+      }
+      if ((cut.kind === 'seam' || cut.kind === 'clip-seam') && cut.beforeItemId) {
+        const idx = manualItems.findIndex((item) => item.id === cut.beforeItemId);
+        if (idx >= 0) {
+          const item: ProgramContainer['items'][number] = {
+            id: `studio-pod-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            itemType: 'ad_pod',
+            podId: safePod.id,
+            title: safePod.name,
+            durationSec: podDur,
+            scteEmitCueOut: true,
+            scteEmitCueIn: true,
+            scteEventId: String(safePod.scte35.spliceEventId),
+            ...(cut.kind === 'seam' && cut.assetId && nodeId
+              ? { sourceNodeId: nodeId, sourceAssetId: cut.assetId }
+              : {}),
+            ...(fadeMs > 0 ? { fadeMs } : {}),
+          };
+          manualItems.splice(idx, 0, item);
+          programChanged = true;
+        }
+      }
+    }
+    const makeBoundaryBlock = (): ProgramContainer['items'][number] | null => {
+      if (autoNodesBoundaryKind === 'asset') {
+        if (!boundaryAsset) return null;
+        const assetDur = Math.max(1, Number(boundaryAsset.durationSec) || 0);
+        return {
+          id: `studio-boundary-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          itemType: boundaryAsset.kind === 'bumper' ? 'bumper' : 'slate',
+          assetId: boundaryAsset.id,
+          title: boundaryAsset.title,
+          durationSec: assetDur,
+          inSec: 0,
+          outSec: assetDur,
+        };
+      }
+      if (!safePod) return null;
+      return {
+        id: `studio-pod-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        itemType: 'ad_pod',
+        podId: safePod.id,
+        title: safePod.name,
+        durationSec: podDur,
+        scteEmitCueOut: true,
+        scteEmitCueIn: true,
+        scteEventId: String(safePod.scte35.spliceEventId),
+        ...(fadeMs > 0 ? { fadeMs } : {}),
+      };
+    };
+    if (autoNodesAtStart) {
+      const block = makeBoundaryBlock();
+      if (block) {
+        manualItems.unshift(block);
+        programChanged = true;
+      }
+    }
+    if (autoNodesAtEnd) {
+      const block = makeBoundaryBlock();
+      if (block) {
+        manualItems.push(block);
+        programChanged = true;
+      }
+    }
+    if (touchedAssets.size === 0 && !programChanged) {
+      setAutoNodesError('No se pudo insertar ningún nodo en los cortes seleccionados.');
+      return;
+    }
+    const nextProgramItems = [...manualItems, ...autoItems];
+    pushUndo({
+      key: programKey(activeProgram.id),
+      kind: 'program',
+      snapshot: cloneProgram(activeProgram),
+    });
+    const nextProgram: ProgramContainer = {
+      ...activeProgram,
+      items: nextProgramItems,
+      updatedAt: new Date().toISOString(),
+    };
+    setProgramDrafts((prev) => ({ ...prev, [activeProgram.id]: nextProgram }));
+    if (touchedAssets.size > 0) {
+      setClipDrafts(nextClipDrafts);
+      setClipBaselines(nextClipBaselines);
+    }
+    setAutoNodesOpen(false);
+    setAutoNodesError(null);
+  };
+
   const handleTrimStart = (block: StudioBlock, edge: 'left' | 'right') => {
     if (!activeDoc || !model) return;
     setPlaying(false);
@@ -998,6 +1283,25 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
 
   const tabIcon = (doc: StudioDocTab) =>
     doc.kind === 'program' ? <Clapperboard className="h-3.5 w-3.5" /> : <Film className="h-3.5 w-3.5" />;
+  const autoNodesResolvedCount = Math.max(
+    1,
+    Math.min(Math.max(1, programCuts.length), Math.round(Number(autoNodesCount) || 1))
+  );
+  const previewAutoCuts = autoNodesOpen ? pickEvenly(programCuts, autoNodesResolvedCount) : [];
+  const autoNodesPod =
+    state.ad.pods.find((pod) => pod.id === autoNodesPodId) ?? state.ad.pods[0] ?? null;
+  const autoBoundaryAsset =
+    autoBoundaryAssets.find((asset) => asset.id === autoNodesBoundaryAssetId) ??
+    autoBoundaryAssets.find((asset) => asset.id === state.metadataConfig.autoFillerAssetId) ??
+    autoBoundaryAssets[0] ??
+    null;
+  const canApplyAutoNodes = Boolean(
+    activeProgram &&
+      activeDoc?.kind === 'program' &&
+      ((programCuts.length > 0 && autoNodesPod) ||
+        ((autoNodesAtStart || autoNodesAtEnd) &&
+          (autoNodesBoundaryKind === 'pod' ? Boolean(autoNodesPod) : Boolean(autoBoundaryAsset))))
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
@@ -1171,6 +1475,7 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             activeClipDraft={activeClipDraft}
             activeClipAsset={activeClipAsset}
             model={model}
+            playheadSec={playheadSec}
             selectedBlock={selectedBlock}
             dirty={activeDirty}
             tool={tool}
@@ -1191,6 +1496,10 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
             onInsertPod={handleInsertPod}
             onSetBlockFade={handleSetBlockFade}
             onSetProgramTargetMinutes={handleSetProgramTargetMinutes}
+            onAddClipNode={handleAddClipNode}
+            onUpdateClipNode={handleUpdateClipNode}
+            onDeleteClipNode={handleDeleteClipNode}
+            onOpenAutoNodes={activeDoc?.kind === 'program' ? openAutoNodes : undefined}
           />
         </div>
 
@@ -1211,6 +1520,8 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
               onTrimStart={handleTrimStart}
               onTrimMove={handleTrimMove}
               onTrimEnd={handleTrimEnd}
+              onOpenAutoNodes={activeDoc?.kind === 'program' ? openAutoNodes : undefined}
+              internalCutsAvailable={activeDoc?.kind === 'program' ? programCuts.length : undefined}
             />
           ) : (
             <div className="flex h-full items-center justify-center rounded-[3px] border border-dashed border-slate-300 text-[11px] text-slate-500 dark:border-[#2C384D] dark:text-slate-400">
@@ -1219,6 +1530,181 @@ export const StudioSection: React.FC<StudioSectionProps> = ({
           )}
         </div>
       </div>
+
+      {autoNodesOpen && activeDoc?.kind === 'program' && activeProgram && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onPointerDown={() => setAutoNodesOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-[4px] border border-slate-300 bg-white p-3 text-[11px] text-slate-800 shadow-2xl dark:border-[#2C384D] dark:bg-[#131820] dark:text-slate-100"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <div className="mb-2 flex items-start justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold">Agregar nodos y bloques</div>
+                <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                  Programa «{activeProgram.title}» · {programCuts.length} corte(s) interno(s) disponible(s).
+                  Puedes repartir nodos entre cortes libres y/o agregar bloques al inicio o al final.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAutoNodesOpen(false)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1B2433]"
+                title="Cerrar"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2 rounded border border-slate-200 p-2 dark:border-[#232D3E]">
+                <label className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={autoNodesAtStart}
+                    onChange={(event) => setAutoNodesAtStart(event.target.checked)}
+                  />
+                  Al inicio (intro)
+                </label>
+                <label className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={autoNodesAtEnd}
+                    onChange={(event) => setAutoNodesAtEnd(event.target.checked)}
+                  />
+                  Al final (outro / cierre)
+                </label>
+                {(autoNodesAtStart || autoNodesAtEnd) && (
+                  <>
+                    <label className="block space-y-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                      <span>Qué insertar en inicio/fin</span>
+                      <select
+                        value={autoNodesBoundaryKind}
+                        onChange={(event) =>
+                          setAutoNodesBoundaryKind(event.target.value as 'pod' | 'asset')
+                        }
+                        className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-[10px] text-slate-800 outline-none focus:border-blue-500 dark:border-[#2C384D] dark:bg-[#0F141C] dark:text-slate-200"
+                      >
+                        <option value="pod">Tanda seleccionada</option>
+                        <option value="asset">Continuidad / bumper / slate</option>
+                      </select>
+                    </label>
+                    {autoNodesBoundaryKind === 'asset' && (
+                      <label className="block space-y-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                        <span>Activo de continuidad</span>
+                        <select
+                          value={autoBoundaryAsset?.id ?? ''}
+                          onChange={(event) => setAutoNodesBoundaryAssetId(event.target.value)}
+                          className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-[10px] text-slate-800 outline-none focus:border-blue-500 dark:border-[#2C384D] dark:bg-[#0F141C] dark:text-slate-200"
+                        >
+                          {autoBoundaryAssets.map((asset) => (
+                            <option key={asset.id} value={asset.id}>
+                              {asset.title} · {formatDuration(asset.durationSec)} · {asset.kind}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </>
+                )}
+                <div className="col-span-2 text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  Ideal para intros/outros: se insertan como bloque al principio o al final del programa, sin
+                  tocar los nodos internos del clip. Para continuidad elige un bumper, slate o promo del
+                  catálogo.
+                </div>
+              </div>
+
+              <label className="block space-y-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                <span>
+                  {programCuts.length > 0
+                    ? `Nodos en cortes internos (1–${programCuts.length})`
+                    : 'Nodos en cortes internos (sin cortes libres)'}
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={Math.max(1, programCuts.length)}
+                  step={1}
+                  disabled={programCuts.length === 0}
+                  value={autoNodesCount}
+                  onChange={(event) => setAutoNodesCount(event.target.value)}
+                  className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-[10px] text-slate-800 outline-none focus:border-blue-500 disabled:opacity-40 dark:border-[#2C384D] dark:bg-[#0F141C] dark:text-slate-200"
+                />
+              </label>
+              {programCuts.length === 0 && (
+                <div className="rounded border border-dashed border-slate-300 px-2 py-1.5 text-[10px] text-slate-500 dark:border-[#2C384D]">
+                  No hay cortes internos libres (los que ya tienen nodo o bloque no se duplican). Aún puedes
+                  agregar un bloque al inicio o al final.
+                </div>
+              )}
+              <label className="block space-y-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                <span>Tanda para los cortes internos</span>
+                <select
+                  value={autoNodesPod?.id ?? ''}
+                  onChange={(event) => setAutoNodesPodId(event.target.value)}
+                  className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-[10px] text-slate-800 outline-none focus:border-blue-500 dark:border-[#2C384D] dark:bg-[#0F141C] dark:text-slate-200"
+                >
+                  {state.ad.pods.map((pod) => (
+                    <option key={pod.id} value={pod.id}>
+                      {pod.name} · {formatDuration(podItemsDurationSec(pod) || pod.targetDurationSec)} ·{' '}
+                      {pod.items.length} spots
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {programCuts.length > 0 && previewAutoCuts.length > 0 && (
+                <div className="max-h-36 space-y-0.5 overflow-y-auto rounded border border-slate-200 p-1.5 dark:border-[#232D3E]">
+                  <div className="mb-1 font-mono text-[9px] uppercase text-slate-500">
+                    Cortes internos seleccionados:
+                  </div>
+                  {previewAutoCuts.map((cut) => (
+                    <div key={cut.key} className="flex items-center justify-between gap-2 text-[10px]">
+                      <span className="truncate text-slate-700 dark:text-slate-200">{cut.label}</span>
+                      <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                        {formatDuration(cut.programAtSec)}
+                      </span>
+                    </div>
+                  ))}
+                  {programCuts.length > previewAutoCuts.length && (
+                    <div className="pt-0.5 font-mono text-[9px] text-slate-500">
+                      + {programCuts.length - previewAutoCuts.length} corte(s) libres sin usar
+                    </div>
+                  )}
+                </div>
+              )}
+              {autoNodesError && (
+                <div className="rounded border border-rose-300 bg-rose-50 px-2 py-1 text-[10px] text-rose-700 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-300">
+                  {autoNodesError}
+                </div>
+              )}
+              <div className="flex justify-end gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setAutoNodesOpen(false)}
+                  className="rounded border border-slate-300 px-2.5 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-[#2C384D] dark:text-slate-200 dark:hover:bg-[#1B2433]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!canApplyAutoNodes}
+                  onClick={applyAutoCutNodes}
+                  className="rounded bg-[#2F6FED] px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-blue-500 disabled:opacity-40"
+                >
+                  Agregar
+                </button>
+              </div>
+              <div className="text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
+                Los nodos internos se crean en el clip (visibles también en Marcador y Programas) y, en
+                fronteras entre capítulos, su bloque de tanda en el programa. Inicio/fin son bloques del
+                programa. Después pulsa Guardar en el programa.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

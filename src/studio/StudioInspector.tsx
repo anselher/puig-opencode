@@ -13,7 +13,8 @@ import {
   Scissors,
   Trash2,
 } from 'lucide-react';
-import type { AdPod, LabWorkspaceState, MediaAsset, ProgramContainer } from '../types/playout';
+import type { AdPod, CueNode, LabWorkspaceState, MediaAsset, ProgramContainer } from '../types/playout';
+import { isAdBreakNode } from '../utils/cueNodes';
 import type {
   ClipDraft,
   StudioBlock,
@@ -21,6 +22,7 @@ import type {
   StudioHiddenTanda,
   StudioTimelineModel,
 } from './studioModel';
+import { resolvePlaybackAt } from './studioModel';
 import { formatDuration, formatSecCompact, formatTimecode } from '../utils/formatters';
 import { podItemsDurationSec } from '../utils/programTandas';
 import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
@@ -32,6 +34,7 @@ interface StudioInspectorProps {
   activeClipDraft: ClipDraft | null;
   activeClipAsset: MediaAsset | null;
   model: StudioTimelineModel | null;
+  playheadSec: number;
   selectedBlock: StudioBlock | null;
   dirty: boolean;
   tool: 'select' | 'trim';
@@ -55,6 +58,10 @@ interface StudioInspectorProps {
   ) => void;
   onSetBlockFade: (block: StudioBlock, fadeMs: number) => void;
   onSetProgramTargetMinutes: (minutes: number) => void;
+  onAddClipNode: (assetId: string, node: CueNode) => void;
+  onUpdateClipNode: (assetId: string, nodeId: string, patch: Partial<CueNode>) => void;
+  onDeleteClipNode: (assetId: string, nodeId: string) => void;
+  onOpenAutoNodes?: () => void;
 }
 
 const row = (label: string, value: React.ReactNode) => (
@@ -76,6 +83,7 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   activeClipDraft,
   activeClipAsset,
   model,
+  playheadSec,
   selectedBlock,
   dirty,
   tool,
@@ -94,11 +102,28 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
   onInsertPod,
   onSetBlockFade,
   onSetProgramTargetMinutes,
+  onAddClipNode,
+  onUpdateClipNode,
+  onDeleteClipNode,
+  onOpenAutoNodes,
 }) => {
   const [tab, setTab] = useState<'inspector' | 'tools'>('inspector');
   const [durationDraft, setDurationDraft] = useState('');
   const [insertPodId, setInsertPodId] = useState(state.ad.pods[0]?.id ?? '');
   const [insertDuration, setInsertDuration] = useState('');
+  const [nodeEditorOpen, setNodeEditorOpen] = useState(false);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [nodeAtInput, setNodeAtInput] = useState('');
+  const [nodeTypeInput, setNodeTypeInput] = useState<'ad_break' | 'slate_filler'>('ad_break');
+  const [nodePodIdInput, setNodePodIdInput] = useState(state.ad.pods[0]?.id ?? '');
+  const [nodeDurationInput, setNodeDurationInput] = useState('');
+  const [nodeNoteInput, setNodeNoteInput] = useState('');
+  const [nodeFadeInput, setNodeFadeInput] = useState(0);
+
+  useEffect(() => {
+    setNodeEditorOpen(false);
+    setEditingNodeId(null);
+  }, [activeDoc?.key]);
 
   useEffect(() => {
     if (selectedBlock?.id) setTab('inspector');
@@ -116,7 +141,10 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
     if (state.ad.pods.length > 0 && !state.ad.pods.some((pod) => pod.id === insertPodId)) {
       setInsertPodId(state.ad.pods[0].id);
     }
-  }, [state.ad.pods, insertPodId]);
+    if (state.ad.pods.length > 0 && !state.ad.pods.some((pod) => pod.id === nodePodIdInput)) {
+      setNodePodIdInput(state.ad.pods[0].id);
+    }
+  }, [state.ad.pods, insertPodId, nodePodIdInput]);
 
   const renderHeader = () => (
     <div className="shrink-0 flex items-center justify-between gap-1 border-b border-slate-300 dark:border-[#232D3E] bg-[#DFE5EE] dark:bg-[#161D28] px-1.5 py-1">
@@ -307,6 +335,82 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
       ? selectedBlock
       : null;
   const hiddenTandas = model.hiddenTandas ?? [];
+  const playheadSourceTime =
+    !isProgram && model ? resolvePlaybackAt(model, playheadSec)?.sourceTime ?? 0 : 0;
+  const clipNodePod = state.ad.pods.find((pod) => pod.id === nodePodIdInput) ?? state.ad.pods[0];
+  const openAddClipNode = () => {
+    setEditingNodeId(null);
+    setNodeEditorOpen(true);
+    setNodeAtInput(String(Math.round(playheadSourceTime * 100) / 100));
+    setNodeTypeInput('ad_break');
+    setNodePodIdInput(clipNodePod?.id ?? state.ad.pods[0]?.id ?? '');
+    setNodeDurationInput('');
+    setNodeNoteInput('');
+    setNodeFadeInput(normalizeFadeMs(state.metadataConfig.adBreakFadeDefaultMs ?? 0));
+  };
+  const openEditClipNode = (node: CueNode) => {
+    setEditingNodeId(node.id);
+    setNodeEditorOpen(true);
+    setNodeAtInput(String(Math.round(node.atSec * 100) / 100));
+    setNodeTypeInput(isAdBreakNode(node) ? 'ad_break' : 'slate_filler');
+    setNodePodIdInput(node.podId ?? clipNodePod?.id ?? state.ad.pods[0]?.id ?? '');
+    setNodeDurationInput(String(Math.round(node.durationSec * 10) / 10));
+    setNodeNoteInput(node.note ?? '');
+    setNodeFadeInput(normalizeFadeMs(node.fadeMs));
+  };
+  const submitClipNode = () => {
+    if (!activeClipAsset || !activeClipDraft) return;
+    const maxDur = Math.max(0.04, Number(activeClipAsset.durationSec) || 0);
+    const parsedAt = Number(nodeAtInput.replace(',', '.'));
+    const atSec = Math.max(
+      0.04,
+      Math.min(maxDur - 0.04, Number.isFinite(parsedAt) ? parsedAt : playheadSourceTime)
+    );
+    const isAd = nodeTypeInput === 'ad_break';
+    const pod = state.ad.pods.find((candidate) => candidate.id === nodePodIdInput) ?? state.ad.pods[0];
+    const podDur = pod ? podItemsDurationSec(pod) || pod.targetDurationSec : 0;
+    const fallbackDur = isAd ? Math.max(5, Math.round(Number(pod?.targetDurationSec) || podDur || 180)) : 60;
+    const parsedDur = Number(nodeDurationInput.replace(',', '.'));
+    const durationSec = Math.max(
+      5,
+      Math.round(Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : fallbackDur)
+    );
+    const fadeMs = normalizeFadeMs(nodeFadeInput);
+    const note =
+      nodeNoteInput.trim() || (isAd ? pod?.name ?? 'Corte comercial' : 'Slate / Continuidad');
+    if (editingNodeId) {
+      const patch: Partial<CueNode> = {
+        atSec,
+        type: isAd ? 'ad_break' : 'slate_filler',
+        durationSec,
+        note,
+        fadeMs,
+        ...(isAd && pod
+          ? { podId: pod.id, scte35EventId: String(pod.scte35.spliceEventId) }
+          : { podId: undefined, scte35EventId: undefined }),
+      };
+      onUpdateClipNode(activeClipAsset.id, editingNodeId, patch);
+    } else {
+      const usedIds = new Set(activeClipDraft.nodes.map((node) => node.id));
+      let id = `node-${Math.floor(10000 + Math.random() * 90000)}`;
+      while (usedIds.has(id)) id = `node-${Math.floor(10000 + Math.random() * 90000)}`;
+      const node: CueNode = {
+        id,
+        atSec,
+        type: isAd ? 'ad_break' : 'slate_filler',
+        durationSec,
+        note,
+        fadeMs,
+        enabledByDefault: true,
+        ...(isAd && pod
+          ? { podId: pod.id, scte35EventId: String(pod.scte35.spliceEventId) }
+          : {}),
+      };
+      onAddClipNode(activeClipAsset.id, node);
+    }
+    setNodeEditorOpen(false);
+    setEditingNodeId(null);
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-white dark:bg-[#131820] text-slate-900 dark:text-slate-100">
@@ -755,9 +859,19 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
                       <Plus className="h-3 w-3" /> Al final
                     </button>
                   </div>
+                  {onOpenAutoNodes && (
+                    <button
+                      type="button"
+                      onClick={onOpenAutoNodes}
+                      className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                    >
+                      <Plus className="h-3 w-3" /> Nodos y bloques (cortes / inicio / fin)…
+                    </button>
+                  )}
                   <div className="text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
                     Selecciona un bloque o un capítulo de la capa anidada para insertar la tanda antes o después.
                     En capítulos internos, el clip se parte en ese punto y la tanda queda como bloque del programa.
+                    También puedes crear nodos directamente en el clip desde su documento en STUDIO.
                   </div>
                 </div>
               </div>
@@ -780,11 +894,205 @@ export const StudioInspector: React.FC<StudioInspectorProps> = ({
                     ))}
                   </div>
                 )}
-                {activeClipDraft.nodes.length > 0 && (
-                  <div className="mt-2 text-[9px] text-slate-500 dark:text-slate-400">
-                    Nodos: {activeClipDraft.nodes.length} (se muestran como marcas en la línea de tiempo).
+
+                <div className="mt-3 border-t border-slate-200 pt-2 dark:border-[#232D3E]">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Nodos / tandas del clip
+                    </span>
+                    <button
+                      type="button"
+                      onClick={openAddClipNode}
+                      title="Crear un nodo de tanda o continuidad en la posición del cabezal"
+                      className="inline-flex items-center gap-1 rounded border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                    >
+                      <Plus className="h-3 w-3" /> Nodo
+                    </button>
                   </div>
-                )}
+                  {activeClipDraft.nodes.length === 0 ? (
+                    <div className="rounded border border-dashed border-slate-300 px-2 py-1.5 text-[10px] text-slate-500 dark:border-[#2C384D]">
+                      Sin nodos en este clip. Pulsa «Nodo» para agregar una tanda o continuidad en el cabezal.
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {[...activeClipDraft.nodes]
+                        .sort((a, b) => a.atSec - b.atSec)
+                        .map((node) => {
+                          const isAd = isAdBreakNode(node);
+                          const pod = node.podId
+                            ? state.ad.pods.find((candidate) => candidate.id === node.podId)
+                            : undefined;
+                          return (
+                            <div
+                              key={node.id}
+                              className={`flex items-center gap-1 rounded border px-1 py-0.5 ${
+                                editingNodeId === node.id
+                                  ? 'border-[#2F6FED] bg-blue-50/70 dark:bg-blue-950/20'
+                                  : 'border-transparent hover:border-slate-200 dark:hover:border-[#232D3E]'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => openEditClipNode(node)}
+                                title="Editar este nodo"
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <span className="flex items-center gap-1 truncate text-[10px] font-semibold text-slate-800 dark:text-slate-100">
+                                  <span
+                                    className={`rounded px-1 font-mono text-[8px] font-bold ${
+                                      isAd
+                                        ? 'bg-amber-400/20 text-amber-700 dark:text-amber-200'
+                                        : 'bg-teal-400/20 text-teal-700 dark:text-teal-200'
+                                    }`}
+                                  >
+                                    {isAd ? 'AD' : 'SLATE'}
+                                  </span>
+                                  {formatDuration(node.atSec)} · {isAd ? pod?.name ?? node.podId ?? 'Tanda' : 'Continuidad'}
+                                </span>
+                                <span className="block truncate font-mono text-[9px] text-slate-500">
+                                  {formatSecCompact(node.durationSec)}
+                                  {normalizeFadeMs(node.fadeMs) > 0
+                                    ? ` · ◐ ${(normalizeFadeMs(node.fadeMs) / 1000).toFixed(2)}s`
+                                    : ' · corte duro'}
+                                  {node.note ? ` · ${node.note}` : ''}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteClipNode(activeClipDraft.assetId, node.id)}
+                                title="Eliminar nodo"
+                                className="shrink-0 rounded p-0.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+
+                  {nodeEditorOpen && (
+                    <div className="mt-2 space-y-1.5 rounded border border-amber-400/50 bg-amber-50/60 p-2 dark:border-amber-800/60 dark:bg-amber-950/20">
+                      <div className="text-[10px] font-semibold text-amber-900 dark:text-amber-200">
+                        {editingNodeId ? 'Editar nodo' : 'Nuevo nodo'}
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label className="block space-y-0.5 text-[9px] text-slate-600 dark:text-slate-300">
+                          <span>Posición (s)</span>
+                          <input
+                            type="number"
+                            min={0.04}
+                            step={0.1}
+                            value={nodeAtInput}
+                            onChange={(event) => setNodeAtInput(event.target.value)}
+                            className={fieldClass}
+                          />
+                        </label>
+                        <label className="block space-y-0.5 text-[9px] text-slate-600 dark:text-slate-300">
+                          <span>Duración (s)</span>
+                          <input
+                            type="number"
+                            min={5}
+                            step={1}
+                            value={nodeDurationInput}
+                            onChange={(event) => setNodeDurationInput(event.target.value)}
+                            placeholder="Según tanda"
+                            className={fieldClass}
+                          />
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label className="block space-y-0.5 text-[9px] text-slate-600 dark:text-slate-300">
+                          <span>Tipo</span>
+                          <select
+                            value={nodeTypeInput}
+                            onChange={(event) =>
+                              setNodeTypeInput(event.target.value as 'ad_break' | 'slate_filler')
+                            }
+                            className={fieldClass}
+                          >
+                            <option value="ad_break">Tanda (Ad Break)</option>
+                            <option value="slate_filler">Slate / Continuidad</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-0.5 text-[9px] text-slate-600 dark:text-slate-300">
+                          <span>Fundido</span>
+                          <select
+                            value={normalizeFadeMs(nodeFadeInput)}
+                            onChange={(event) => setNodeFadeInput(Number(event.target.value))}
+                            className={fieldClass}
+                          >
+                            {FADE_OPTIONS_MS.map((ms) => (
+                              <option key={ms} value={ms}>
+                                {ms === 0 ? 'Corte duro' : `${(ms / 1000).toFixed(2)} s`}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                      {nodeTypeInput === 'ad_break' && (
+                        <label className="block space-y-0.5 text-[9px] text-slate-600 dark:text-slate-300">
+                          <span>Tanda</span>
+                          <select
+                            value={clipNodePod?.id ?? ''}
+                            onChange={(event) => setNodePodIdInput(event.target.value)}
+                            className={fieldClass}
+                          >
+                            {state.ad.pods.map((pod) => (
+                              <option key={pod.id} value={pod.id}>
+                                {pod.name} · {formatDuration(podItemsDurationSec(pod) || pod.targetDurationSec)} ·{' '}
+                                {pod.items.length} spots
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      <label className="block space-y-0.5 text-[9px] text-slate-600 dark:text-slate-300">
+                        <span>Nota</span>
+                        <input
+                          type="text"
+                          value={nodeNoteInput}
+                          onChange={(event) => setNodeNoteInput(event.target.value)}
+                          placeholder={nodeTypeInput === 'ad_break' ? 'Corte comercial' : 'Slate / Continuidad'}
+                          className={fieldClass}
+                        />
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNodeAtInput(String(Math.round(playheadSourceTime * 100) / 100));
+                          }}
+                          className="rounded border border-slate-300 px-1.5 py-1 text-[9px] font-semibold text-slate-700 hover:bg-white dark:border-[#2C384D] dark:text-slate-200 dark:hover:bg-[#1B2433]"
+                        >
+                          Usar cabezal ({formatDuration(playheadSourceTime)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={submitClipNode}
+                          className="rounded bg-[#2F6FED] px-2 py-1 text-[9px] font-semibold text-white hover:bg-blue-500"
+                        >
+                          {editingNodeId ? 'Guardar nodo' : 'Agregar nodo'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNodeEditorOpen(false);
+                            setEditingNodeId(null);
+                          }}
+                          className="rounded border border-slate-300 px-1.5 py-1 text-[9px] font-semibold text-slate-600 hover:bg-white dark:border-[#2C384D] dark:text-slate-300 dark:hover:bg-[#1B2433]"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="mt-1.5 text-[9px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    Se guardan en el clip y se muestran como marcas en la línea de tiempo, en Marcador y en
+                    Programas. Si el nodo cae en una frontera entre capítulos de un programa, usa «Nodos en
+                    cortes internos» dentro del programa o inserta el bloque de tanda.
+                  </div>
+                </div>
               </div>
             )}
           </>

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Film, Layers, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
+import { ChevronDown, ChevronRight, Film, Layers, Maximize2, Plus, ZoomIn, ZoomOut } from 'lucide-react';
 import type { StudioBlock, StudioTimelineModel, StudioTrack } from './studioModel';
 import { formatDuration, formatSecCompact, formatTimecode, roundSec, roundToFrame } from '../utils/formatters';
 
@@ -18,6 +18,8 @@ interface StudioTimelineProps {
   onTrimStart: (block: StudioBlock, edge: 'left' | 'right') => void;
   onTrimMove: (deltaSec: number) => void;
   onTrimEnd: () => void;
+  onOpenAutoNodes?: () => void;
+  internalCutsAvailable?: number;
 }
 
 const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
@@ -49,6 +51,8 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   onTrimStart,
   onTrimMove,
   onTrimEnd,
+  onOpenAutoNodes,
+  internalCutsAvailable,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const autoFitRef = useRef(true);
@@ -398,11 +402,35 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                     <span className="truncate font-semibold text-slate-200" title={track.label}>
                       {track.label}
                     </span>
+                    {track.kind === 'breaks' && model.docKind === 'program' && onOpenAutoNodes && (
+                      <button
+                        type="button"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onOpenAutoNodes();
+                        }}
+                        title={`Agregar nodos en cortes internos o bloques de inicio/fin${
+                          internalCutsAvailable != null
+                            ? ` (${internalCutsAvailable} corte${internalCutsAvailable === 1 ? '' : 's'} libre${internalCutsAvailable === 1 ? '' : 's'})`
+                            : ''
+                        }`}
+                        className="ml-auto shrink-0 rounded border border-amber-500/50 p-0.5 text-amber-600 hover:bg-amber-500/15 dark:text-amber-300"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    )}
                   </div>
                   {!collapsed && (
                     <span className="truncate font-mono text-[9px] text-slate-500" title={track.subtitle}>
                       {track.subtitle ??
-                        `${track.blocks.length} ${track.blocks.length === 1 ? 'bloque' : 'bloques'}`}
+                        `${track.blocks.length} ${track.blocks.length === 1 ? 'bloque' : 'bloques'}${
+                          track.kind === 'breaks' &&
+                          model.docKind === 'program' &&
+                          internalCutsAvailable != null
+                            ? ` · ${internalCutsAvailable} corte${internalCutsAvailable === 1 ? '' : 's'}`
+                            : ''
+                        }`}
                     </span>
                   )}
                 </div>
