@@ -285,9 +285,17 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
         .filter((track) => track.kind === 'content' || track.kind === 'breaks')
         .flatMap((track) => track.blocks)
     );
+    // Cada capa anidada puede tener su línea de contenido y su línea de tandas:
+    // se combinan por clip para calcular los fundidos en los bordes correctos.
+    const nestedGroups = new Map<string, StudioBlock[]>();
     for (const track of model.tracks) {
-      if (track.kind === 'nested') process(track.blocks);
+      if (track.kind !== 'nested') continue;
+      const key = track.parentBlockId ?? track.id;
+      const list = nestedGroups.get(key) ?? [];
+      list.push(...track.blocks);
+      nestedGroups.set(key, list);
     }
+    for (const blocks of nestedGroups.values()) process(blocks);
     return out;
   }, [model]);
 

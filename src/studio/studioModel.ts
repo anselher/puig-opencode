@@ -260,7 +260,7 @@ function isContentProgramItem(item: ProgramSlotItem): boolean {
 const MIN_TRIM_DURATION = 0.1;
 
 interface NestedLayerResult {
-  track: StudioTrack;
+  tracks: StudioTrack[];
   tandaCount: number;
 }
 
@@ -297,7 +297,8 @@ function buildNestedTrack(
   const sortedSegments = cueEntry?.segments?.length
     ? [...cueEntry.segments].sort((a, b) => a.inSec - b.inSec)
     : [];
-  const childBlocks: StudioBlock[] = [];
+  const contentBlocks: StudioBlock[] = [];
+  const breakBlocks: StudioBlock[] = [];
   let cursor = startSec;
   let contentCount = 0;
   let tandaCount = 0;
@@ -335,7 +336,7 @@ function buildNestedTrack(
       if (overridePodId) nestedBadges.push('Tanda cambiada');
       if (durationOverridden) nestedBadges.push('Duración personalizada');
       if (fadeMs > 0) nestedBadges.push(`◐ ${(fadeMs / 1000).toFixed(2)}s`);
-      childBlocks.push({
+      breakBlocks.push({
         id: `nested:${item.id}:node:${nodeId}`,
         kind,
         title: isAd
@@ -405,7 +406,7 @@ function buildNestedTrack(
       remainingDur = roundSec(remainingDur - pieceDur);
       if (pieceDur < 0.04) continue;
       contentCount += 1;
-      childBlocks.push({
+      contentBlocks.push({
         id: `nested:${item.id}:content:${piece.start.toFixed(3)}`,
         kind: 'content',
         title: piece.segment?.label ?? asset?.title ?? item.title,
@@ -424,24 +425,36 @@ function buildNestedTrack(
       cursor = roundSec(cursor + pieceDur);
     }
   }
-  if (childBlocks.length === 0) return null;
+  if (contentBlocks.length === 0 && breakBlocks.length === 0) return null;
   const subtitle =
-    contentCount === 1 && tandaCount === 0
+    contentCount === 1 && breakBlocks.length === 0
       ? 'Clip completo'
-      : `${contentCount} ${contentCount === 1 ? 'clip' : 'clips'}${
-          tandaCount > 0 ? ` · ${tandaCount} ${tandaCount === 1 ? 'tanda' : 'tandas'}` : ''
-        }`;
-  return {
-    tandaCount,
-    track: {
+      : `${contentCount} ${contentCount === 1 ? 'clip' : 'clips'}`;
+  const tracks: StudioTrack[] = [
+    {
       id: `nested:${item.id}`,
       kind: 'nested',
       label: asset?.title ?? item.title,
       subtitle,
       parentBlockId,
       depth: 1,
-      blocks: childBlocks,
+      blocks: contentBlocks,
     },
+  ];
+  if (breakBlocks.length > 0) {
+    tracks.push({
+      id: `nested:${item.id}:breaks`,
+      kind: 'nested',
+      label: `Tandas · ${asset?.title ?? item.title}`,
+      subtitle: `${breakBlocks.length} ${breakBlocks.length === 1 ? 'bloque' : 'bloques'}`,
+      parentBlockId,
+      depth: 1,
+      blocks: breakBlocks,
+    });
+  }
+  return {
+    tandaCount,
+    tracks,
   };
 }
 
@@ -558,7 +571,7 @@ export function buildProgramTimelineModel(
     };
     if (kind === 'content') contentBlocks.push(block);
     else breakBlocks.push(block);
-    if (nestedLayer) nestedTracks.push(nestedLayer.track);
+    if (nestedLayer) nestedTracks.push(...nestedLayer.tracks);
     if (kind === 'content') contentSec = roundSec(contentSec + durationSec);
     else breaksSec = roundSec(breaksSec + durationSec);
     if (blockFadeMs > 0) {
