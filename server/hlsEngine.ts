@@ -1998,6 +1998,43 @@ export function triggerNonBlockingAdPrefetch(params: {
     });
 }
 
+/** Duración de segmento HLS efectiva del canal (la misma para todos los feeds). */
+export function getLoopSegmentDurationSec(
+  metadataConfig: Pick<MetadataConfig, 'hlsSegmentDurationSec'>
+): number {
+  return Math.max(2, Math.min(10, metadataConfig.hlsSegmentDurationSec || 4));
+}
+
+/**
+ * Ítems canónicos del loop, compartidos por el motor legacy y el nativo:
+ * ordenados por `order` y truncados hacia abajo a segmentos completos para que
+ * ambos feeds emitan el mismo ciclo y el corte siga sin re-encodear.
+ */
+export function normalizeLoopTimelineItems(
+  loop: LoopConfig,
+  segDur: number
+): Array<LoopConfig['items'][number]> {
+  return loop.items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => a.item.order - b.item.order || a.idx - b.idx)
+    .map(({ item }) => ({
+      ...item,
+      durationSec: Math.floor(Math.max(1, Math.round(item.durationSec)) / segDur) * segDur,
+    }))
+    .filter((item) => item.durationSec >= segDur);
+}
+
+/**
+ * Inicio del ciclo del loop anclado a `activatedAt` y alineado a la rejilla de
+ * segmentos. Así el loop arranca por el primer ítem al activarse y los dos
+ * motores (legacy y nativo) calculan la misma posición.
+ */
+export function getLoopAnchorSec(loop: LoopConfig, segDur: number): number {
+  const activatedAt = loop.activatedAt ? Date.parse(loop.activatedAt) : NaN;
+  if (!Number.isFinite(activatedAt)) return 0;
+  return Math.floor(activatedAt / 1000 / segDur) * segDur;
+}
+
 export function buildLiveHlsManifest(params: {
   schedule: CompiledSchedule;
   loop: LoopConfig;
@@ -2119,22 +2156,23 @@ export function buildLiveHlsManifest(params: {
     // stream-copied and needs a real-time 720p transcode) and the last partial
     // block leaves a PTS gap that stalls the player. Round each item down to
     // whole segments; the tail that does not complete a block is not aired.
-    const loopItems = (loop.items.length > 0 ? loop.items : [fallbackLoopItem])
-      .map((item) => ({
-        ...item,
-        durationSec: Math.floor(Math.max(1, Math.round(item.durationSec)) / segDur) * segDur,
-      }))
-      .filter((item) => item.durationSec >= segDur);
-    if (loopItems.length === 0) {
-      loopItems.push({ ...fallbackLoopItem, durationSec: segDur });
-    }
+    const normalized = normalizeLoopTimelineItems(
+      { ...loop, items: loop.items.length > 0 ? loop.items : [fallbackLoopItem] },
+      segDur
+    );
+    const loopItems =
+      normalized.length > 0
+        ? normalized
+        : [{ ...fallbackLoopItem, durationSec: segDur }];
     const totalLoopDur = loopItems.reduce((sum, li) => sum + li.durationSec, 0);
+    const anchorSec = getLoopAnchorSec(loop, segDur);
     lines.push(`#EXT-X-SLATE-REASON:${loop.reason || 'Contingencia Activa'}`);
 
     let prevLoopItemId: string | null = null;
     for (let s = 0; s < windowSegCount; s++) {
       const bucket = mediaSequence + s;
-      const offsetInLoop = (bucket * segDur) % totalLoopDur;
+      const relSec = bucket * segDur - anchorSec;
+      const offsetInLoop = ((relSec % totalLoopDur) + totalLoopDur) % totalLoopDur;
       let acc = 0;
       let picked = loopItems[0];
       let itemOffset = 0;
@@ -3210,9 +3248,11 @@ let nativeLoopCache: { key: string; builtAt: number; cycle: NativeSegment[] } | 
 
 function buildNativeLoopCycle(
   loop: LoopConfig,
-  sources: MediaAsset[]
+  sources: MediaAsset[],
+  segDur: number
 ): NativeSegment[] | null {
-  const items = [...loop.items].sort((a, b) => a.order - b.order);
+  const items = normalizeLoopTimelineItems(loop, segDur);
+  if (items.length === 0) return null;
   const cycle: NativeSegment[] = [];
   let cursor = 0;
   for (const item of items) {
@@ -3225,6 +3265,10 @@ function buildNativeLoopCycle(
     let firstOfItem = true;
     for (const source of parsed.segments) {
       if (itemCursor >= item.durationSec - 0.001) break;
+      // Solo segmentos completos dentro de la duración canónica del ítem:
+      // así el ciclo del motor nativo dura lo mismo que el legacy y no mezcla
+      // colas parciales que descuadrarían la fase entre feeds.
+      if (itemCursor + source.durationSec > item.durationSec + 0.001) break;
       cycle.push({
         startSec: Math.round(cursor * 1000) / 1000,
         durationSec: source.durationSec,
@@ -3241,6 +3285,7 @@ function buildNativeLoopCycle(
       itemCursor = Math.round((itemCursor + source.durationSec) * 1000) / 1000;
       firstOfItem = false;
     }
+    if (firstOfItem) return null;
   }
   return cycle.length > 0 ? cycle : null;
 }
@@ -3263,28 +3308,35 @@ export function buildNativePlayerManifest(params: {
   let window: NativeSegment[] | null = null;
 
   if (params.loop.active) {
-    const loopKey = `loop|${params.loop.items
+    const segDur = getLoopSegmentDurationSec(params.metadataConfig);
+    const loopKey = `loop|${normalizeLoopTimelineItems(params.loop, segDur)
       .map((item) => `${item.assetId}:${item.durationSec}`)
-      .join('|')}|${params.metadataConfig.hlsSegmentDurationSec}`;
+      .join('|')}|${segDur}`;
     let cycle =
       nativeLoopCache && nativeLoopCache.key === loopKey && Date.now() - nativeLoopCache.builtAt < 15000
         ? nativeLoopCache.cycle
         : null;
     if (!cycle) {
-      cycle = buildNativeLoopCycle(params.loop, params.sources);
+      cycle = buildNativeLoopCycle(params.loop, params.sources, segDur);
       if (!cycle) return null;
       nativeLoopCache = { key: loopKey, builtAt: Date.now(), cycle };
     }
     const total = Math.round(cycle.reduce((sum, seg) => sum + seg.durationSec, 0) * 1000) / 1000;
     if (total <= 0) return null;
-    const epochSec = Math.floor(nowMs / 1000);
-    const pos = ((epochSec % total) + total) % total;
+    // Misma fase que el motor legacy: anclada a la activación del loop y a la
+    // rejilla de segmentos (no al epoch de 1970).
+    const anchorSec = getLoopAnchorSec(params.loop, segDur);
+    const nowBucketSec =
+      Math.floor(Math.floor(nowMs / 1000) / segDur) * segDur;
+    const elapsedSinceAnchor = Math.max(0, nowBucketSec - anchorSec);
+    const cycleCount = Math.floor(elapsedSinceAnchor / total);
+    const pos = Math.round((elapsedSinceAnchor - cycleCount * total) * 1000) / 1000;
     let currentIdx = cycle.findIndex(
-      (seg) => pos >= seg.startSec && pos < seg.startSec + seg.durationSec
+      (seg) => pos >= seg.startSec - 0.0005 && pos < seg.startSec + seg.durationSec - 0.0005
     );
     if (currentIdx < 0) currentIdx = cycle.length - 1;
-    const cycleCount = Math.floor(epochSec / total);
     const len = cycle.length;
+    const anchorSequence = Math.floor(anchorSec / segDur);
     const loopWindow: NativeSegment[] = [];
     // Si el primer fragmento de la ventana es el inicio de un ítem, la etiqueta
     // #EXT-X-DISCONTINUITY caería en el índice 0 (no se emite) y hls.js vería
@@ -3297,14 +3349,16 @@ export function buildNativePlayerManifest(params: {
       const wrapped = ((k % len) + len) % len;
       const turns = Math.floor(k / len);
       const source = cycle[wrapped];
+      const absStartSec =
+        anchorSec + (cycleCount + turns) * total + source.startSec;
       loopWindow.push({
         ...source,
-        startSec: Math.round(((cycleCount + turns) * total + source.startSec) * 1000) / 1000,
-        sequence: (cycleCount + turns) * len + wrapped,
+        startSec: Math.round(absStartSec * 1000) / 1000,
+        sequence: anchorSequence + (cycleCount + turns) * len + wrapped,
       });
     }
     window = loopWindow;
-    nowSec = epochSec;
+    nowSec = nowBucketSec;
   } else {
     const key = `${params.schedule.compiledAt}|${slateSlug}|${params.metadataConfig.hlsSegmentDurationSec}|${params.schedule.queue.length}`;
     let segments: NativeSegment[] | null = null;

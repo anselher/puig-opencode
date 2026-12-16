@@ -103,9 +103,12 @@ import {
   enqueueVodPresegmentation,
   fetchSafeExternalText,
   getCachedAdDecision,
+  getLoopAnchorSec,
+  getLoopSegmentDurationSec,
   getVodHlsDir,
   isM3u8Url,
   isRemoteHttpUrl,
+  normalizeLoopTimelineItems,
   parseVodHlsManifest,
   probeMediaTechnicalMeta,
   probeRemoteHlsManifest,
@@ -1872,6 +1875,29 @@ export function computeLiveNowState(
   const secOfDay = clock.secOfDay;
 
   if (loop.active) {
+    // Mismo cálculo que los manifiestos para que el estado de aire refleje el
+    // ítem real del loop y no un valor fijo.
+    const segDur = getLoopSegmentDurationSec(metadataConfig);
+    const loopItems = normalizeLoopTimelineItems(loop, segDur);
+    const totalLoopDur = loopItems.reduce((sum, item) => sum + item.durationSec, 0);
+    let elapsedSec = 0;
+    let remainingSec = loop.items[0]?.durationSec ?? 60;
+    if (totalLoopDur > 0) {
+      const nowBucketSec =
+        Math.floor(Math.floor(nowDate.getTime() / 1000) / segDur) * segDur;
+      const anchorSec = getLoopAnchorSec(loop, segDur);
+      const relSec = nowBucketSec - anchorSec;
+      const offsetInLoop = ((relSec % totalLoopDur) + totalLoopDur) % totalLoopDur;
+      let acc = 0;
+      for (const item of loopItems) {
+        if (offsetInLoop < acc + item.durationSec) {
+          elapsedSec = offsetInLoop - acc;
+          remainingSec = item.durationSec - elapsedSec;
+          break;
+        }
+        acc += item.durationSec;
+      }
+    }
     return {
       channel: metadataConfig.channelName,
       mode: 'contingency_loop',
@@ -1879,8 +1905,8 @@ export function computeLiveNowState(
       currentClock: formatClock(secOfDay),
       currentItem: null,
       nextItem: null,
-      elapsedSec: 0,
-      remainingSec: loop.items[0]?.durationSec ?? 60,
+      elapsedSec,
+      remainingSec,
       scte35Active: false,
       activeScteEventId: null,
       updatedAt: nowDate.toISOString(),
