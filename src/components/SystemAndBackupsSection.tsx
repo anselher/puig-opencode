@@ -72,6 +72,7 @@ const AD_PLAYER_DEFAULTS: Pick<
   | 'adOverlayShowDuration'
   | 'adOverlayShowTitle'
   | 'adOverlayShowProgress'
+  | 'adOverlayShowIndex'
   | 'adOverlayShowList'
   | 'loopOverlayShowBadge'
   | 'continuityMode'
@@ -85,6 +86,7 @@ const AD_PLAYER_DEFAULTS: Pick<
   adOverlayShowDuration: true,
   adOverlayShowTitle: true,
   adOverlayShowProgress: true,
+  adOverlayShowIndex: true,
   adOverlayShowList: false,
   loopOverlayShowBadge: true,
   continuityMode: 'feed',
@@ -723,7 +725,18 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                         }
                         className="h-4 w-4 accent-amber-500"
                       />
-                      Barra de progreso e índice del spot
+                      Barra de progreso
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.adOverlayShowIndex !== false}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, adOverlayShowIndex: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Índice del spot (1/3)
                     </label>
                     <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
                       <input

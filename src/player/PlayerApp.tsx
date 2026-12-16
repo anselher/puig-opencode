@@ -699,6 +699,7 @@ export function PlayerApp() {
                 showDuration={onAir?.adOverlayShowDuration !== false}
                 showTitle={onAir?.adOverlayShowTitle !== false}
                 showProgress={onAir?.adOverlayShowProgress !== false}
+                showIndex={onAir?.adOverlayShowIndex !== false}
                 showList={onAir?.adOverlayShowList === true}
                 programVolume={volume}
                 programMuted={muted}

@@ -686,6 +686,8 @@ export interface OnAirState {
   adOverlayShowDuration?: boolean;
   adOverlayShowTitle?: boolean;
   adOverlayShowProgress?: boolean;
+  /** Índice del spot al aire (p. ej. 1/3). */
+  adOverlayShowIndex?: boolean;
   /** Lista todos los ítems de la tanda, con el que está al aire resaltado. */
   adOverlayShowList?: boolean;
   /** Pastilla «PROGRAMACIÓN VARIADA» del player en modo loop (contingencia). */
@@ -762,6 +764,8 @@ export interface MetadataConfig {
   adOverlayShowDuration?: boolean;
   adOverlayShowTitle?: boolean;
   adOverlayShowProgress?: boolean;
+  /** Muestra el índice del spot al aire (p. ej. 1/3). */
+  adOverlayShowIndex?: boolean;
   /** Muestra la tanda ítem por ítem, con el spot al aire resaltado. */
   adOverlayShowList?: boolean;
   /** Muestra la pastilla «PROGRAMACIÓN VARIADA» del modo loop (contingencia). */

@@ -1740,6 +1740,7 @@ function seedInitialLab(): void {
     adOverlayShowDuration: true,
     adOverlayShowTitle: true,
     adOverlayShowProgress: true,
+    adOverlayShowIndex: true,
     adOverlayShowList: false,
     loopOverlayShowBadge: true,
     continuityMode: 'feed',
@@ -2044,6 +2045,7 @@ export function onAirStateAt(
       adOverlayShowDuration: state.metadataConfig.adOverlayShowDuration !== false,
       adOverlayShowTitle: state.metadataConfig.adOverlayShowTitle !== false,
       adOverlayShowProgress: state.metadataConfig.adOverlayShowProgress !== false,
+      adOverlayShowIndex: state.metadataConfig.adOverlayShowIndex !== false,
       adOverlayShowList: state.metadataConfig.adOverlayShowList === true,
       loopOverlayShowBadge: state.metadataConfig.loopOverlayShowBadge !== false,
       continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
@@ -2215,6 +2217,7 @@ export function onAirStateAt(
     adOverlayShowDuration: state.metadataConfig.adOverlayShowDuration !== false,
     adOverlayShowTitle: state.metadataConfig.adOverlayShowTitle !== false,
     adOverlayShowProgress: state.metadataConfig.adOverlayShowProgress !== false,
+    adOverlayShowIndex: state.metadataConfig.adOverlayShowIndex !== false,
     adOverlayShowList: state.metadataConfig.adOverlayShowList === true,
     loopOverlayShowBadge: state.metadataConfig.loopOverlayShowBadge !== false,
     continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
@@ -2577,6 +2580,7 @@ export function getWorkspaceState(options?: {
     adOverlayShowDuration: true,
     adOverlayShowTitle: true,
     adOverlayShowProgress: true,
+    adOverlayShowIndex: true,
     adOverlayShowList: false,
     loopOverlayShowBadge: true,
     continuityMode: 'feed',
@@ -2611,6 +2615,7 @@ export function getWorkspaceState(options?: {
     adOverlayShowDuration: rawMetadataConfig.adOverlayShowDuration !== false,
     adOverlayShowTitle: rawMetadataConfig.adOverlayShowTitle !== false,
     adOverlayShowProgress: rawMetadataConfig.adOverlayShowProgress !== false,
+    adOverlayShowIndex: rawMetadataConfig.adOverlayShowIndex !== false,
     adOverlayShowList: rawMetadataConfig.adOverlayShowList === true,
     loopOverlayShowBadge: rawMetadataConfig.loopOverlayShowBadge !== false,
     continuityMode: normalizeContinuityMode(rawMetadataConfig.continuityMode),
@@ -6314,6 +6319,9 @@ export function saveEngineSettings(payload: {
       adOverlayShowProgress:
         (payload.metadataConfig.adOverlayShowProgress ??
           state.metadataConfig.adOverlayShowProgress) !== false,
+      adOverlayShowIndex:
+        (payload.metadataConfig.adOverlayShowIndex ??
+          state.metadataConfig.adOverlayShowIndex) !== false,
       adOverlayShowList:
         (payload.metadataConfig.adOverlayShowList ??
           state.metadataConfig.adOverlayShowList) === true,

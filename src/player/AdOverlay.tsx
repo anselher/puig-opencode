@@ -95,6 +95,7 @@ export function AdOverlay({
   showDuration = true,
   showTitle = true,
   showProgress = true,
+  showIndex = true,
   showList = false,
   programVolume = 1,
   programMuted = false,
@@ -117,6 +118,8 @@ export function AdOverlay({
   showDuration?: boolean;
   showTitle?: boolean;
   showProgress?: boolean;
+  /** Índice del spot al aire (p. ej. 1/3) al final de la barra. */
+  showIndex?: boolean;
   /** Lista los ítems de la tanda y resalta el que está al aire. */
   showList?: boolean;
   /** Volumen del programa para que los anuncios no entren a todo volumen. */
@@ -728,26 +731,34 @@ export function AdOverlay({
         </div>
       )}
 
-      {showProgress && (
+      {(showProgress || showIndex) && (
         <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-6">
-          <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/20">
-            <div
-              className="h-full bg-amber-400 transition-[width] duration-100"
-              style={{
-                width: `${Math.min(
-                  100,
-                  progressMode === 'per_break'
-                    ? ((clockMode === 'spot' ? prefixSec + slot.offsetSec : elapsedSec) /
-                        Math.max(0.04, adsTotalSec)) *
-                      100
-                    : (slot.offsetSec / spotDuration(ad)) * 100
-                )}%`,
-              }}
-            />
-          </div>
-          <span className="font-mono text-[10px] text-white/60">
-            {safeIndex + 1}/{ads.length}
-          </span>
+          {showProgress && (
+            <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/20">
+              <div
+                className="h-full bg-amber-400 transition-[width] duration-100"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    progressMode === 'per_break'
+                      ? ((clockMode === 'spot' ? prefixSec + slot.offsetSec : elapsedSec) /
+                          Math.max(0.04, adsTotalSec)) *
+                        100
+                      : (slot.offsetSec / spotDuration(ad)) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
+          {showIndex && (
+            <span
+              className={`font-mono text-[10px] text-white/60 ${
+                showProgress ? '' : 'ml-auto'
+              }`}
+            >
+              {safeIndex + 1}/{ads.length}
+            </span>
+          )}
         </div>
       )}
     </div>
