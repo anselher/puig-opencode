@@ -34,6 +34,7 @@ import {
   listServerVodLibrary,
   logAiredLoopItem,
   logAiredQueueItem,
+  sweepAiredItems,
   normalizeAssetsToChannelProfile,
   purgeMediaAsset,
   readRawLabFile,
@@ -1577,6 +1578,7 @@ async function startServer(): Promise<void> {
   let podWarmLogTick = 0;
   let lastIdleRefresh = 0;
   let lastSpecPruneAt = 0;
+  let lastAsRunSweepAt = 0;
   setInterval(() => {
     const warmStartedAt = Date.now();
     try {
@@ -1590,6 +1592,13 @@ async function startServer(): Promise<void> {
       // Fuera de aire no se construyen manifiestos ni se precalienta nada. Solo
       // se refresca el estado cada 15 s para detectar el cambio de día/parrilla.
       const cached = getCachedWorkspaceState();
+      // As-run autoritativo: antes solo se anotaba lo que veía quien pedía el
+      // manifiesto legacy, así que las horas sin espectadores no quedaban en el
+      // log y al volver una petición entraban varios ítems con la misma hora.
+      if (Date.now() - lastAsRunSweepAt >= 10000) {
+        lastAsRunSweepAt = Date.now();
+        sweepAiredItems(cached);
+      }
       const idleClock = getChannelClockParts(cached.metadataConfig.channelTimezone || 'UTC');
       const idleHasItem = cached.schedule.queue.some(
         (item) =>

@@ -1932,7 +1932,8 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
       type: nodeType,
       podId: nodeType === 'ad_break' ? pod?.id : undefined,
       durationSec: nodeType === 'ad_break' ? (pod?.targetDurationSec ?? 90) : 15,
-      scte35EventId: String(4300 + draftNodes.length),
+      scte35EventId:
+        nodeType === 'ad_break' && pod ? String(pod.scte35.spliceEventId) : undefined,
       note: nodeType === 'ad_break' ? 'Corte comercial no destructivo' : 'Slate / Espacio técnico',
     };
     setDraftNodes((prev) => [...prev, next].sort((a, b) => a.atSec - b.atSec));

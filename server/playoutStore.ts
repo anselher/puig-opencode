@@ -2764,9 +2764,32 @@ export function getWorkspaceState(options?: {
     writeJson(resolveConfinedPath(LAB_AD_DIR, 'pods.json'), avails);
   }
 
+  // Un nodo `ad_break` guarda el id de evento de su tanda. El Marcador lo
+  // rellenaba con un contador propio (4300 + n), así que el mismo corte salía
+  // con 4300 en el programa y 4500 en la parrilla, el adserver y `/api/onair`.
+  // Se realinea aquí para que el dato guardado y el emitido sean el mismo.
+  const availEventIdById = new Map(
+    avails.map((avail) => [avail.id, String(avail.scte35?.spliceEventId ?? '')])
+  );
+  let cueEventIdsChanged = false;
+  for (const entry of Object.values(cues)) {
+    let entryChanged = false;
+    for (const node of entry?.nodes ?? []) {
+      if (node.type !== 'ad_break' || !node.podId) continue;
+      const eventId = availEventIdById.get(node.podId);
+      if (!eventId || node.scte35EventId === eventId) continue;
+      node.scte35EventId = eventId;
+      entryChanged = true;
+      cueEventIdsChanged = true;
+    }
+    if (entryChanged) entry.updatedAt = new Date().toISOString();
+  }
+  if (cueEventIdsChanged) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), cues);
+  }
+
   // Keep pods synchronized cleanly with avails for Step 2 & Step 4 selectors
-  const pods: AdPod[] = avails.map((av) => ({
-    ...av,
+  const pods: AdPod[] = avails.map((av) => ({    ...av,
     items: av.items.map((i) => ({
       id: i.id,
       role: i.role,
@@ -4585,22 +4608,56 @@ function appendAsRunEntry(record: AsRunRecord): AsRunRecord[] {
   }
   const asRunPath = resolveConfinedPath(LAB_DIR, 'as-run.json');
   const existing = readJson<AsRunRecord[]>(asRunPath, []);
-  const nextAsRun = [record, ...existing].slice(0, 80);
+  // El barrido registra ítems con su hora real de inicio, que puede ser anterior
+  // a la de un registro ya guardado (una petición de manifiesto fuera de orden).
+  // Ordenar por hora evita que el as-run salga desordenado en la UI.
+  const nextAsRun = [record, ...existing]
+    .sort((a, b) => (a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0))
+    .slice(0, 80);
   writeJson(asRunPath, nextAsRun);
   return nextAsRun;
 }
 
 const airedQueueItemKeys = new Set<string>();
 
-export function logAiredQueueItem(item: PlayoutQueueItem, dayKey: string): void {
+/**
+ * `airedAtMs` es la hora real en que el ítem empezó a emitirse. Antes el
+ * registro usaba `Date.now()`, así que dos ítems detectados en la misma petición
+ * de manifiesto quedaban con la misma hora (y en una pausa de 3 min entraban dos
+ * spots con el mismo segundo).
+ */
+export function logAiredQueueItem(
+  item: PlayoutQueueItem,
+  dayKey: string,
+  airedAtMs?: number
+): void {
   const dedupeKey = `${dayKey}:${item.id}`;
   if (airedQueueItemKeys.has(dedupeKey)) return;
   if (airedQueueItemKeys.size > 4000) airedQueueItemKeys.clear();
   airedQueueItemKeys.add(dedupeKey);
 
+  // Sin hora explícita, se usa la de la rejilla del ítem. El manifiesto legacy
+  // avisa de la emisión cuando alguien lo pide, así que `Date.now()` no es la
+  // hora del ítem: una pausa de 3 min podía entrar entera en un solo segundo.
+  let airedMs = airedAtMs;
+  if (airedMs === undefined) {
+    if (Number.isFinite(item.startSecOfDay)) {
+      try {
+        const tz = getCachedWorkspaceState().metadataConfig.channelTimezone;
+        const now = Date.now();
+        const secNow = getChannelClockParts(tz, new Date(now)).secOfDay;
+        airedMs = now - (secNow - item.startSecOfDay) * 1000;
+      } catch {
+        airedMs = Date.now();
+      }
+    } else {
+      airedMs = Date.now();
+    }
+  }
+
   const record: AsRunRecord = {
     id: `ar-aired-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(airedMs).toISOString(),
     eventType:
       item.itemType === 'ad_creative'
         ? 'AD_POD'
@@ -4622,7 +4679,8 @@ export function logAiredQueueItem(item: PlayoutQueueItem, dayKey: string): void 
 
 export function logAiredLoopItem(
   info: { itemId: string; assetId: string; title: string; durationSec: number; unavailable: boolean },
-  dayKey: string
+  dayKey: string,
+  airedAtMs?: number
 ): void {
   const dedupeKey = `loop:${dayKey}:${info.itemId}`;
   if (airedQueueItemKeys.has(dedupeKey)) return;
@@ -4631,7 +4689,7 @@ export function logAiredLoopItem(
 
   appendAsRunEntry({
     id: `ar-loop-aired-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(airedAtMs ?? Date.now()).toISOString(),
     eventType: 'PROGRAM',
     title: info.title,
     assetId: info.assetId,
@@ -4640,6 +4698,77 @@ export function logAiredLoopItem(
     status: info.unavailable ? 'FALLBACK' : 'AIRED',
   });
 }
+
+/**
+ * Piso del barrido de as-run. Se fija en la primera pasada del proceso para no
+ * reescribir como "emitido" todo lo que ya estaba en la parrilla antes de
+ * arrancar (cada reinicio volcaría el día completo otra vez).
+ */
+let asRunSweepFloorMs = 0;
+
+/**
+ * Registro as-run autoritativo.
+ *
+ * Antes el as-run era un efecto secundario de `buildHlsManifest`: solo se
+ * anotaba un ítem cuando alguien pedía el manifiesto legacy. Sin espectadores no
+ * se registraba nada (horas enteras sin filas) y, cuando volvía una petición,
+ * varios ítems entraban juntos con la hora de la petición. Este barrido corre
+ * por reloj del canal y anota cada ítem que ya terminó de emitirse, con la hora
+ * real de su inicio, tanto en emisión lineal como en el loop de contingencia.
+ */
+export function sweepAiredItems(state: LabWorkspaceState, nowMs: number = Date.now()): void {
+  if (!asRunSweepFloorMs) asRunSweepFloorMs = nowMs;
+  const tz = state.metadataConfig.channelTimezone;
+  const secExact = getChannelClockParts(tz, new Date(nowMs)).secOfDay;
+  const floorSec = secExact - Math.max(0, nowMs - asRunSweepFloorMs) / 1000;
+  const startMsOf = (secOfDay: number) => nowMs - (secExact - secOfDay) * 1000;
+
+  if (state.loop.active) {
+    const segDur = getLoopSegmentDurationSec(state.metadataConfig);
+    const items = normalizeLoopTimelineItems(state.loop, segDur);
+    const totalSec = items.reduce((sum, item) => sum + item.durationSec, 0);
+    if (totalSec <= 0) return;
+    const anchorMs = getLoopAnchorSec(state.loop, segDur) * 1000;
+    const elapsedMs = nowMs - anchorMs;
+    if (elapsedMs < 0) return;
+    const cycle = Math.floor(elapsedMs / (totalSec * 1000));
+    const cycleStartMs = anchorMs + cycle * totalSec * 1000;
+    const posMs = nowMs - cycleStartMs;
+    let acc = 0;
+    for (const item of items) {
+      const itemStartMs = acc;
+      if (posMs >= itemStartMs && posMs < itemStartMs + item.durationSec * 1000) {
+        const asset = state.sources.find((source) => source.id === item.assetId);
+        logAiredLoopItem(
+          {
+            // El ciclo entra en la clave: en un loop cada pasada cuenta como
+            // una emisión nueva, no como una repetición del mismo ítem.
+            itemId: `${item.id}@${cycle}`,
+            assetId: item.assetId,
+            title: item.title?.trim() || asset?.title || 'Clip del loop',
+            durationSec: item.durationSec,
+            unavailable: !asset,
+          },
+          state.activeGridDate,
+          cycleStartMs + itemStartMs
+        );
+        return;
+      }
+      acc += item.durationSec * 1000;
+    }
+    return;
+  }
+
+  for (const item of state.schedule.queue) {
+    if (!Number.isFinite(item.startSecOfDay) || !Number.isFinite(item.endSecOfDay)) continue;
+    if (item.endSecOfDay > secExact) continue;
+    // Solo lo que terminó después de que este proceso tomara el control: lo
+    // anterior ya está en el log (o quedó fuera de cobertura, no se inventa).
+    if (item.endSecOfDay <= floorSec) continue;
+    logAiredQueueItem(item, state.activeGridDate, startMsOf(item.startSecOfDay));
+  }
+}
+
 
 export function getAssetReferences(assetId: string): AssetReferences {
   const state = getWorkspaceState();

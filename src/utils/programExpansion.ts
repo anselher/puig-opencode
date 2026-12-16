@@ -474,9 +474,12 @@ export function expandProgram(program: ProgramContainer, ctx: ExpansionContext):
             signal !== 'NONE'
               ? {
                   signal,
-                  eventId: eff.podOverride
-                    ? String(pod.scte35.spliceEventId)
-                    : node.scte35EventId ?? String(pod.scte35.spliceEventId),
+                  // El id de evento pertenece a la tanda (avail), no al nodo: es
+                  // el que usan la parrilla, el adserver y `/api/onair`. Antes
+                  // el nodo guardaba una copia (p. ej. 4300) que quedaba obsoleta
+                  // frente al 4500 de la tanda y partía el mismo corte en dos
+                  // identidades distintas.
+                  eventId: String(pod.scte35.spliceEventId),
                   upid: pod.scte35.upid,
                   availSec: nodePodEmittedSec,
                 }
