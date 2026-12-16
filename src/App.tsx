@@ -509,11 +509,24 @@ export default function App() {
       'Compilación completa: schedule.json, live-now.json y .m3u8 actualizados.'
     );
 
-  const handleSaveContingency = (payload: { loop?: LoopConfig; slateInfo?: SlateInfo }) =>
-    runAction(
-      () => playoutApi.saveContingency(payload),
-      'Estado de contingencia / slate actualizado.'
-    );
+  const handleSaveContingency = async (payload: {
+    loop?: LoopConfig;
+    slateInfo?: SlateInfo;
+  }): Promise<LabWorkspaceState | undefined> => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const updated = await playoutApi.saveContingency(payload);
+      setWorkspace(updated);
+      notify('Estado de contingencia / slate actualizado.');
+      return updated;
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSaveSettings = (payload: {
     metadataConfig?: MetadataConfig;

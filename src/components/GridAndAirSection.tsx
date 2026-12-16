@@ -50,7 +50,10 @@ interface GridAndAirSectionProps {
   onGoBackToGrid?: () => void;
   onSaveGrid: (slots: GridSlot[], backupLabel?: string, options?: GridSaveOptions) => Promise<void>;
   onCompile: () => Promise<void>;
-  onSaveContingency: (payload: { loop?: LoopConfig; slateInfo?: SlateInfo }) => Promise<void>;
+  onSaveContingency: (payload: {
+    loop?: LoopConfig;
+    slateInfo?: SlateInfo;
+  }) => Promise<LabWorkspaceState | undefined>;
   onSaveSettings?: (payload: { metadataConfig?: MetadataConfig }) => Promise<void>;
   busy: boolean;
 }
@@ -648,7 +651,28 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   // === CONTINGENCY ===
   // La contingencia (loop y slate) también es un borrador: el refresco
   // periódico del workspace no debe deshacer cambios sin guardar.
-  const [draftLoop, setDraftLoop] = useServerDraft<LoopConfig>(state.loop);
+  const [draftLoop, setDraftLoop] = useState<LoopConfig>(state.loop);
+  const serverLoopJsonRef = useRef<string>(JSON.stringify(state.loop));
+  useEffect(() => {
+    const serverJson = JSON.stringify(state.loop);
+    if (serverJson === serverLoopJsonRef.current) return;
+    const previousServerJson = serverLoopJsonRef.current;
+    serverLoopJsonRef.current = serverJson;
+    // Solo adopta el estado del servidor si el borrador está limpio; así un
+    // cambio sin guardar no se pisa en el refresco periódico.
+    setDraftLoop((current) =>
+      JSON.stringify(current) === previousServerJson ? state.loop : current
+    );
+  }, [state.loop]);
+  const saveLoop = async (next: LoopConfig): Promise<void> => {
+    const updated = await onSaveContingency({ loop: next });
+    if (!updated) return;
+    // El guardado del loop adopta la versión confirmada por el servidor aunque
+    // el borrador tuviera cambios: evita que un «Guardar Loop» posterior
+    // reenvíe un `active` viejo y reactive la contingencia.
+    serverLoopJsonRef.current = JSON.stringify(updated.loop);
+    setDraftLoop(updated.loop);
+  };
   const [draftSlate, setDraftSlate] = useServerDraft<SlateInfo>(state.slateInfo);
   const [loopPickAssetId, setLoopPickAssetId] = useState(state.sources[0]?.id ?? '');
 
@@ -1492,13 +1516,13 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
             <button
               type="button"
               disabled={busy}
-              onClick={() => onSaveContingency({ loop: { ...draftLoop, active: !draftLoop.active } })}
+              onClick={() => void saveLoop({ ...draftLoop, active: !state.loop.active })}
               className={`inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 font-semibold text-white ${
-                draftLoop.active ? 'bg-[#2E8B57] hover:bg-emerald-600' : 'bg-red-600 hover:bg-red-500'
+                state.loop.active ? 'bg-[#2E8B57] hover:bg-emerald-600' : 'bg-red-600 hover:bg-red-500'
               }`}
             >
-              {draftLoop.active ? <Play className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
-              {draftLoop.active ? 'Volver a Parrilla Lineal' : 'Activar Loop de Emergencia'}
+              {state.loop.active ? <Play className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+              {state.loop.active ? 'Volver a Parrilla Lineal' : 'Activar Loop de Emergencia'}
             </button>
           </>
         )}
@@ -2853,7 +2877,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => onSaveContingency({ loop: draftLoop })}
+                  onClick={() => void saveLoop(draftLoop)}
                   className="rounded-[3px] bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500"
                 >
                   Guardar Loop

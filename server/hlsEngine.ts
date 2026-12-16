@@ -123,6 +123,7 @@ export function getEncoderStatus(): EncoderStatus {
 }
 
 const segmentSpecMemory = new Map<string, SegmentEncodeSpec>();
+const segmentSpecTouchedAt = new Map<string, number>();
 const inFlightEncodes = new Map<string, Promise<Buffer>>();
 const audioProbeCache = new Map<string, boolean>();
 const externalAdCache = new Map<string, ExternalAdCacheEntry>();
@@ -255,11 +256,72 @@ export function clearHlsCache(
         }
       }
       segmentSpecMemory.clear();
+      segmentSpecTouchedAt.clear();
     }
   } catch {
     // ignore cleanup errors
   }
   return { deleted, kept };
+}
+
+/**
+ * Poda specs que ya no pueden estar en la ventana viva:
+ * - En memoria: libera el Map `segmentSpecMemory`, que antes crecía sin tope
+ *   con cada refresco de manifiesto (los segmentos no directos llevan
+ *   `ptsOffset` en la clave y el precalentado genera claves nuevas cada 3 s).
+ * - En disco: borra los `.json` antiguos que no tienen un `.ts` cacheado
+ *   asociado. Si un manifiesto vuelve a pedir ese segmento, se registra de
+ *   nuevo. Se ejecuta en lotes async para no bloquear el event loop.
+ */
+let specPruneRunning = false;
+export async function pruneStaleHlsSpecs(maxAgeMs = 30 * 60 * 1000): Promise<number> {
+  if (specPruneRunning) return 0;
+  specPruneRunning = true;
+  try {
+    const cutoff = Date.now() - maxAgeMs;
+    for (const [key, touchedAt] of [...segmentSpecTouchedAt]) {
+      if (touchedAt >= cutoff) continue;
+      segmentSpecMemory.delete(key);
+      segmentSpecTouchedAt.delete(key);
+    }
+
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(HLS_SPECS_DIR);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    const batchSize = 400;
+    for (let i = 0; i < names.length; i += batchSize) {
+      const batch = names.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (name) => {
+          if (!name.endsWith('.ts.json')) return;
+          const segFile = name.slice(0, -'.json'.length);
+          if ((segmentSpecTouchedAt.get(segFile) ?? 0) >= cutoff) return;
+          const full = path.join(HLS_SPECS_DIR, name);
+          try {
+            const st = await fs.promises.stat(full);
+            if (st.mtimeMs >= cutoff) return;
+            // Un .ts cacheado todavía puede ser pedido por un player: su spec
+            // se conserva hasta que enforceCacheCap los retire juntos.
+            if (fs.existsSync(path.join(HLS_CACHE_DIR, segFile))) return;
+            await fs.promises.unlink(full);
+            removed++;
+          } catch {
+            // ignore (otro proceso/limpieza pudo borrarlo)
+          }
+        })
+      );
+    }
+    if (removed > 0) {
+      console.log(`[cache] poda specs: ${removed} eliminados (>${Math.round(maxAgeMs / 60000)} min sin .ts)`);
+    }
+    return removed;
+  } finally {
+    specPruneRunning = false;
+  }
 }
 
 function enforceCacheCap(): void {
@@ -1686,6 +1748,7 @@ function registerSegmentSpec(rawSpec: Omit<SegmentEncodeSpec, 'segFile'>): strin
   const segFile = buildSegmentKey(rawSpec);
   const fullSpec: SegmentEncodeSpec = { ...rawSpec, segFile };
   segmentSpecMemory.set(segFile, fullSpec);
+  segmentSpecTouchedAt.set(segFile, Date.now());
   try {
     ensureCacheDirs();
     const specFile = path.join(HLS_SPECS_DIR, `${segFile}.json`);
@@ -1712,6 +1775,7 @@ export function getDirectSegmentPath(segFile: string): string | null {
       return null;
     }
   }
+  if (spec) segmentSpecTouchedAt.set(cleanName, Date.now());
   if (!spec || !spec.serveDirect || !spec.localFilePath) return null;
   try {
     return fs.existsSync(spec.localFilePath) ? spec.localFilePath : null;
@@ -1738,11 +1802,13 @@ export function getOrEncodeHlsSegment(segFile: string, priority = 0): Promise<Bu
       try {
         spec = JSON.parse(fs.readFileSync(specFile, 'utf-8')) as SegmentEncodeSpec;
         segmentSpecMemory.set(cleanName, spec);
+        segmentSpecTouchedAt.set(cleanName, Date.now());
       } catch {
         return null;
       }
     }
   }
+  if (spec) segmentSpecTouchedAt.set(cleanName, Date.now());
   if (!spec) return null;
 
   // Pase directo: el bucket es un segmento entero del HLS origen. Se entrega el

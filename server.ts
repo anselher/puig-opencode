@@ -70,6 +70,7 @@ import {
   getOrEncodeHlsSegment,
   getVodHlsDir,
   probeMediaTechnicalMeta,
+  pruneStaleHlsSpecs,
 } from './server/hlsEngine.ts';
 import {
   listPlantaSlates,
@@ -1574,9 +1575,17 @@ async function startServer(): Promise<void> {
   let warmTick = 0;
   let podWarmLogTick = 0;
   let lastIdleRefresh = 0;
+  let lastSpecPruneAt = 0;
   setInterval(() => {
     const warmStartedAt = Date.now();
     try {
+      // Poda periódica de specs (memoria + .json viejos sin .ts). Evita que
+      // cada refresco de manifiesto en emisión lineal deje miles de archivos
+      // huérfanos y haga crecer el Map de specs sin tope.
+      if (Date.now() - lastSpecPruneAt >= 5 * 60 * 1000) {
+        lastSpecPruneAt = Date.now();
+        void pruneStaleHlsSpecs().catch(() => {});
+      }
       // Fuera de aire no se construyen manifiestos ni se precalienta nada. Solo
       // se refresca el estado cada 15 s para detectar el cambio de día/parrilla.
       const cached = getCachedWorkspaceState();
