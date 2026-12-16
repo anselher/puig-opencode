@@ -374,6 +374,7 @@ async function startServer(): Promise<void> {
       res.setHeader('Cache-Control', 'no-store');
       res.json(onAirStateAt(state, Date.now(), player || undefined));
     } catch (err) {
+      console.error(`[onair] ${new Date().toISOString()} ${(err as Error).message}`);
       res.status(500).json({ error: (err as Error).message });
     }
   });

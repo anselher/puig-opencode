@@ -46,6 +46,8 @@ export function PlayerApp() {
   // Último fragmento con PROGRAM-DATE-TIME: permite convertir el playhead del
   // video a hora del canal y no depender del reloj del navegador/servidor.
   const mediaClockRef = useRef<{ pdtMs: number; fragStart: number } | null>(null);
+  // Evita sondeos de `/api/onair` solapados si uno tarda más de lo normal.
+  const onAirInFlightRef = useRef(false);
   const [onAir, setOnAir] = useState<OnAirState | null>(null);
   const [epg, setEpg] = useState<EpgJson | null>(null);
   const [breakWindow, setBreakWindow] = useState<{
@@ -97,8 +99,22 @@ export function PlayerApp() {
   const feedKey = onAir?.mode === 'contingency_loop' ? 'loop' : 'linear';
 
   const loadOnAir = useCallback(async (signal?: AbortSignal) => {
+    // Un sondeo no debe solaparse con el anterior ni quedarse colgado: si el
+    // servidor tarda, el estado del player se queda congelado y la pausa puede
+    // entrar con una lista de anuncios vieja (se veía el contador en vez de la
+    // tanda). Con timeout, el siguiente sondeo vuelve a intentarlo.
+    if (onAirInFlightRef.current) return;
+    onAirInFlightRef.current = true;
+    const controller = new AbortController();
+    let callerAborted = false;
+    const onCallerAbort = () => {
+      callerAborted = true;
+      controller.abort();
+    };
+    signal?.addEventListener('abort', onCallerAbort);
+    const timeout = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const data = await fetchOnAir(signal);
+      const data = await fetchOnAir(controller.signal);
       setOnAir(data);
       setSyncOffset(Date.parse(data.nowIso) - Date.now());
       parsedTransitionsRef.current = (data.transitions ?? []).map((transition) => ({
@@ -108,7 +124,17 @@ export function PlayerApp() {
       }));
       setError(null);
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') setError('Sin conexión con el playout.');
+      if (!callerAborted) {
+        setError(
+          (err as Error).name === 'AbortError'
+            ? 'El playout no respondió a tiempo.'
+            : 'Sin conexión con el playout.'
+        );
+      }
+    } finally {
+      onAirInFlightRef.current = false;
+      window.clearTimeout(timeout);
+      signal?.removeEventListener('abort', onCallerAbort);
     }
   }, []);
 
@@ -134,6 +160,21 @@ export function PlayerApp() {
       window.clearInterval(tick);
     };
   }, [loadOnAir, loadEpg]);
+
+  // Una pestaña en segundo plano puede congelar los timers (o perder sondeos),
+  // y el player se queda con el estado anterior a la pausa. Al volver al frente
+  // se pide el estado de inmediato en vez de esperar al siguiente ciclo.
+  useEffect(() => {
+    const poke = () => {
+      if (document.visibilityState === 'visible') void loadOnAir();
+    };
+    document.addEventListener('visibilitychange', poke);
+    window.addEventListener('focus', poke);
+    return () => {
+      document.removeEventListener('visibilitychange', poke);
+      window.removeEventListener('focus', poke);
+    };
+  }, [loadOnAir]);
 
   // hls.js se crea una vez. Si el manifiesto falla, se recrea el pipeline
   // (el motor reinicia MEDIA-SEQUENCE al hacer preemption y el player se congela).
@@ -363,6 +404,17 @@ export function PlayerApp() {
     if (adPlaying) sawAdsRef.current = true;
     if (!breakActive) sawAdsRef.current = false;
   }, [adPlaying, breakActive]);
+
+  // Si la pausa ya entró y todavía no hay decisión publicitaria (el último
+  // sondeo llegó antes del CUE-OUT, se perdió uno o el servidor acaba de
+  // pedirla), se reintenta de inmediato y cada 1,5 s. El contador debe durar lo
+  // que tarda la decisión, no toda la pausa.
+  useEffect(() => {
+    if (!breakActive || ads.length > 0) return;
+    void loadOnAir();
+    const id = window.setInterval(() => void loadOnAir(), 1500);
+    return () => window.clearInterval(id);
+  }, [breakActive, ads.length, loadOnAir]);
 
   const breakStartsInSec = useMemo(() => {
     const startsAt = isoToMs(onAir?.break.startsAtIso ?? null);

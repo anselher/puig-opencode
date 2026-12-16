@@ -102,7 +102,7 @@ import {
   buildNativePlayerManifest,
   enqueueVodPresegmentation,
   fetchSafeExternalText,
-  getCachedAdDecision,
+  findCachedAdDecisionForBreak,
   getLoopAnchorSec,
   getLoopSegmentDurationSec,
   getVodHlsDir,
@@ -1949,26 +1949,67 @@ export function computeLiveNowState(
   };
 }
 
+// Diagnóstico de la tanda: una línea por cambio, para no inundar el log con un
+// sondeo cada 3 s. Si una pausa vuelve a salir sin anuncios, el log dice si la
+// decisión existía, con qué clave y con cuántos spots.
+let lastAdLookupSignature = '';
+function logAdLookup(info: {
+  breakStart: number;
+  key: string;
+  match: 'player' | 'channel' | 'near' | 'none';
+  cachedSpots: number;
+  ads: number;
+  playerHash: string;
+}): void {
+  const signature = `${info.key}|${info.match}|${info.cachedSpots}|${info.ads}`;
+  if (signature === lastAdLookupSignature) return;
+  lastAdLookupSignature = signature;
+  console.log(
+    `[onair] ${new Date().toISOString()} break=${info.breakStart} key=${info.key} match=${info.match} cachedSpots=${info.cachedSpots} ads=${info.ads} player=${info.playerHash || 'canal'}`
+  );
+}
+
+/**
+ * Ventana de pausa que ve el player.
+ *
+ * El final de la pausa es el CUE-IN que pertenece al MISMO bloque de creativos
+ * contiguos que empieza en el CUE-OUT. Antes se buscaba el siguiente CUE-IN en
+ * hasta 400 ítems, lo que enganchaba una tanda truncada (recorte al final del
+ * programa) con el CUE-IN de una pausa posterior: 16 s de cola se convertían en
+ * una "pausa" de 20 minutos, y el player mostraba el contador de tanda sobre el
+ * programa porque no había decisión publicitaria para ese inicio.
+ */
 function locateBreakWindow(
   queue: PlayoutQueueItem[],
   sec: number
 ): { startIdx: number; endIdx: number; active: boolean } | null {
   for (let i = 0; i < queue.length; i++) {
-    if (queue[i].scte35?.signal !== 'CUE-OUT') continue;
-    let endIdx = i;
-    for (let k = i; k < queue.length && k <= i + 400; k++) {
+    const cue = queue[i];
+    if (cue.scte35?.signal !== 'CUE-OUT') continue;
+    // Bloque contiguo de la tanda: solo creativos del mismo slot. El CUE-IN
+    // (si existe) tiene que estar dentro de ese bloque.
+    let blockEndIdx = i;
+    while (blockEndIdx + 1 < queue.length) {
+      const next = queue[blockEndIdx + 1];
+      if (next.itemType !== 'ad_creative') break;
+      if (cue.gridSlotId && next.gridSlotId && next.gridSlotId !== cue.gridSlotId) break;
+      blockEndIdx += 1;
+    }
+    let endIdx = blockEndIdx;
+    for (let k = i; k <= blockEndIdx; k++) {
       if (queue[k].scte35?.signal === 'CUE-IN') {
         endIdx = k;
         break;
       }
     }
-    const start = queue[i].startSecOfDay;
-    const end = queue[endIdx].endSecOfDay;
+    const start = cue.startSecOfDay;
+    const end = Math.max(start, queue[endIdx].endSecOfDay);
     if (sec >= start && sec < end) return { startIdx: i, endIdx, active: true };
     if (start > sec) return { startIdx: i, endIdx, active: false };
   }
   return null;
 }
+
 
 /**
  * Normaliza las preferencias del player de tandas. Los valores desconocidos o
@@ -2147,9 +2188,27 @@ export function onAirStateAt(
   if (breakWindow?.active && cueItem?.scte35?.eventId && breakStart !== null) {
     const baseKey = adDecisionCacheKey(cueItem.gridSlotId, cueItem.scte35.eventId, breakStart);
     const suffix = playerKey ? adPlayerCacheSuffix(playerKey) : '';
-    const cached =
-      getCachedAdDecision(`${baseKey}${suffix}`) ?? getCachedAdDecision(baseKey);
-    if (cached && Math.abs(cached.breakStartSecOfDay - breakStart) < 1.5) {
+    // Clave exacta y, si la parrilla se recompiló y movió el inicio unos
+    // segundos, la decisión de la misma pausa por cercanía (nunca otra pausa).
+    const found = findCachedAdDecisionForBreak({
+      gridSlotId: cueItem.gridSlotId,
+      eventId: cueItem.scte35.eventId,
+      breakStartSecOfDay: breakStart,
+      playerSuffix: suffix,
+    });
+    const cached = found?.entry ?? null;
+    const usable =
+      cached !== null &&
+      (found?.match !== 'near' || Math.abs(cached.breakStartSecOfDay - breakStart) <= 30);
+    logAdLookup({
+      breakStart,
+      key: baseKey,
+      match: found?.match ?? 'none',
+      cachedSpots: cached ? cached.spots.length : -1,
+      ads: usable ? cached!.spots.length : 0,
+      playerHash: suffix.replace(/^:p:/, ''),
+    });
+    if (usable && cached) {
       const editedTitleByItemId = new Map<string, string>();
       const assetTitleById = new Map(state.sources.map((asset) => [asset.id, asset.title]));
       for (const pod of [...(state.avails ?? []), ...state.ad.pods]) {
@@ -2175,6 +2234,17 @@ export function onAirStateAt(
         vastTagUrl: spot.vastTagUrl,
       }));
     }
+  } else if (breakWindow?.active) {
+    // Una pausa activa sin evento no puede resolver anuncios: queda registrado
+    // porque el player mostrará el contador y no hay forma de verlo después.
+    logAdLookup({
+      breakStart: breakStart ?? -1,
+      key: 'sin-evento',
+      match: 'none',
+      cachedSpots: -1,
+      ads: 0,
+      playerHash: playerKey ? adPlayerCacheSuffix(playerKey).replace(/^:p:/, '') : '',
+    });
   }
 
   // Nodo de continuidad (relleno de parrilla): el player puede cubrirlo con la
@@ -2266,9 +2336,15 @@ export function ensurePlayerAdDecision(state: LabWorkspaceState, playerUrl: stri
       (Boolean(cue.scte35?.upid) && a.scte35.upid === cue.scte35?.upid)
   );
   const baseKey = adDecisionCacheKey(cue.gridSlotId, eventId, breakStart);
-  const key = `${baseKey}${adPlayerCacheSuffix(url)}`;
-  const existing = getCachedAdDecision(key);
-  if (existing && existing.expiresAt > Date.now()) return;
+  const suffix = adPlayerCacheSuffix(url);
+  const key = `${baseKey}${suffix}`;
+  const existing = findCachedAdDecisionForBreak({
+    gridSlotId: cue.gridSlotId,
+    eventId,
+    breakStartSecOfDay: breakStart,
+    playerSuffix: suffix,
+  });
+  if (existing && existing.entry.expiresAt > Date.now()) return;
   const availSec =
     cue.scte35?.availSec ?? matchedAvail?.targetDurationSec ?? Math.max(1, breakEnd - breakStart);
   triggerNonBlockingAdPrefetch({

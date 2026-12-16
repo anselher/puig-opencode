@@ -102,6 +102,42 @@ export function getCachedAdDecision(cacheKey: string): ExternalAdCacheEntry | nu
   return externalAdCache.get(cacheKey) ?? null;
 }
 
+/**
+ * Decisión cacheada para una pausa concreta. Primero prueba la clave exacta del
+ * player y la de canal; si la parrilla se recompiló y el inicio de la pausa se
+ * movió unos segundos (la clave lleva el segundo de inicio), acepta la decisión
+ * del mismo evento más cercana. Nunca devuelve la decisión de otra pausa: el
+ * evento tiene que coincidir y el inicio estar a menos de 30 s.
+ */
+export function findCachedAdDecisionForBreak(params: {
+  gridSlotId: string;
+  eventId: string;
+  breakStartSecOfDay: number;
+  playerSuffix?: string;
+}): { entry: ExternalAdCacheEntry; match: 'player' | 'channel' | 'near' } | null {
+  const suffix = params.playerSuffix ?? '';
+  const baseKey = adDecisionCacheKey(params.gridSlotId, params.eventId, params.breakStartSecOfDay);
+  if (suffix) {
+    const forPlayer = externalAdCache.get(`${baseKey}${suffix}`);
+    if (forPlayer) return { entry: forPlayer, match: 'player' };
+  }
+  const channel = externalAdCache.get(baseKey);
+  if (channel) return { entry: channel, match: 'channel' };
+  const now = Date.now();
+  let best: ExternalAdCacheEntry | null = null;
+  let bestDelta = Infinity;
+  for (const entry of externalAdCache.values()) {
+    if (entry.eventId !== params.eventId) continue;
+    if (!(entry.expiresAt > now)) continue;
+    const delta = Math.abs(entry.breakStartSecOfDay - params.breakStartSecOfDay);
+    if (delta > 0.5 && delta <= 30 && delta < bestDelta) {
+      best = entry;
+      bestDelta = delta;
+    }
+  }
+  return best ? { entry: best, match: 'near' } : null;
+}
+
 export interface EncoderStatus {
   active: number;
   queued: number;
@@ -1906,6 +1942,7 @@ export function triggerNonBlockingAdPrefetch(params: {
   if (!urlCheck) return;
 
   inFlightAdPrefetches.add(params.cacheKey);
+  const startedAt = Date.now();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (params.connector.apiKeyHeader?.trim()) {
     headers['Authorization'] = params.connector.apiKeyHeader.trim();
@@ -1980,8 +2017,15 @@ export function triggerNonBlockingAdPrefetch(params: {
         availId: params.availId,
         eventId: params.scteEventId,
       });
+      console.log(
+        `[adprefetch] ${new Date().toISOString()} key=${params.cacheKey} spots=${validSpots.length} recibidos=${Array.isArray(json.spots) ? json.spots.length : 0} fb=${json.usedFallback === true} ${Date.now() - startedAt}ms`
+      );
     })
-    .catch(() => {
+    .catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.log(
+        `[adprefetch] ${new Date().toISOString()} key=${params.cacheKey} FALLÓ ${message} ${Date.now() - startedAt}ms`
+      );
       externalAdCache.set(params.cacheKey, {
         fetchedAt: Date.now(),
         expiresAt: Math.min(expiresAt, Date.now() + 30_000),
