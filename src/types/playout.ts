@@ -688,6 +688,8 @@ export interface OnAirState {
   adOverlayShowProgress?: boolean;
   /** Lista todos los ítems de la tanda, con el que está al aire resaltado. */
   adOverlayShowList?: boolean;
+  /** Pastilla «PROGRAMACIÓN VARIADA» del player en modo loop (contingencia). */
+  loopOverlayShowBadge?: boolean;
   /** Qué se muestra en un nodo de continuidad: feed, tarjeta de marca o cuenta atrás. */
   continuityMode?: ContinuityMode;
   updatedAt: string;
@@ -762,6 +764,8 @@ export interface MetadataConfig {
   adOverlayShowProgress?: boolean;
   /** Muestra la tanda ítem por ítem, con el spot al aire resaltado. */
   adOverlayShowList?: boolean;
+  /** Muestra la pastilla «PROGRAMACIÓN VARIADA» del modo loop (contingencia). */
+  loopOverlayShowBadge?: boolean;
   /** Qué mostrar en un nodo de continuidad sin tanda. */
   continuityMode?: ContinuityMode;
   /** Fundido a negro sugerido para tandas nuevas, en ms. `0` = sin fundido. */

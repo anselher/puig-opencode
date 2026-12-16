@@ -73,6 +73,7 @@ const AD_PLAYER_DEFAULTS: Pick<
   | 'adOverlayShowTitle'
   | 'adOverlayShowProgress'
   | 'adOverlayShowList'
+  | 'loopOverlayShowBadge'
   | 'continuityMode'
   | 'adBreakFadeDefaultMs'
 > = {
@@ -85,6 +86,7 @@ const AD_PLAYER_DEFAULTS: Pick<
   adOverlayShowTitle: true,
   adOverlayShowProgress: true,
   adOverlayShowList: false,
+  loopOverlayShowBadge: true,
   continuityMode: 'feed',
   adBreakFadeDefaultMs: 0,
 };
@@ -734,11 +736,23 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                       />
                       Mostrar cada ítem por separado
                     </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={draftMeta.loopOverlayShowBadge !== false}
+                        onChange={(e) =>
+                          setDraftMeta((m) => ({ ...m, loopOverlayShowBadge: e.target.checked }))
+                        }
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      Pastilla «PROGRAMACIÓN VARIADA» en modo loop
+                    </label>
                   </div>
                   <p className="text-[11px] text-slate-600 dark:text-slate-400">
                     Cada elemento del overlay de tanda se activa o desactiva por separado; se aplica al
                     instante en el player al guardar. «Mostrar cada ítem por separado» lista todos los
-                    spots de la tanda (nombre y duración) y resalta el que está al aire.
+                    spots de la tanda (nombre y duración) y resalta el que está al aire. La pastilla del
+                    modo loop sustituye a «CONTINGENCIA» cuando el canal está en bucle.
                   </p>
                 </div>
 

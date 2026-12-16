@@ -777,9 +777,9 @@ export function PlayerApp() {
               </div>
             )}
 
-            {onAir?.mode === 'contingency_loop' && (
+            {onAir?.mode === 'contingency_loop' && onAir?.loopOverlayShowBadge !== false && (
               <div className="absolute left-3 top-3 z-10 rounded border border-amber-400/40 bg-amber-400/15 px-2 py-1 font-mono text-[10px] font-bold tracking-widest text-amber-200">
-                CONTINGENCIA
+                PROGRAMACIÓN VARIADA
               </div>
             )}
           </div>
