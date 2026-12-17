@@ -2373,12 +2373,27 @@ export function buildLiveHlsManifest(params: {
   // cuando la alineación a la rejilla del origen quisiera retroceder.
   const srcHighWater = new Map<string, number>();
   // Ítems que forman parte de una tanda (delimitada por CUE-OUT/CUE-IN del pod).
+  // El bloque NUNCA puede tragarse programa: una tanda de un solo clip no lleva
+  // CUE-IN en la cola (isFirst gana a isLast) y antes el bloque se extendía
+  // hasta el CUE-IN de la tanda SIGUIENTE, convirtiendo el programa de en medio
+  // en slate «volvemos en instantes» durante minutos.
   const adBlockIdx = new Set<number>();
   {
     let inBlock = false;
     schedule.queue.forEach((q, qi) => {
-      if (q.scte35?.signal === 'CUE-OUT') inBlock = true;
-      if (inBlock) adBlockIdx.add(qi);
+      const isAdItem =
+        q.itemType === 'ad_creative' || q.itemType === 'bumper' || q.itemType === 'slate_filler';
+      if (q.scte35?.signal === 'CUE-OUT') {
+        inBlock = true;
+        adBlockIdx.add(qi);
+        return;
+      }
+      if (!inBlock) return;
+      if (!isAdItem) {
+        inBlock = false;
+        return;
+      }
+      adBlockIdx.add(qi);
       if (q.scte35?.signal === 'CUE-IN') inBlock = false;
     });
     if (adBlockIdx.size === 0) {
@@ -2606,9 +2621,13 @@ export function buildLiveHlsManifest(params: {
         const cachedAd = externalAdCache.get(
           adDecisionCacheKey(item.gridSlotId, item.scte35.eventId, cueStart)
         );
+        // La decisión debe ser UNA sola pieza: si el módulo devolvió una tanda
+        // entera (6 spots) y el pod tiene un único clip, esa decisión es de otra
+        // tanda y sustituir por spots[0] dejaría el primer spot pegado al aire
+        // durante toda la ventana (lo que el operador ve como "la tanda vieja").
         if (
           cachedAd &&
-          cachedAd.spots.length > 0 &&
+          cachedAd.spots.length === 1 &&
           item.itemType === 'ad_creative' &&
           adCreativeCount === 1
         ) {
@@ -2646,26 +2665,30 @@ export function buildLiveHlsManifest(params: {
       // relleno largo junto a un anuncio NO es la tanda.
       let adBlockStart = -1;
       let adBlockEnd = -1;
-      if (params.replaceAdsWithSlate && itemIndex >= 0) {
-        // Hacia atrás: el CUE-OUT del pod actual; si topamos un CUE-IN antes, el
-        // pod anterior ya terminó y este ítem no es de tanda.
-        for (let k = itemIndex; k >= 0 && k >= itemIndex - 200; k--) {
-          const sig = schedule.queue[k].scte35?.signal;
-          if (sig === 'CUE-IN') break;
-          if (sig === 'CUE-OUT') {
-            adBlockStart = k;
-            break;
-          }
+      if (params.replaceAdsWithSlate && adBlockIdx.has(itemIndex)) {
+        // Se recorre el bloque ya calculado (solo ítems de tanda contiguos), no
+        // los marcadores hasta el CUE-IN siguiente: así una tanda sin CUE-IN no
+        // absorbe el programa que viene después.
+        adBlockStart = itemIndex;
+        while (
+          adBlockStart > 0 &&
+          adBlockIdx.has(adBlockStart - 1) &&
+          schedule.queue[adBlockStart - 1].scte35?.signal !== 'CUE-IN'
+        ) {
+          adBlockStart -= 1;
         }
-        if (adBlockStart >= 0) {
-          for (let k = itemIndex; k < schedule.queue.length && k <= itemIndex + 200; k++) {
-            const sig = schedule.queue[k].scte35?.signal;
-            if (sig === 'CUE-OUT' && k !== adBlockStart) break; // empieza otro pod
-            if (sig === 'CUE-IN') {
-              adBlockEnd = k;
-              break;
-            }
-          }
+        adBlockEnd = itemIndex;
+        while (
+          adBlockEnd + 1 < schedule.queue.length &&
+          adBlockIdx.has(adBlockEnd + 1) &&
+          schedule.queue[adBlockEnd].scte35?.signal !== 'CUE-IN'
+        ) {
+          adBlockEnd += 1;
+        }
+        // Sin CUE-OUT no hay pausa que sustituir (mismo criterio que antes).
+        if (schedule.queue[adBlockStart].scte35?.signal !== 'CUE-OUT') {
+          adBlockStart = -1;
+          adBlockEnd = -1;
         }
       }
       const inAdBlock =

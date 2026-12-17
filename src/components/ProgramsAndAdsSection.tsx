@@ -2998,7 +2998,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       ? 'border-slate-300 dark:border-[#2C384D] bg-white dark:bg-[#131924] text-slate-600 dark:text-slate-300'
                       : !reachable
                         ? 'border-red-400 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-200'
-                        : !entry
+                        : !entry || !entry.found
                           ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
                           : entry.mode === 'rotation'
                             ? 'border-slate-400 bg-slate-100 dark:bg-[#1B2433] text-slate-700 dark:text-slate-200'
@@ -3009,8 +3009,8 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       ? 'Consultando el módulo…'
                       : !reachable
                         ? poolSync.reason || 'Módulo no disponible'
-                        : !entry
-                          ? 'Esta tanda aún no está en el módulo'
+                        : !entry || !entry.found
+                          ? 'Esta tanda aún no existe en el módulo publicitario'
                           : entry.mode === 'rotation'
                             ? 'Módulo en rotación: el orden del editor no se aplica'
                             : entry.synced
@@ -3030,7 +3030,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                               sync {new Date(entry.syncedAt).toLocaleTimeString('es')}
                             </span>
                           )}
-                          {entry && entry.missingInModule.length > 0 && (
+                          {entry && entry.found && entry.missingInModule.length > 0 && (
                             <span className="font-semibold">
                               faltan {entry.missingInModule.length} por importar
                             </span>
@@ -3056,6 +3056,12 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                             </button>
                           )}
                         </div>
+                        {entry && !entry.found && (
+                          <div className="mt-1 leading-snug opacity-90">
+                            Impórtala en el módulo de publicidad: mientras la tanda no exista
+                            allí, la pausa no puede emitir sus spots.
+                          </div>
+                        )}
                         {entry && !entry.synced && entry.mode === 'ordered' && (
                           <details className="mt-1">
                             <summary className="cursor-pointer opacity-80">

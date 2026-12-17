@@ -3139,7 +3139,7 @@ function adModuleHeaders(state: LabWorkspaceState): Record<string, string> {
  */
 async function pushPoolsToAdModule(
   state: LabWorkspaceState
-): Promise<{ ok: boolean; status?: number }> {
+): Promise<{ ok: boolean; status?: number; missing?: string[] }> {
   const url = resolveAdModuleApiUrl(state, '/api/pools/order');
   if (!url) return { ok: false };
   const pools = state.avails.map((avail) => ({
@@ -3166,7 +3166,17 @@ async function pushPoolsToAdModule(
       body: JSON.stringify({ channelSlug: state.metadataConfig.channelSlug, pools }),
       signal: AbortSignal.timeout(1500),
     });
-    return { ok: res.ok, status: res.status };
+    // El módulo solo actualiza pools ya importados. Si una tanda nova no existe
+    // allí la respuesta trae `missing` y su decisión caería en OTRA tanda: hay
+    // que dejarlo en el log para no diagnosticarlo después a ciegas.
+    const payload = (await res.json().catch(() => null)) as { missing?: unknown } | null;
+    const missing = Array.isArray(payload?.missing) ? payload!.missing.map(String) : [];
+    if (missing.length > 0) {
+      console.log(
+        `[admodule] tandas sin importar en el módulo: ${missing.join(', ')} (el player no podrá emitirlas)`
+      );
+    }
+    return { ok: res.ok, status: res.status, missing };
   } catch {
     return { ok: false };
   }
