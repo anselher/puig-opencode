@@ -437,6 +437,15 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
     setSelectedSlotId(nextSaved[0]?.id ?? '');
     setDirtyGrid(false);
     setGridNotice(null);
+    // El día elegido define el «próximo hueco»: hoy arranca en la hora actual,
+    // cualquier otra fecha empieza a las 00:00. También se lleva la vista al
+    // inicio de ese día para no seguir mirando la franja de la hora actual.
+    const channelNow = getChannelClockParts(state.metadataConfig.channelTimezone, new Date());
+    const dayIsToday = nextDate === (state.activeGridDate || channelNow.dateIso);
+    const anchorMin = dayIsToday ? channelNow.minOfDay : 0;
+    const firstFree = findNextFreeStart(nextSaved, anchorMin, snapBoundaries, 1);
+    setManualStartTime(minToClock(firstFree.startMin));
+    if (!dayIsToday) setTimelineWindow(0, windowDurationMin);
   };
 
   // === MONITOR & LIVE CLOCK (Screen 06) ===
@@ -956,10 +965,16 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
   );
 
   const chClockForGrid = getChannelClockParts(state.metadataConfig.channelTimezone, nowTick);
+  // «Próximo hueco libre» depende del día que se está programando: si es la
+  // parrilla de hoy se arranca en la hora actual; para cualquier otra fecha el
+  // día empieza a las 00:00 (antes se sugerían horas del final del día).
+  const todayIsoForGrid = state.activeGridDate || chClockForGrid.dateIso;
+  const isEditingTodayForGrid = selectedDate === todayIsoForGrid;
+  const placementAnchorMin = isEditingTodayForGrid ? chClockForGrid.minOfDay : 0;
 
   const nextAutoPlacement = useMemo(
-    () => findNextFreeStart(draftGrid, chClockForGrid.minOfDay, snapBoundaries, 1),
-    [draftGrid, chClockForGrid.minOfDay, snapBoundaries]
+    () => findNextFreeStart(draftGrid, placementAnchorMin, snapBoundaries, 1),
+    [draftGrid, placementAnchorMin, snapBoundaries]
   );
 
   const nextAutoStartClock = minToClock(nextAutoPlacement.startMin);
@@ -2107,7 +2122,7 @@ export const GridAndAirSection: React.FC<GridAndAirSectionProps> = ({
                       const autoFit = autoNextTime
                         ? findNextFreeStart(
                             draftGrid,
-                            chClockForGrid.minOfDay,
+                            placementAnchorMin,
                             snapBoundaries,
                             preventOverlaps ? prog.targetMinutes : 1
                           )
