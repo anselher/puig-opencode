@@ -3010,7 +3010,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                       : !reachable
                         ? poolSync.reason || 'Módulo no disponible'
                         : !entry || !entry.found
-                          ? 'Esta tanda aún no existe en el módulo publicitario'
+                          ? 'El módulo aún no tiene esta tanda'
                           : entry.mode === 'rotation'
                             ? 'Módulo en rotación: el orden del editor no se aplica'
                             : entry.synced
@@ -3045,21 +3045,26 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           >
                             <RefreshCw className="h-3 w-3" /> Verificar
                           </button>
-                          {entry && reachable && entry.mode === 'ordered' && !entry.synced && (
+                          {entry && reachable && (!entry.found || (entry.mode === 'ordered' && !entry.synced)) && (
                             <button
                               type="button"
                               disabled={poolSyncBusy}
                               onClick={() => void pushPoolOrder()}
                               className="rounded bg-[#2F6FED] px-2 py-0.5 font-semibold text-white disabled:opacity-50"
                             >
-                              {poolSyncBusy ? 'Enviando…' : 'Reenviar orden'}
+                              {poolSyncBusy
+                                ? 'Enviando…'
+                                : entry.found
+                                  ? 'Reenviar orden'
+                                  : 'Reenviar tanda'}
                             </button>
                           )}
                         </div>
                         {entry && !entry.found && (
                           <div className="mt-1 leading-snug opacity-90">
-                            Impórtala en el módulo de publicidad: mientras la tanda no exista
-                            allí, la pausa no puede emitir sus spots.
+                            Se importa sola al guardar. Si acabas de crearla y todavía no
+                            aparece, pulsa «Reenviar tanda»; mientras falte, la pausa no
+                            puede emitir sus spots.
                           </div>
                         )}
                         {entry && !entry.synced && entry.mode === 'ordered' && (
@@ -3921,7 +3926,9 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                   const pct = Math.max(4, (group.durationSec / timelineTotalViewSec) * 100);
 
                   if (isNodeGroup) {
-                    const nodeId = group.nodeId;
+                    const nodeId = group.nodeId ?? '';
+                    const nodeHasAdSpot = group.blocks.some((block) => block.kind === 'ad_creative');
+                    const nodeHasBumper = group.blocks.some((block) => block.kind === 'bumper');
                     const cueNode = sourceItem?.assetId
                       ? state.cues[sourceItem.assetId]?.nodes.find((node) => node.id === nodeId)
                       : undefined;
@@ -3962,13 +3969,31 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           ? 'Nodo desactivado en esta aparición; se mantiene visible y no cuenta tiempo'
                           : undefined;
                     const canToggle = !isHidden && Boolean(nodeId);
+                    // Mismo lenguaje de color que un bloque de tanda: el mismo
+                    // corte se dibuja igual venga de un nodo del clip (no
+                    // destructivo) o de un bloque insertado en el programa. Antes
+                    // el nodo iba rayado y parecía un fallo de render; ahora el
+                    // rayado queda solo para el relleno (slate) y el bumper.
                     const nodeCls = isDisabled
                       ? 'border-dashed border-amber-700 bg-amber-950/20 text-amber-200 opacity-40'
                       : isHidden
                         ? 'border-slate-500 bg-slate-700/30 text-slate-300 opacity-60'
                         : isMissingPod
                           ? 'border-red-500 bg-red-900/60 text-red-100'
-                          : 'hatched-amber border-amber-900 text-white';
+                          : nodeHasAdSpot || (group.podId && nodeHasBumper)
+                            ? 'bg-[#8A5A14] text-white border-amber-900'
+                            : nodeHasBumper
+                              ? 'hatched-teal text-white border-teal-900'
+                              : 'hatched-slate text-slate-950 border-amber-800/60';
+                    // El fundido de un corte por nodo vive en nodeFadeOverrides:
+                    // sin este distintivo solo se veía al abrir el inspector.
+                    const nodeFadeMs = normalizeFadeMs(
+                      sourceItem &&
+                        sourceItem.nodeFadeOverrides &&
+                        Object.prototype.hasOwnProperty.call(sourceItem.nodeFadeOverrides, nodeId)
+                        ? sourceItem.nodeFadeOverrides[nodeId]
+                        : cueNode?.fadeMs
+                    );
 
                     return (
                       <div
@@ -3982,7 +4007,17 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                         className={`relative flex flex-col justify-between rounded border p-1.5 text-[11px] font-semibold overflow-hidden ${nodeCls}`}
                       >
                         <div className="flex items-start justify-between gap-1">
-                          <span className="truncate">{nodeTitle}</span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {nodeTitle}
+                            {nodeFadeMs > 0 && (
+                              <span
+                                className="ml-1 rounded bg-black/40 px-1 font-mono text-[9px] font-bold text-white"
+                                title={`Fundido a negro ${(nodeFadeMs / 1000).toFixed(2)} s en las puntas del corte`}
+                              >
+                                ◐ {(nodeFadeMs / 1000).toFixed(2)}s
+                              </span>
+                            )}
+                          </span>
                           {canToggle && nodeId && (
                             <div className="flex shrink-0 items-center gap-0.5">
                               <button

@@ -3132,16 +3132,21 @@ function adModuleHeaders(state: LabWorkspaceState): Record<string, string> {
 }
 
 /**
- * Empuja el orden de las tandas del editor (PUIG) al pool del admodule.
- * Solo envía la lista de clips y los metadatos de la ventana: no crea
- * creativos ni pools, y no cambia el modo (orden fijo / rotación), que sigue
- * siendo una decisión del panel del módulo.
+ * Sincroniza el editor (PUIG) con el módulo publicitario.
+ *
+ * Una tanda creada en STUDIO tiene que existir en el módulo: si allí no está,
+ * la decisión de la pausa llega sin spots y el player solo puede enseñar el
+ * contador en negro. Por eso el envío es un import completo (pools + creativos
+ * + URLs de los medios), no solo el orden: el editor es la fuente de verdad y
+ * el módulo crea lo que le falte. El endpoint viejo de orden queda como
+ * respaldo para un módulo que aún no tenga /api/pools/import.
  */
 async function pushPoolsToAdModule(
   state: LabWorkspaceState
-): Promise<{ ok: boolean; status?: number; missing?: string[] }> {
-  const url = resolveAdModuleApiUrl(state, '/api/pools/order');
-  if (!url) return { ok: false };
+): Promise<{ ok: boolean; status?: number; missing?: string[]; imported?: boolean }> {
+  const importUrl = resolveAdModuleApiUrl(state, '/api/pools/import');
+  const orderUrl = resolveAdModuleApiUrl(state, '/api/pools/order');
+  if (!importUrl && !orderUrl) return { ok: false };
   const pools = state.avails.map((avail) => ({
     id: avail.id,
     name: avail.name,
@@ -3159,16 +3164,40 @@ async function pushPoolsToAdModule(
       inSec: item.inSec,
     })),
   }));
+
+  if (importUrl) {
+    try {
+      const res = await fetch(importUrl.toString(), {
+        method: 'POST',
+        headers: adModuleHeaders(state),
+        body: JSON.stringify({
+          channelSlug: state.metadataConfig.channelSlug,
+          bundle: buildExternalAdBundle(state),
+        }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        const payload = (await res.json().catch(() => null)) as { pools?: number } | null;
+        return { ok: true, status: res.status, imported: true };
+      }
+      // 404/405: módulo antiguo sin import. Se intenta el camino de orden.
+      if (res.status !== 404 && res.status !== 405) {
+        return { ok: false, status: res.status };
+      }
+    } catch {
+      // Módulo caído: no se bloquea el guardado del editor.
+      return { ok: false };
+    }
+  }
+
+  if (!orderUrl) return { ok: false };
   try {
-    const res = await fetch(url.toString(), {
+    const res = await fetch(orderUrl.toString(), {
       method: 'POST',
       headers: adModuleHeaders(state),
       body: JSON.stringify({ channelSlug: state.metadataConfig.channelSlug, pools }),
       signal: AbortSignal.timeout(1500),
     });
-    // El módulo solo actualiza pools ya importados. Si una tanda nova no existe
-    // allí la respuesta trae `missing` y su decisión caería en OTRA tanda: hay
-    // que dejarlo en el log para no diagnosticarlo después a ciegas.
     const payload = (await res.json().catch(() => null)) as { missing?: unknown } | null;
     const missing = Array.isArray(payload?.missing) ? payload!.missing.map(String) : [];
     if (missing.length > 0) {
@@ -6236,8 +6265,10 @@ export async function testExternalAdDecision(
   }
 }
 
-export function buildExternalAdBundle(): Record<string, unknown> {
-  const state = getWorkspaceState();
+export function buildExternalAdBundle(stateArg?: LabWorkspaceState): Record<string, unknown> {
+  // El guardado pasa el estado ya calculado: leerlo del disco otra vez
+  // devolvería la tanda anterior justo cuando se acaba de crear una nueva.
+  const state = stateArg ?? getWorkspaceState();
   return {
     schemaVersion: '1.0',
     exportedAt: new Date().toISOString(),

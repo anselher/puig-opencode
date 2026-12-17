@@ -3170,12 +3170,21 @@ function buildNativeTimeline(
     const start = item.startSecOfDay;
 
     if (item.scte35?.signal === 'CUE-OUT') {
+      // La pausa termina en el último ítem de tanda CONTIGUO, no en el CUE-IN
+      // siguiente: una tanda de un solo clip no lleva CUE-IN en la cola
+      // (isFirst gana a isLast) y antes este bloque se tragaba el programa de
+      // en medio. El feed del player lo sustituía por slate y el player index
+      // se quedaba en negro hasta el CUE-IN de la tanda siguiente.
       let endIdx = i;
-      for (let k = i; k < queue.length && k <= i + 400; k++) {
-        if (queue[k].scte35?.signal === 'CUE-IN') {
-          endIdx = k;
-          break;
-        }
+      for (let k = i + 1; k < queue.length && k <= i + 400; k++) {
+        const next = queue[k];
+        const isAdItem =
+          next.itemType === 'ad_creative' ||
+          next.itemType === 'bumper' ||
+          next.itemType === 'slate_filler';
+        if (!isAdItem) break;
+        endIdx = k;
+        if (next.scte35?.signal === 'CUE-IN') break;
       }
       const end = queue[endIdx].endSecOfDay;
       if (start > cursorSec + 0.001) pushSlate(cursorSec, start);
