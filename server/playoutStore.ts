@@ -1972,28 +1972,38 @@ function logAdLookup(info: {
 /**
  * Ventana de pausa que ve el player.
  *
- * El final de la pausa es el CUE-IN que pertenece al MISMO bloque de creativos
- * contiguos que empieza en el CUE-OUT. Antes se buscaba el siguiente CUE-IN en
- * hasta 400 ítems, lo que enganchaba una tanda truncada (recorte al final del
- * programa) con el CUE-IN de una pausa posterior: 16 s de cola se convertían en
- * una "pausa" de 20 minutos, y el player mostraba el contador de tanda sobre el
+ * El final de la pausa es el CUE-IN que pertenece al MISMO bloque contiguo que
+ * empieza en el CUE-OUT. Antes se buscaba el siguiente CUE-IN en hasta 400
+ * ítems, lo que enganchaba una tanda truncada (recorte al final del programa)
+ * con el CUE-IN de una pausa posterior: 16 s de cola se convertían en una
+ * "pausa" de 20 minutos, y el player mostraba el contador de tanda sobre el
  * programa porque no había decisión publicitaria para ese inicio.
+ *
+ * El bloque se extiende por los mismos tipos que la línea de tiempo
+ * (`adBlockIdx`) y termina en el CUE-IN. Antes solo avanzaba por `ad_creative`:
+ * una tanda con relleno detrás de los spots (p. ej. una tanda de 5 min con un
+ * promo de 2:21) cerraba la pausa en el último comercial. El player apagaba su
+ * overlay justo al entrar el relleno y, como el feed oficial pinta slate durante
+ * la ventana, el resto del corte se quedaba en negro hasta el CUE-IN real.
  */
 function locateBreakWindow(
   queue: PlayoutQueueItem[],
   sec: number
 ): { startIdx: number; endIdx: number; active: boolean } | null {
+  const isBreakItem = (item: PlayoutQueueItem): boolean =>
+    item.itemType === 'ad_creative' || item.itemType === 'bumper' || item.itemType === 'slate_filler';
   for (let i = 0; i < queue.length; i++) {
     const cue = queue[i];
     if (cue.scte35?.signal !== 'CUE-OUT') continue;
-    // Bloque contiguo de la tanda: solo creativos del mismo slot. El CUE-IN
-    // (si existe) tiene que estar dentro de ese bloque.
+    // Bloque contiguo de la tanda: ítems de pausa del mismo slot. El CUE-IN, si
+    // existe, cierra el bloque (y no se absorbe el bumper del programa siguiente).
     let blockEndIdx = i;
     while (blockEndIdx + 1 < queue.length) {
       const next = queue[blockEndIdx + 1];
-      if (next.itemType !== 'ad_creative') break;
+      if (!isBreakItem(next)) break;
       if (cue.gridSlotId && next.gridSlotId && next.gridSlotId !== cue.gridSlotId) break;
       blockEndIdx += 1;
+      if (next.scte35?.signal === 'CUE-IN') break;
     }
     let endIdx = blockEndIdx;
     for (let k = i; k <= blockEndIdx; k++) {
