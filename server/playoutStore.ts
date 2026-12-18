@@ -57,6 +57,7 @@ import type {
   VodLibraryScanResult,
   VodMetaOverridesMap,
 } from '../src/types/playout.ts';
+import { isAdBreakItemType, podRoleToQueueType, type AdPodRole } from '../src/types/playout.ts';
 import {
   detectSystemTimeZone,
   getChannelClockParts,
@@ -132,6 +133,23 @@ export const SERVER_VOD_LIBRARY_DIR =
 export const SERVER_VOD_BASE_URL = (
   process.env.PUIG_VOD_BASE_URL || 'http://192.168.1.150:9000'
 ).replace(/\/+$/, '');
+
+/**
+ * Tipo de cola de un ítem de tanda. El rol manda, salvo el caso que rompía el
+ * corte: una tanda guardada con un clip real (programa, trailer, promo de la
+ * videoteca) marcado como `slate`. Como `slate` significa «relleno sin
+ * contenido», el motor lo pinta con el slate y la pausa lo trata como relleno.
+ * Si el asset tiene media y no es un slate, es contenido de la pausa: se emite
+ * como `promo`. Esto repara las tandas ya guardadas sin tocar su rol.
+ */
+function podItemQueueType(
+  role: AdPodRole,
+  asset?: MediaAsset | null
+): PlayoutQueueItem['itemType'] {
+  const mapped = podRoleToQueueType(role);
+  if (mapped === 'slate_filler' && asset && asset.kind !== 'slate') return 'promo';
+  return mapped;
+}
 
 export const INTERNAL_PROJECT_BASE = 'PUIG';
 
@@ -764,7 +782,7 @@ export function compileLinearSchedule(params: {
               gridSlotId: slot.id,
               programId: program.id,
               programTitle: program.title,
-              itemType: podItem.role === 'commercial' ? 'ad_creative' : podItem.role === 'slate' ? 'slate_filler' : podItem.role,
+              itemType: podItemQueueType(podItem.role, asset),
               title: podItem.title,
               assetId: asset?.id ?? podItem.assetId,
               slug: asset?.slug ?? 'slate-estacion',
@@ -949,7 +967,7 @@ export function compileLinearSchedule(params: {
                   gridSlotId: slot.id,
                   programId: program.id,
                   programTitle: program.title,
-                  itemType: podItem.role === 'commercial' ? 'ad_creative' : podItem.role === 'slate' ? 'slate_filler' : podItem.role,
+                  itemType: podItemQueueType(podItem.role, podAsset),
                   title: podItem.title,
                   assetId: podAsset?.id ?? podItem.assetId,
                   slug: podAsset?.slug ?? 'ad-spot',
@@ -1990,8 +2008,7 @@ function locateBreakWindow(
   queue: PlayoutQueueItem[],
   sec: number
 ): { startIdx: number; endIdx: number; active: boolean } | null {
-  const isBreakItem = (item: PlayoutQueueItem): boolean =>
-    item.itemType === 'ad_creative' || item.itemType === 'bumper' || item.itemType === 'slate_filler';
+  const isBreakItem = (item: PlayoutQueueItem): boolean => isAdBreakItemType(item.itemType);
   for (let i = 0; i < queue.length; i++) {
     const cue = queue[i];
     if (cue.scte35?.signal !== 'CUE-OUT') continue;

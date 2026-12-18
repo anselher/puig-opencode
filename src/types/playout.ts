@@ -520,6 +520,40 @@ export interface PlayoutQueueItem {
   fadeMs?: number;
 }
 
+export type AdPodRole = 'commercial' | 'promo' | 'bumper' | 'slate';
+
+/**
+ * Tipo de ítem de cola que produce un rol de tanda. Es la única traducción
+ * entre ambos mundos: `commercial` es un spot pagado y `slate` es relleno de
+ * continuidad sin contenido; el resto se emite con su propio tipo.
+ */
+export function podRoleToQueueType(role: AdPodRole): PlayoutQueueItem['itemType'] {
+  if (role === 'commercial') return 'ad_creative';
+  if (role === 'slate') return 'slate_filler';
+  return role;
+}
+
+/**
+ * Tipos que forman parte de una pausa publicitaria. El bloque es el tramo
+ * CONTIGUO de estos tipos entre el CUE-OUT y el CUE-IN; cualquier otro tipo lo
+ * cierra. Debe ser la misma lista en el compilador, en el motor HLS y en la
+ * línea de tiempo: si una implementación no reconoce un ítem, la pausa se
+ * corta justo ahí (pasó con `promo`: el player dejaba de emitir spots al
+ * entrar el trailer y el resto del corte quedaba en slate).
+ */
+export const AD_BREAK_ITEM_TYPES: ReadonlyArray<PlayoutQueueItem['itemType']> = [
+  'ad_creative',
+  'promo',
+  'bumper',
+  'slate_filler',
+];
+
+export function isAdBreakItemType(
+  itemType: PlayoutQueueItem['itemType'] | string | null | undefined
+): boolean {
+  return itemType ? AD_BREAK_ITEM_TYPES.includes(itemType as PlayoutQueueItem['itemType']) : false;
+}
+
 export interface CompiledSchedule {
   compiledAt: string;
   channelName: string;

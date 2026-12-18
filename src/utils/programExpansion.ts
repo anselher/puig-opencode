@@ -10,6 +10,7 @@ import type {
   ProgramSlotItem,
   VodCueMap,
 } from '../types/playout.ts';
+import { podRoleToQueueType } from '../types/playout.ts';
 import { isAdBreakNode } from './cueNodes.ts';
 import {
   effectiveNodeTanda,
@@ -139,9 +140,7 @@ function formatClock(totalSeconds: number): string {
 }
 
 function mapPodRole(role: 'commercial' | 'promo' | 'bumper' | 'slate'): ExpandedBlockKind {
-  if (role === 'commercial') return 'ad_creative';
-  if (role === 'slate') return 'slate_filler';
-  return role;
+  return podRoleToQueueType(role);
 }
 
 function podDurationSec(pod: AdPod | undefined, fallbackSec: number): number {

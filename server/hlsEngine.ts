@@ -14,6 +14,7 @@ import type {
   PlayoutQueueItem,
   SlateInfo,
 } from '../src/types/playout.ts';
+import { isAdBreakItemType } from '../src/types/playout.ts';
 import { getChannelClockParts } from '../src/utils/channelClock.ts';
 import { readPlantaConfig, resolvePlantaSlateDir } from './plantaSlates.ts';
 
@@ -2381,8 +2382,7 @@ export function buildLiveHlsManifest(params: {
   {
     let inBlock = false;
     schedule.queue.forEach((q, qi) => {
-      const isAdItem =
-        q.itemType === 'ad_creative' || q.itemType === 'bumper' || q.itemType === 'slate_filler';
+      const isAdItem = isAdBreakItemType(q.itemType);
       if (q.scte35?.signal === 'CUE-OUT') {
         inBlock = true;
         adBlockIdx.add(qi);
@@ -2405,7 +2405,7 @@ export function buildLiveHlsManifest(params: {
         run = [];
       };
       schedule.queue.forEach((q, qi) => {
-        if (q.itemType === 'ad_creative' || q.itemType === 'bumper' || q.itemType === 'slate_filler') run.push(qi);
+        if (isAdBreakItemType(q.itemType)) run.push(qi);
         else flush();
       });
       flush();
@@ -3178,11 +3178,7 @@ function buildNativeTimeline(
       let endIdx = i;
       for (let k = i + 1; k < queue.length && k <= i + 400; k++) {
         const next = queue[k];
-        const isAdItem =
-          next.itemType === 'ad_creative' ||
-          next.itemType === 'bumper' ||
-          next.itemType === 'slate_filler';
-        if (!isAdItem) break;
+        if (!isAdBreakItemType(next.itemType)) break;
         endIdx = k;
         if (next.scte35?.signal === 'CUE-IN') break;
       }

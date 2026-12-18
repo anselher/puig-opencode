@@ -1012,14 +1012,19 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     const asset = state.sources.find((a) => a.id === assetId);
     if (!asset) return;
     const creative = state.ad.creatives.find((c) => c.assetId === assetId);
+    // El rol describe qué hace el ítem en la pausa, no de qué carpeta de la
+    // videoteca salió: cualquier clip con media que se añade a una tanda es
+    // contenido de la pausa (promo). Solo un asset de tipo slate es relleno;
+    // antes todo lo que no fuera ad/promo/bumper caía en `slate` y el clip se
+    // emitía como continuidad (negro) en vez de reproducirse.
     const role: AdPodItem['role'] =
       asset.kind === 'ad'
         ? 'commercial'
-        : asset.kind === 'promo'
-          ? 'promo'
-          : asset.kind === 'bumper'
-            ? 'bumper'
-            : 'slate';
+        : asset.kind === 'bumper'
+          ? 'bumper'
+          : asset.kind === 'slate'
+            ? 'slate'
+            : 'promo';
     // Si el clip no cabe entero, entra RECORTADO a lo que resta de la tanda. Antes
     // se agregaba completo y al guardar (recorte al objetivo) se perdía o se
     // comía el final de este clip: el operador veía desaparecer lo que añadió.
