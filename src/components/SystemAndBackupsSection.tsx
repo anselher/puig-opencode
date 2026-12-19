@@ -153,6 +153,12 @@ const CHANNEL_BUG_SIZE_PRESETS: Array<{ pct: number; label: string }> = [
   { pct: 10, label: 'Mediana · 10%' },
   { pct: 14, label: 'Grande · 14%' },
 ];
+const CHANNEL_BUG_OPACITY_PRESETS: Array<{ pct: number; label: string }> = [
+  { pct: 100, label: '100%' },
+  { pct: 85, label: '85%' },
+  { pct: 70, label: '70%' },
+  { pct: 50, label: '50%' },
+];
 
 export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = ({
   state,
@@ -1211,6 +1217,54 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                         <span className="font-mono">{draftMeta.channelBugSizePct ?? 10}% del ancho</span>
                       </div>
                     </div>
+
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-slate-700 dark:text-slate-300">
+                        Opacidad
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {CHANNEL_BUG_OPACITY_PRESETS.map((p) => {
+                          const current = draftMeta.channelBugOpacityPct ?? 100;
+                          const active = current === p.pct;
+                          return (
+                            <button
+                              key={p.pct}
+                              type="button"
+                              onClick={() =>
+                                setDraftMeta((m) => ({ ...m, channelBugOpacityPct: p.pct }))
+                              }
+                              className={`rounded border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? 'border-amber-500 bg-amber-50 text-amber-950 dark:bg-amber-950/40 dark:text-amber-200'
+                                  : 'border-slate-300 dark:border-[#3A4354] bg-white dark:bg-[#1B212C] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#242D3C]'
+                              }`}
+                            >
+                              {p.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                        <input
+                          type="range"
+                          min={10}
+                          max={100}
+                          step={5}
+                          value={draftMeta.channelBugOpacityPct ?? 100}
+                          onChange={(e) =>
+                            setDraftMeta((m) => ({
+                              ...m,
+                              channelBugOpacityPct: Number(e.target.value),
+                            }))
+                          }
+                          className="h-1 w-36 accent-amber-500"
+                          aria-label="Opacidad de la mosca en porcentaje"
+                        />
+                        <span className="font-mono">
+                          {draftMeta.channelBugOpacityPct ?? 100}% de opacidad
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="space-y-1.5">
@@ -1227,9 +1281,14 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                           alt="Vista previa de la mosca"
                           onError={() => setBugLogoBroken(true)}
                           className={`pointer-events-none absolute object-contain drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)] transition-opacity ${
-                            draftMeta.channelBugEnabled ? 'opacity-100' : 'opacity-35'
-                          } ${CHANNEL_BUG_PREVIEW_CLASS[draftMeta.channelBugPosition ?? 'top-right']}`}
-                          style={{ width: `${draftMeta.channelBugSizePct ?? 10}%` }}
+                            CHANNEL_BUG_PREVIEW_CLASS[draftMeta.channelBugPosition ?? 'top-right']
+                          }`}
+                          style={{
+                            width: `${draftMeta.channelBugSizePct ?? 10}%`,
+                            opacity: draftMeta.channelBugEnabled
+                              ? (draftMeta.channelBugOpacityPct ?? 100) / 100
+                              : 0.35,
+                          }}
                         />
                       ) : (
                         <div className="absolute inset-0 flex items-center justify-center px-2 text-center text-[10px] text-slate-400">
@@ -1238,8 +1297,8 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                       )}
                     </div>
                     <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                      La miniatura muestra posición y tamaño. En el player real aparece solo cuando
-                      hay programación al aire.
+                      La miniatura muestra posición, tamaño y opacidad. En el player real aparece
+                      solo cuando hay programación al aire.
                     </p>
                   </div>
                 </div>
@@ -1254,8 +1313,8 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                     Guardar ajustes del player
                   </button>
                   <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                    El logo se sube al momento; este botón guarda si está activa, la posición y el
-                    tamaño.
+                    El logo se sube al momento; este botón guarda si está activa, la posición, el
+                    tamaño y la opacidad.
                   </span>
                 </div>
               </div>

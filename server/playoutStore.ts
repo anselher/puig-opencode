@@ -1809,6 +1809,7 @@ function seedInitialLab(): void {
     channelBugEnabled: false,
     channelBugPosition: 'top-right',
     channelBugSizePct: 10,
+    channelBugOpacityPct: 100,
     adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
     overflowPolicy: 'trim',
@@ -2138,6 +2139,13 @@ export function normalizeChannelBugSizePct(value: unknown): number {
   return Math.max(4, Math.min(20, Math.round(n)));
 }
 
+export function normalizeChannelBugOpacityPct(value: unknown): number {
+  if (value === undefined || value === null || value === '') return 100;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 100;
+  return Math.max(10, Math.min(100, Math.round(n)));
+}
+
 /**
  * Busca el logo de la mosca en `lab/branding/channel-bug.(png|webp|jpg|jpeg)`.
  * Devuelve la ruta y la extensión del primero que exista con tamaño > 0.
@@ -2171,6 +2179,7 @@ function buildOnAirChannelBug(metadataConfig: MetadataConfig): OnAirChannelBug {
     imageUrl: logo ? `/api/branding/bug${version ? `?v=${version}` : ''}` : null,
     position: normalizeChannelBugPosition(metadataConfig.channelBugPosition),
     sizePct: normalizeChannelBugSizePct(metadataConfig.channelBugSizePct),
+    opacityPct: normalizeChannelBugOpacityPct(metadataConfig.channelBugOpacityPct),
   };
 }
 
@@ -2891,6 +2900,7 @@ export function getWorkspaceState(options?: {
     channelBugEnabled: rawMetadataConfig.channelBugEnabled === true,
     channelBugPosition: normalizeChannelBugPosition(rawMetadataConfig.channelBugPosition),
     channelBugSizePct: normalizeChannelBugSizePct(rawMetadataConfig.channelBugSizePct),
+    channelBugOpacityPct: normalizeChannelBugOpacityPct(rawMetadataConfig.channelBugOpacityPct),
     channelBugUpdatedAt: rawMetadataConfig.channelBugUpdatedAt,
     adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(rawMetadataConfig.adBreakFadeDefaultMs),
     hlsSegmentDurationSec: rawMetadataConfig.hlsSegmentDurationSec || 4,
@@ -7811,6 +7821,9 @@ export function saveEngineSettings(payload: {
       ),
       channelBugSizePct: normalizeChannelBugSizePct(
         payload.metadataConfig.channelBugSizePct ?? state.metadataConfig.channelBugSizePct
+      ),
+      channelBugOpacityPct: normalizeChannelBugOpacityPct(
+        payload.metadataConfig.channelBugOpacityPct ?? state.metadataConfig.channelBugOpacityPct
       ),
       channelBugUpdatedAt:
         payload.metadataConfig.channelBugUpdatedAt ?? state.metadataConfig.channelBugUpdatedAt,

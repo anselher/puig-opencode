@@ -808,7 +808,10 @@ export function PlayerApp() {
                 className={`pointer-events-none absolute z-[22] h-auto max-w-[45%] select-none object-contain drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)] ${
                   CHANNEL_BUG_POSITION_CLASS[channelBug.position] ?? CHANNEL_BUG_POSITION_CLASS['top-right']
                 }`}
-                style={{ width: `${channelBug.sizePct}%` }}
+                style={{
+                  width: `${channelBug.sizePct}%`,
+                  opacity: Math.max(0.1, Math.min(1, (channelBug.opacityPct ?? 100) / 100)),
+                }}
               />
             )}
 

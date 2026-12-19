@@ -811,6 +811,8 @@ export interface OnAirChannelBug {
   imageUrl: string | null;
   position: ChannelBugPosition;
   sizePct: number;
+  /** Opacidad de la mosca en % (10–100). */
+  opacityPct: number;
 }
 
 export type AdClockMode = 'feed' | 'spot';
@@ -894,6 +896,8 @@ export interface MetadataConfig {
   channelBugPosition?: ChannelBugPosition;
   /** Ancho de la mosca como % del ancho del player (4–20). */
   channelBugSizePct?: number;
+  /** Opacidad de la mosca en % (10–100). 100 = completamente opaca. */
+  channelBugOpacityPct?: number;
   /** Marca de la última carga/borrado del logo (versión para la vista previa). */
   channelBugUpdatedAt?: string;
   /** Fundido a negro sugerido para tandas nuevas, en ms. `0` = sin fundido. */
