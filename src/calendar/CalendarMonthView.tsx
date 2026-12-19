@@ -82,7 +82,11 @@ function AiringRow({
   return (
     <button
       type="button"
-      onClick={() => onOpen(airing.id)}
+      onClick={(e) => {
+        // Evita que el clic abra también el detalle del día de la celda.
+        e.stopPropagation();
+        onOpen(airing.id);
+      }}
       className={`w-full overflow-hidden rounded-[2px] border-l-[3px] px-2 py-1.5 text-left leading-tight transition-colors hover:brightness-95 dark:hover:brightness-125 ${
         airing.skipped ? 'cal-skipped opacity-70' : ''
       }`}
@@ -171,8 +175,8 @@ export function CalendarMonthView({
   const openDayTotalMin = openDayActive.reduce((sum, a) => sum + a.durationMin, 0);
 
   return (
-    <div className="flex flex-col">
-      <div className="grid grid-cols-7 border-b border-slate-300 bg-slate-100 text-center text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:border-[#232D3E] dark:bg-[#121822] dark:text-slate-400">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="grid shrink-0 grid-cols-7 border-b border-slate-300 bg-slate-100 text-center text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:border-[#232D3E] dark:bg-[#121822] dark:text-slate-400">
         {dows.map((d, i) => (
           <div
             key={d}
@@ -182,13 +186,18 @@ export function CalendarMonthView({
           </div>
         ))}
       </div>
-      <div className="grid grid-cols-7 gap-px bg-slate-300 dark:bg-[#232D3E]">
+      <div
+        className="grid min-h-0 flex-1 grid-cols-7 gap-px overflow-hidden bg-slate-300 dark:bg-[#232D3E]"
+        style={{
+          gridTemplateRows: `repeat(${Math.max(1, expansion.weekCount)}, minmax(0, 1fr))`,
+        }}
+      >
         {expansion.grid.map((cell) => {
           if (!cell.inMonth) {
             return (
               <div
                 key={cell.iso}
-                className="min-h-[74px] bg-slate-100/70 p-1.5 dark:bg-[#0A0E14]"
+                className="min-h-0 min-w-0 overflow-hidden bg-slate-100/70 p-1.5 dark:bg-[#0A0E14]"
                 aria-hidden="true"
               >
                 <span className="font-mono text-[11px] text-slate-400 dark:text-slate-600">
@@ -204,9 +213,7 @@ export function CalendarMonthView({
           const all = expansion.byDate[iso] || [];
           const active = all.filter((a) => !a.skipped);
           const clashes = active.some((a) => a.hasClash);
-          const missing = active.filter((a) => !a.episode).length;
           const totalMin = active.reduce((sum, a) => sum + a.durationMin, 0);
-          const first = list[0];
           const summaryTitle =
             all.length > 0
               ? `${dayLong(iso)} · ${active.length} emisión${active.length === 1 ? '' : 'es'} · ${fmtDurMin(totalMin)}\n` +
@@ -229,7 +236,7 @@ export function CalendarMonthView({
                   setOpenDay(iso);
                 }
               }}
-              className={`group flex min-h-[74px] min-w-0 cursor-pointer flex-col gap-1 p-1.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2F6FED] ${
+              className={`group flex min-h-0 min-w-0 cursor-pointer flex-col gap-1 overflow-hidden p-1.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2F6FED] ${
                 weekend ? 'bg-slate-50/70 dark:bg-[#0C1118]' : 'bg-white dark:bg-[#0F141C]'
               } ${isToday ? 'ring-1 ring-inset ring-[#2F6FED]' : ''} hover:bg-blue-50/60 dark:hover:bg-[#131C2B]`}
               aria-label={dayLong(iso)}
@@ -273,57 +280,23 @@ export function CalendarMonthView({
                 </button>
               </div>
 
-              {/* Vista colapsada del día: barra proporcional + adelanto del primer bloque */}
-              {all.length > 0 ? (
-                <>
-                  <div className="flex h-[5px] w-full gap-[1px] overflow-hidden rounded-[2px] bg-slate-200/70 dark:bg-[#1A2230]">
-                    {active.slice(0, 24).map((a) => (
-                      <span
-                        key={a.id}
-                        className={`h-full min-w-[2px] flex-1 ${a.skipped ? 'opacity-40' : ''}`}
-                        style={{
-                          backgroundColor: calProgramColor(a.program),
-                          flexGrow: Math.max(1, a.durationMin),
-                        }}
-                      />
-                    ))}
-                  </div>
-                  {list.length > 0 && first ? (
-                    <div className="flex min-w-0 flex-col gap-[1px]">
-                      <span className="flex min-w-0 items-baseline gap-1">
-                        <span className="shrink-0 font-mono text-[9.5px] font-semibold tabular-nums text-slate-500 dark:text-slate-400">
-                          {fmtTime(first.startMin)}
-                        </span>
-                        <span className="min-w-0 truncate text-[10.5px] font-semibold text-slate-800 dark:text-slate-100">
-                          {first.program?.title ?? 'Programa eliminado'}
-                        </span>
-                      </span>
-                      <span className="flex items-center gap-1 text-[9.5px] text-slate-500 dark:text-slate-400">
-                        {list.length > 1 && <span>+{list.length - 1} más</span>}
-                        {missing > 0 && (
-                          <span className="font-semibold text-amber-700 dark:text-amber-300">
-                            {missing} sin episodio
-                          </span>
-                        )}
-                        {airedByAiring && active.some((a) => airedByAiring.get(a.id)) && (
-                          <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-400">
-                            <Check className="h-2.5 w-2.5" />
-                            emitido
-                          </span>
-                        )}
-                      </span>
-                    </div>
-                  ) : (
-                    <span className="text-[9.5px] italic text-slate-400 dark:text-slate-600">
-                      {filtered ? 'Sin resultados con el filtro' : 'Ver detalle'}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <p className="text-[10px] italic text-slate-400 dark:text-slate-600">
-                  {filtered && all.length ? 'Sin resultados con el filtro' : 'Sin emisiones'}
-                </p>
-              )}
+              {/* Programas del día con scroll interno si no caben en el cuadro */}
+              <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5">
+                {list.length > 0 ? (
+                  list.map((a) => (
+                    <AiringRow
+                      key={a.id}
+                      airing={a}
+                      aired={airedByAiring?.get(a.id)}
+                      onOpen={onOpenAiring}
+                    />
+                  ))
+                ) : (
+                  <p className="px-0.5 text-[10px] italic text-slate-400 dark:text-slate-600">
+                    {filtered && all.length ? 'Sin resultados con el filtro' : 'Sin emisiones'}
+                  </p>
+                )}
+              </div>
             </section>
           );
         })}
@@ -418,31 +391,30 @@ export function CalendarMonthView({
       )}
 
       {expansion.airings.length > 0 && visible.length === 0 && (
-        <div className="flex flex-col items-center gap-2 border-t border-slate-300 p-4 text-center text-xs text-slate-500 dark:border-[#232D3E] dark:text-slate-400">
-          <b className="text-slate-800 dark:text-slate-100">
-            Sin resultados en {monthLabelTitle(ym)}
-          </b>
-          <p>Ninguna emisión coincide con la búsqueda o la categoría seleccionada.</p>
+        <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-slate-300 px-3 py-1.5 text-center text-[11px] text-slate-500 dark:border-[#232D3E] dark:text-slate-400">
+          <span>
+            <b className="text-slate-800 dark:text-slate-100">Sin resultados en {monthLabelTitle(ym)}:</b>{' '}
+            ninguna emisión coincide con la búsqueda o la categoría.
+          </span>
           <button
             type="button"
             onClick={onClearFilters}
-            className="rounded-[3px] border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-[#2B374C] dark:bg-[#161D29] dark:text-slate-200"
+            className="rounded-[3px] border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-700 dark:border-[#2B374C] dark:bg-[#161D29] dark:text-slate-200"
           >
             Limpiar filtros
           </button>
         </div>
       )}
       {expansion.airings.length === 0 && (
-        <div className="flex flex-col items-center gap-2 border-t border-slate-300 p-5 text-center text-xs text-slate-500 dark:border-[#232D3E] dark:text-slate-400">
-          <b className="text-slate-800 dark:text-slate-100">Sin emisiones en {monthLabelTitle(ym)}</b>
-          <p>
-            Crea un programa con sus episodios y añádele un horario semanal: la grilla se arma sola y
-            cada emisión consume el siguiente episodio de la lista.
-          </p>
+        <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-slate-300 px-3 py-1.5 text-center text-[11px] text-slate-500 dark:border-[#232D3E] dark:text-slate-400">
+          <span>
+            <b className="text-slate-800 dark:text-slate-100">Sin emisiones en {monthLabelTitle(ym)}.</b>{' '}
+            Crea un programa con episodios y añádele un horario semanal.
+          </span>
           <button
             type="button"
             onClick={onNewProgram}
-            className="rounded-[3px] border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-[#2B374C] dark:bg-[#161D29] dark:text-slate-200"
+            className="rounded-[3px] border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-700 dark:border-[#2B374C] dark:bg-[#161D29] dark:text-slate-200"
           >
             + Crear programa
           </button>
