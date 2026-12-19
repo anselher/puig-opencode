@@ -310,14 +310,16 @@ export function CalendarAiringDrawer({
               </div>
             )}
 
-            {!airing.skipped && airing.kind === 'rule' && eps.length === 0 && prog && (
+            {prog && airing.kind !== 'grid' && calendar.programs.some((p) => p.id === prog.id) && (
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => onEditProgram(prog.id)}
-                className={`mt-2 ${CAL_PRIMARY_BTN}`}
+                className={`mt-2 inline-flex items-center gap-1 ${eps.length === 0 ? CAL_PRIMARY_BTN : CAL_GHOST_BTN}`}
+                title="Abre el programa para editar el título de cada episodio o agregar episodios"
               >
-                + Agregar episodios al programa
+                <Pencil className="h-3 w-3" />
+                {eps.length === 0 ? 'Agregar episodios al programa' : 'Editar títulos de episodios'}
               </button>
             )}
 

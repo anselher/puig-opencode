@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Clock,
+  FileText,
   Layers,
   Plus,
   Search,
@@ -138,6 +139,35 @@ export function CalendarProgramModal({
 
   const segmentsFor = (assetId: string): VirtualSegment[] =>
     state.cues[assetId]?.segments ?? [];
+
+  /** Nombre del contenido de origen (clip, segmento o contenedor) para un episodio. */
+  const sourceTitleForEpisode = (ep: CalendarEpisode): string => {
+    const src = ep.source;
+    if (src.kind === 'program') {
+      return plainPrograms.find((p) => p.id === src.programId)?.title ?? '';
+    }
+    const asset =
+      activeSources.find((a) => a.id === src.assetId) ??
+      state.sources.find((a) => a.id === src.assetId);
+    if (src.kind === 'segment') {
+      const seg = segmentsFor(src.assetId).find((s) => s.id === src.segmentId);
+      return seg?.label?.trim() || asset?.title || '';
+    }
+    return asset?.title || '';
+  };
+
+  const blankTitleCount = episodes.filter((e) => !(e.title || '').trim()).length;
+
+  const fillTitlesFromSources = () => {
+    setEpisodes((prev) =>
+      prev.map((ep) => {
+        if ((ep.title || '').trim()) return ep;
+        const title = sourceTitleForEpisode(ep).trim().slice(0, 120);
+        return title ? { ...ep, title } : ep;
+      })
+    );
+    setError(null);
+  };
 
   const defaultSource = (): CalendarEpisodeSource | null => {
     if (contentAssets.length > 0) return { kind: 'asset', assetId: contentAssets[0].id };
@@ -491,6 +521,16 @@ export function CalendarProgramModal({
               </span>
             </div>
             <div className="ml-auto flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                className={CAL_GHOST_BTN}
+                onClick={fillTitlesFromSources}
+                disabled={busy || blankTitleCount === 0}
+                title="Rellena los títulos vacíos con el nombre del clip, segmento o contenedor de origen"
+              >
+                <FileText className="h-3 w-3" />
+                Títulos desde clips{blankTitleCount > 0 ? ` (${blankTitleCount})` : ''}
+              </button>
               <button type="button" className={CAL_GHOST_BTN} onClick={addEmptyEpisode} disabled={busy}>
                 <Plus className="h-3 w-3" />
                 Episodio
@@ -522,6 +562,12 @@ export function CalendarProgramModal({
             avanzan la secuencia y las especiales no la consumen. Para saltar o fijar un episodio en una
             fecha concreta, usa el panel de la emisión en la grilla. Un episodio puede ser un clip
             completo, un segmento del Marcador Clip Largo o un contenedor de «Programa y SCTE-35».
+          </p>
+          <p className="mb-2 text-[10.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+            Los capítulos se editan en el campo <b>Título del episodio</b> de cada fila (junto a su
+            código E01, E02…). Si queda vacío se muestra solo el código; el nombre del clip de la
+            videoteca se ve en <b>Clip del episodio</b> y puedes copiarlo a todos los títulos vacíos con
+            <b> Títulos desde clips</b> antes de guardar.
           </p>
 
           {/* Selector de segmentos */}
@@ -680,7 +726,12 @@ export function CalendarProgramModal({
                         value={ep.title}
                         maxLength={120}
                         onChange={(e) => updateEp(i, { title: e.target.value })}
-                        placeholder="Título del episodio"
+                        placeholder={
+                          sourceTitleForEpisode(ep)
+                            ? `Vacío (clip: ${sourceTitleForEpisode(ep).slice(0, 42)})`
+                            : 'Título del episodio'
+                        }
+                        title="Título del episodio (editable). Si se deja vacío se muestra solo el código."
                         aria-label={`Título del episodio ${i + 1}`}
                         className={`${CAL_INPUT_CLS} min-w-[140px] flex-1`}
                       />
