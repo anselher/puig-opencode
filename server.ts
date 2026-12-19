@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
+import { execFile } from 'node:child_process';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { getChannelClockParts } from './src/utils/channelClock.ts';
@@ -2089,10 +2090,58 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.get('/api/vod-hls/:slug/:fileName', (req, res) => {
+  const vodPosterJobs = new Map<string, Promise<string | null>>();
+  const ensureLocalVodPoster = (hlsDir: string): Promise<string | null> => {
+    let target: string;
+    try {
+      target = resolveConfinedPath(hlsDir, 'poster.jpg');
+    } catch {
+      return Promise.resolve(null);
+    }
+    if (fs.existsSync(target)) return Promise.resolve(target);
+    const indexPath = path.join(hlsDir, 'index.m3u8');
+    if (!fs.existsSync(indexPath)) return Promise.resolve(null);
+    const pending = vodPosterJobs.get(hlsDir);
+    if (pending) return pending;
+    const job = new Promise<string | null>((resolve) => {
+      try {
+        execFile(
+          'ffmpeg',
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-ss',
+            '5',
+            '-i',
+            indexPath,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=320:-2',
+            '-q:v',
+            '4',
+            '-y',
+            target,
+          ],
+          { timeout: 20000 },
+          (err) => resolve(!err && fs.existsSync(target) ? target : null)
+        );
+      } catch {
+        resolve(null);
+      }
+    }).finally(() => {
+      vodPosterJobs.delete(hlsDir);
+    });
+    vodPosterJobs.set(hlsDir, job);
+    return job;
+  };
+
+  app.get('/api/vod-hls/:slug/:fileName', async (req, res) => {
     try {
       const safeFileName = path.basename(req.params.fileName);
-      if (safeFileName !== 'index.m3u8' && !/^[a-zA-Z0-9._-]+\.ts$/i.test(safeFileName)) {
+      const isPoster = /^poster\.(jpe?g|png|webp)$/i.test(safeFileName);
+      if (safeFileName !== 'index.m3u8' && !/^[a-zA-Z0-9._-]+\.ts$/i.test(safeFileName) && !isPoster) {
         res.status(404).end();
         return;
       }
@@ -2100,8 +2149,10 @@ async function startServer(): Promise<void> {
       // videoteca del servidor (el mismo material que copia el motor).
       const libraryRoot = process.env.PUIG_VOD_LIBRARY_DIR || '/home/hypertv/hypertv/vod';
       const dirs: string[] = [];
+      let ownHlsDir: string | null = null;
       try {
-        dirs.push(getVodHlsDir(req.params.slug));
+        ownHlsDir = getVodHlsDir(req.params.slug);
+        dirs.push(ownHlsDir);
       } catch {
         // slug inválido para el lab; la videoteca se valida abajo
       }
@@ -2118,16 +2169,24 @@ async function startServer(): Promise<void> {
           break;
         }
       }
+      if (!target && isPoster && ownHlsDir && fs.existsSync(ownHlsDir)) {
+        target = await ensureLocalVodPoster(ownHlsDir);
+      }
       if (!target) {
         res.status(404).end();
         return;
       }
       const isPlaylist = safeFileName.endsWith('.m3u8');
+      const posterMime = safeFileName.toLowerCase().endsWith('.png')
+        ? 'image/png'
+        : safeFileName.toLowerCase().endsWith('.webp')
+          ? 'image/webp'
+          : 'image/jpeg';
       res.setHeader(
         'Content-Type',
-        isPlaylist ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'video/mp2t'
+        isPoster ? posterMime : isPlaylist ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'video/mp2t'
       );
-      res.setHeader('Cache-Control', isPlaylist ? 'no-cache' : 'public, max-age=3600');
+      res.setHeader('Cache-Control', isPoster ? 'public, max-age=86400' : isPlaylist ? 'no-cache' : 'public, max-age=3600');
       if (req.method === 'HEAD') {
         const st = fs.statSync(target);
         res.setHeader('Content-Length', String(st.size));

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import type { MediaAsset, MediaKind, ThumbnailTheme } from '../types/playout';
 
 interface BroadcastThumbnailProps {
@@ -29,6 +29,18 @@ function resolveTheme(asset?: Partial<MediaAsset>, kind?: MediaKind, theme?: Thu
   return 'studio_talk';
 }
 
+function resolvePosterUrl(asset?: Partial<MediaAsset>): string | null {
+  const playlist = asset?.hlsPlaylistUrl || (asset?.mediaUrl?.startsWith('/api/vod-hls/') ? asset.mediaUrl : undefined);
+  let folder = '';
+  if (playlist && playlist.startsWith('/api/vod-hls/')) {
+    folder = playlist.slice('/api/vod-hls/'.length).split('?')[0].split('/').filter(Boolean)[0] || '';
+  }
+  if (!folder && asset?.slug) folder = encodeURIComponent(asset.slug);
+  if (!folder) return null;
+  const version = asset?.updatedAt ? `?v=${encodeURIComponent(asset.updatedAt)}` : '';
+  return `/api/vod-hls/${folder}/poster.jpg${version}`;
+}
+
 export const BroadcastThumbnail: React.FC<BroadcastThumbnailProps> = ({
   asset,
   title,
@@ -40,6 +52,14 @@ export const BroadcastThumbnail: React.FC<BroadcastThumbnailProps> = ({
 }) => {
   const resolved = resolveTheme(asset, kind, theme);
   const label = badgeText ?? (resolved === 'station_id' ? 'ID' : resolved === 'slate' ? 'SLATE' : '');
+  const posterUrl = resolvePosterUrl(asset);
+  const [posterState, setPosterState] = useState<'loading' | 'loaded' | 'error'>(posterUrl ? 'loading' : 'error');
+
+  useEffect(() => {
+    setPosterState(posterUrl ? 'loading' : 'error');
+  }, [posterUrl]);
+
+  const showPoster = posterState === 'loaded';
 
   const palette: Record<ThumbnailTheme, { bg1: string; bg2: string; accent: string; sub: string }> = {
     studio_talk: { bg1: '#1E2A44', bg2: '#3B2840', accent: '#3B82F6', sub: '#F59E0B' },
@@ -117,13 +137,28 @@ export const BroadcastThumbnail: React.FC<BroadcastThumbnailProps> = ({
         )}
       </svg>
 
+      {posterUrl && posterState !== 'error' && (
+        <img
+          src={posterUrl}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          onLoad={() => setPosterState('loaded')}
+          onError={() => setPosterState('error')}
+          className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-150 ${
+            showPoster ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      )}
+
       {!compact && title && (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1">
           <div className="truncate text-[10px] font-medium text-white/90">{title}</div>
         </div>
       )}
 
-      {label && (
+      {label && !showPoster && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <span className="font-display text-sm font-bold tracking-wider text-white/90 drop-shadow">
             {label}
