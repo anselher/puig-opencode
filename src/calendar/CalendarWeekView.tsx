@@ -60,7 +60,7 @@ export function CalendarWeekView({
   let startHour = Math.max(0, Math.floor(s.firstMin / 60));
   let endHour = Math.min(24, Math.ceil(s.lastMin / 60));
   if (endHour - startHour < 3) endHour = Math.min(24, startHour + 3);
-  const pxh = 54;
+  const pxh = 140;
   const total = (endHour - startHour) * pxh;
   const topPx = (min: number) => Math.round(((min - startHour * 60) / 60) * pxh * 100) / 100;
 
@@ -180,8 +180,8 @@ export function CalendarWeekView({
                     const color = calProgramColor(a.program);
                     const top = topPx(a.startMin);
                     const rawH = ((a.endMin - a.startMin) / 60) * pxh;
-                    const h = Math.max(22, Math.min(total - top, rawH - 2));
-                    const tiny = h < 38;
+                    const h = Math.max(9, Math.min(total - top, rawH - 3));
+                    const tiny = h < 34;
                     const small = h < 58;
                     const title = a.program ? a.program.title : '¿?';
                     return (
@@ -189,8 +189,8 @@ export function CalendarWeekView({
                         key={a.id}
                         type="button"
                         onClick={() => onOpenAiring(a.id)}
-                        className={`absolute left-1 right-1 z-10 overflow-hidden rounded-[2px] border-l-[3px] px-1.5 py-0.5 text-left leading-tight shadow-sm transition hover:z-20 hover:shadow-md ${
-                          tiny ? 'flex items-baseline gap-1' : ''
+                        className={`absolute left-1 right-1 z-10 overflow-hidden rounded-[2px] border-l-[3px] text-left leading-tight shadow-sm transition hover:z-20 hover:shadow-md ${
+                          tiny ? 'flex items-baseline gap-1 px-1.5 py-0' : 'px-1.5 py-0.5'
                         } ${a.skipped ? 'cal-skipped opacity-60' : ''} ${
                           a.hasClash ? 'outline outline-1 outline-dashed outline-orange-500' : ''
                         }`}
@@ -205,12 +205,16 @@ export function CalendarWeekView({
                         }`}
                       >
                         <span className="flex min-w-0 items-baseline gap-1">
-                          <span className="shrink-0 font-mono text-[10px] font-bold tabular-nums text-slate-700 dark:text-slate-200">
+                          <span
+                            className={`shrink-0 font-mono font-bold tabular-nums text-slate-700 dark:text-slate-200 ${
+                              tiny ? 'text-[9px]' : 'text-[10px]'
+                            }`}
+                          >
                             {fmtTime(a.startMin)}
                           </span>
                           <span
-                            className={`min-w-0 flex-1 truncate text-[11px] font-semibold text-slate-900 dark:text-slate-50 ${
-                              tiny ? 'text-[10px]' : ''
+                            className={`min-w-0 flex-1 truncate font-semibold text-slate-900 dark:text-slate-50 ${
+                              tiny ? 'text-[9.5px]' : 'text-[11px]'
                             } ${a.skipped ? 'line-through opacity-75' : ''}`}
                           >
                             {title}
