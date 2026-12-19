@@ -134,7 +134,8 @@ export function CalendarWeekView({
             })}
           </div>
 
-          {/* Cuerpo: regla horaria + 7 columnas */}
+          {/* Cuerpo: regla horaria + 7 columnas (con aire arriba/abajo para que la primera y última hora no se corten) */}
+          <div className="pb-2 pt-2">
           <div
             className="relative grid"
             style={{
@@ -266,6 +267,7 @@ export function CalendarWeekView({
                 <span className="h-px flex-1 bg-red-500/80" />
               </div>
             )}
+          </div>
           </div>
         </div>
       </div>
