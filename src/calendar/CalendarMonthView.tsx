@@ -39,6 +39,21 @@ function EpisodeLine({ airing }: { airing: CalendarAiring }) {
       </span>
     );
   }
+  if (airing.kind === 'grid') {
+    const detail = airing.episode
+      ? episodeLabel(airing.episode)
+      : airing.note || 'Añadida desde la parrilla diaria';
+    return (
+      <span
+        className="flex min-w-0 items-center gap-1 truncate text-[10px] text-slate-500 dark:text-slate-400"
+        title="Bloque añadido directamente en la parrilla diaria de STUDIO"
+      >
+        <span className="truncate">
+          Parrilla diaria{detail ? ` · ${detail}` : ''}
+        </span>
+      </span>
+    );
+  }
   if (airing.episode) {
     return (
       <span className="flex items-center gap-1 truncate text-[10px] text-slate-600 dark:text-slate-300">
@@ -87,12 +102,18 @@ function AiringRow({
         e.stopPropagation();
         onOpen(airing.id);
       }}
-      className={`w-full overflow-hidden rounded-[2px] border-l-[3px] px-2 py-1.5 text-left leading-tight transition-colors hover:brightness-95 dark:hover:brightness-125 ${
+      className={`block w-full shrink-0 overflow-hidden rounded-[2px] border-l-[3px] px-2 py-1.5 text-left leading-tight transition-colors hover:brightness-95 dark:hover:brightness-125 ${
         airing.skipped ? 'cal-skipped opacity-70' : ''
       }`}
       style={{ borderLeftColor: color, backgroundColor: calAlpha(color, 0.12) }}
       title={`${fmtRange(airing.startMin, airing.endMin)} · ${title}${
-        airing.episode ? ` · ${episodeLabel(airing.episode)}` : airing.skipped ? ' · Cancelada' : ' · Sin episodio'
+        airing.kind === 'grid'
+          ? ` · Parrilla diaria${airing.episode ? ` · ${episodeLabel(airing.episode)}` : ''}`
+          : airing.episode
+            ? ` · ${episodeLabel(airing.episode)}`
+            : airing.skipped
+              ? ' · Cancelada'
+              : ' · Sin episodio'
       }${aired ? ` · Emitido (${aired.count} registro${aired.count === 1 ? '' : 's'} as-run)` : ''}`}
     >
       <span className="flex items-baseline gap-1.5">

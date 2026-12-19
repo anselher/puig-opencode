@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { AlertTriangle, Check, Star } from 'lucide-react';
 import type { CalendarAiring, CalendarWeekExpansion, AiringAiredSummary } from '../utils/calendarEngine';
 import {
@@ -52,6 +53,23 @@ export function CalendarWeekView({
   onNewProgram,
   onClearFilters,
 }: Props) {
+  const [zoom, setZoom] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('puig-calendar-week-zoom'));
+      if (saved === 1 || saved === 1.5 || saved === 2) return saved;
+    } catch {
+      // sin almacenamiento local
+    }
+    return 1;
+  });
+  const changeZoom = (next: number) => {
+    setZoom(next);
+    try {
+      window.localStorage.setItem('puig-calendar-week-zoom', String(next));
+    } catch {
+      // ignore
+    }
+  };
   const visible = filterCalendarAirings(expansion.airings, search, category);
   const visByDate: Record<string, CalendarAiring[]> = {};
   for (const a of visible) (visByDate[a.date] = visByDate[a.date] || []).push(a);
@@ -60,7 +78,7 @@ export function CalendarWeekView({
   let startHour = Math.max(0, Math.floor(s.firstMin / 60));
   let endHour = Math.min(24, Math.ceil(s.lastMin / 60));
   if (endHour - startHour < 3) endHour = Math.min(24, startHour + 3);
-  const pxh = 140;
+  const pxh = Math.round(140 * zoom);
   const total = (endHour - startHour) * pxh;
   const topPx = (min: number) => Math.round(((min - startHour * 60) / 60) * pxh * 100) / 100;
 
@@ -81,9 +99,32 @@ export function CalendarWeekView({
         <span className="text-[11px] font-bold uppercase tracking-wide text-slate-700 dark:text-slate-200">
           Semana · {weekTitleText(expansion.start, expansion.end)}
         </span>
-        <span className="text-[10px] text-slate-500 dark:text-slate-400">
-          Cada bloque es una emisión: la altura representa la duración. Haz clic para fijar episodio o cancelar.
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="hidden text-[10px] text-slate-500 lg:inline dark:text-slate-400">
+            La altura representa la duración · clic para abrir la emisión
+          </span>
+          <div className="inline-flex items-center gap-0.5 rounded-[3px] border border-slate-300 bg-white p-0.5 dark:border-[#2B374C] dark:bg-[#161D29]">
+            <span className="px-1 text-[9.5px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Zoom
+            </span>
+            {[1, 1.5, 2].map((z) => (
+              <button
+                key={z}
+                type="button"
+                onClick={() => changeZoom(z)}
+                aria-pressed={zoom === z}
+                title={`Escala vertical ${Math.round(140 * z)} px por hora`}
+                className={`rounded-[2px] px-1.5 py-0.5 text-[10px] font-semibold ${
+                  zoom === z
+                    ? 'bg-[#2F6FED] text-white'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#1E2736]'
+                }`}
+              >
+                {z === 1 ? '1×' : z === 1.5 ? '1,5×' : '2×'}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
         <div className="min-w-[920px]">
@@ -160,6 +201,23 @@ export function CalendarWeekView({
               const list = visByDate[iso] || [];
               const weekend = dowOf(iso) === 0 || dowOf(iso) === 6;
               const isToday = iso === todayIso;
+              // Reparto en calles: si dos emisiones se pisan en el tiempo se
+              // muestran lado a lado en vez de superponerse.
+              const laneEnds: number[] = [];
+              const laneItems = [...list]
+                .sort((x, y) => x.startMin - y.startMin || x.endMin - y.endMin)
+                .map((a) => {
+                  let lane = laneEnds.findIndex((end) => end <= a.startMin);
+                  if (lane === -1) {
+                    lane = laneEnds.length;
+                    laneEnds.push(a.endMin);
+                  } else {
+                    laneEnds[lane] = a.endMin;
+                  }
+                  return { a, lane };
+                });
+              const laneCount = Math.max(1, laneEnds.length);
+              const laneWidth = 100 / laneCount;
               return (
                 <div
                   key={iso}
@@ -176,11 +234,13 @@ export function CalendarWeekView({
                     backgroundSize: `100% ${pxh}px`,
                   }}
                 >
-                  {list.map((a) => {
+                  {laneItems.map(({ a, lane }) => {
                     const color = calProgramColor(a.program);
                     const top = topPx(a.startMin);
                     const rawH = ((a.endMin - a.startMin) / 60) * pxh;
-                    const h = Math.max(9, Math.min(total - top, rawH - 3));
+                    // Nunca más alto que su duración real (deja 3 px libres): así
+                    // dos bloques consecutivos jamás se tocan ni se solapan.
+                    const h = Math.max(4, Math.min(total - top, rawH - 3));
                     const tiny = h < 34;
                     const small = h < 58;
                     const title = a.program ? a.program.title : '¿?';
@@ -189,7 +249,7 @@ export function CalendarWeekView({
                         key={a.id}
                         type="button"
                         onClick={() => onOpenAiring(a.id)}
-                        className={`absolute left-1 right-1 z-10 overflow-hidden rounded-[2px] border-l-[3px] text-left leading-tight shadow-sm transition hover:z-20 hover:shadow-md ${
+                        className={`absolute z-10 overflow-hidden rounded-[2px] border-l-[3px] text-left leading-tight shadow-sm transition hover:z-20 hover:shadow-md ${
                           tiny ? 'flex items-baseline gap-1 px-1.5 py-0' : 'px-1.5 py-0.5'
                         } ${a.skipped ? 'cal-skipped opacity-60' : ''} ${
                           a.hasClash ? 'outline outline-1 outline-dashed outline-orange-500' : ''
@@ -197,13 +257,21 @@ export function CalendarWeekView({
                         style={{
                           top,
                           height: h,
+                          left: `calc(${lane * laneWidth}% + 4px)`,
+                          width: `calc(${laneWidth}% - 8px)`,
                           borderLeftColor: color,
                           backgroundColor: calAlpha(color, 0.24),
                         }}
                         title={`${fmtTime(a.startMin)}–${fmtTime(a.endMin)} · ${title}${
-                          a.episode ? ` · ${episodeLabel(a.episode)}` : ''
+                          a.episode
+                            ? ` · ${episodeLabel(a.episode)}`
+                            : a.kind === 'grid'
+                              ? ' · Parrilla diaria'
+                              : ''
                         }`}
                       >
+                        {h >= 11 && (
+                          <>
                         <span className="flex min-w-0 items-baseline gap-1">
                           <span
                             className={`shrink-0 font-mono font-bold tabular-nums text-slate-700 dark:text-slate-200 ${
@@ -242,12 +310,22 @@ export function CalendarWeekView({
                           >
                             {a.skipped
                               ? `Cancelada${a.note ? ` · ${a.note}` : ''}`
-                              : a.episode
-                                ? `${a.episode.number ? `${a.episode.number} · ` : ''}${a.episode.title || ''}${
-                                    a.kind === 'rule' && a.isOverride ? ' (fijado)' : ''
+                              : a.kind === 'grid'
+                                ? `Parrilla diaria${
+                                    a.note
+                                      ? ` · ${a.note}`
+                                      : a.episode
+                                        ? ` · ${episodeLabel(a.episode)}`
+                                        : ''
                                   }`
-                                : 'Sin episodio · relleno'}
+                                : a.episode
+                                  ? `${a.episode.number ? `${a.episode.number} · ` : ''}${a.episode.title || ''}${
+                                      a.kind === 'rule' && a.isOverride ? ' (fijado)' : ''
+                                    }`
+                                  : 'Sin episodio · relleno'}
                           </span>
+                        )}
+                          </>
                         )}
                       </button>
                     );

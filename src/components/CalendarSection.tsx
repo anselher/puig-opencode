@@ -139,8 +139,21 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
   const [importDaysBack, setImportDaysBack] = useState<number>(30);
   const [pendingRuleProgramId, setPendingRuleProgramId] = useState<string | null>(null);
 
-  const monthData = useMemo(() => computeCalendarMonth(cal, ym), [cal, ym]);
-  const weekData = useMemo(() => computeCalendarWeek(cal, weekDate), [cal, weekDate]);
+  // Contexto de la parrilla diaria: el calendario muestra también los bloques
+  // añadidos/editados directamente en STUDIO → Programación (lab/grids/).
+  const gridCtx = useMemo(
+    () => ({
+      calendar: cal,
+      programs: state.programs,
+      gridsByDate: state.gridsByDate ?? {},
+    }),
+    [cal, state.programs, state.gridsByDate]
+  );
+  const monthData = useMemo(() => computeCalendarMonth(cal, ym, gridCtx), [cal, ym, gridCtx]);
+  const weekData = useMemo(
+    () => computeCalendarWeek(cal, weekDate, gridCtx),
+    [cal, weekDate, gridCtx]
+  );
   const activeData = view === 'semana' ? weekData : monthData;
   const stats = activeData.stats;
 

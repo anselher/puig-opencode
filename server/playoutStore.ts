@@ -6925,7 +6925,7 @@ function materializeCalendarGrids(params: {
           episodeLabel: episodeText,
           ruleId: airing.ruleId,
           exceptionId: airing.exceptionId,
-          kind: airing.kind,
+          kind: airing.kind === 'rule' ? 'rule' : 'special',
           ...(filledWithoutEpisode ? { filledWithoutEpisode: true } : {}),
         },
       });
@@ -6949,9 +6949,31 @@ function materializeCalendarGrids(params: {
   const backupEntries: Array<{ date: string; slots: GridSlot[] }> = [];
   const touchDates = Object.keys(slotsByDate).sort();
   for (const date of touchDates) {
-    const slots = slotsByDate[date];
-    if (date === todayIso) todaySlotCount = slots.length;
+    const calendarSlots = slotsByDate[date];
     const prev = readGridSlotsFileForCalendar(date);
+    // Conservar los bloques añadidos directamente en la parrilla diaria (sin
+    // vínculo `calendar`): el calendario solo reemplaza sus propios bloques,
+    // nunca lo que el usuario programó a mano en STUDIO → Programación. Si un
+    // bloque legado coincide con uno recién importado (misma hora, duración y
+    // contenedor), se deja el del calendario para no duplicarlo.
+    const preserved: GridSlot[] = [];
+    if (prev && prev.length > 0) {
+      const covered = new Set(
+        calendarSlots.map((s) => `${s.startMin}|${s.endMin}|${s.programId}`)
+      );
+      for (const p of prev) {
+        if (p.calendar) continue;
+        if (covered.has(`${p.startMin}|${p.endMin}|${p.programId}`)) continue;
+        preserved.push(p);
+      }
+    }
+    const slots =
+      preserved.length > 0
+        ? [...calendarSlots, ...preserved].sort(
+            (a, b) => a.startMin - b.startMin || a.endMin - b.endMin
+          )
+        : calendarSlots;
+    if (date === todayIso) todaySlotCount = slots.length;
     const prevJson = JSON.stringify(prev ?? []);
     const nextJson = JSON.stringify(slots);
     if (prev === null && slots.length === 0) continue;

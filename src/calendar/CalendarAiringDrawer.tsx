@@ -91,13 +91,15 @@ export function CalendarAiringDrawer({
 
   const epSub = airing.skipped
     ? 'Cancelada'
-    : airing.kind === 'special'
-      ? 'Emisión especial'
-      : airing.autoIndex != null && !airing.isOverride
-        ? `Turno ${airing.autoIndex + 1} de la secuencia`
-        : airing.isOverride
-          ? 'Elegido con una excepción'
-          : 'Sin episodio en la secuencia';
+    : airing.kind === 'grid'
+      ? 'Añadida en la parrilla diaria'
+      : airing.kind === 'special'
+        ? 'Emisión especial'
+        : airing.autoIndex != null && !airing.isOverride
+          ? `Turno ${airing.autoIndex + 1} de la secuencia`
+          : airing.isOverride
+            ? 'Elegido con una excepción'
+            : 'Sin episodio en la secuencia';
 
   const canApply =
     airing.kind === 'rule'
@@ -122,7 +124,11 @@ export function CalendarAiringDrawer({
         <div className="shrink-0 border-b border-slate-300 px-4 py-3 dark:border-[#232D3E]">
           <div className="mb-1 flex items-center gap-2">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              {airing.kind === 'special' ? 'Emisión especial' : 'Emisión de regla semanal'}
+              {airing.kind === 'special'
+                ? 'Emisión especial'
+                : airing.kind === 'grid'
+                  ? 'Parrilla diaria'
+                  : 'Emisión de regla semanal'}
             </span>
             <button
               type="button"
@@ -150,6 +156,11 @@ export function CalendarAiringDrawer({
             {airing.kind === 'special' && (
               <span className="inline-flex items-center gap-0.5 rounded-[2px] border border-amber-400/60 bg-amber-100/60 px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
                 <Star className="h-2.5 w-2.5" /> Especial
+              </span>
+            )}
+            {airing.kind === 'grid' && (
+              <span className="rounded-[2px] border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide text-slate-600 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                Parrilla diaria
               </span>
             )}
             {airing.isOverride && (
@@ -187,13 +198,25 @@ export function CalendarAiringDrawer({
           {/* Episodio */}
           <section className="rounded-[3px] border border-slate-300 p-2.5 dark:border-[#232D3E]">
             <h3 className="mb-2 flex items-baseline gap-2 text-[10px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-              Episodio
+              {airing.kind === 'grid' ? 'Origen' : 'Episodio'}
               <small className="ml-auto text-[9.5px] font-medium normal-case tracking-normal text-slate-500 dark:text-slate-400">
                 {epSub}
               </small>
             </h3>
 
-            {airing.skipped ? (
+            {airing.kind === 'grid' ? (
+              <div className="rounded-[3px] border border-slate-300 bg-slate-50 px-2.5 py-2 text-[11px] leading-relaxed text-slate-700 dark:border-[#2B374C] dark:bg-[#161D29] dark:text-slate-200">
+                <b className="block">Bloque de la parrilla diaria</b>
+                Se añadió directamente en STUDIO → Programación (parrilla diaria), no mediante
+                una regla o emisión especial del calendario. Se emite tal como está guardado en
+                la parrilla.
+                {airing.note ? (
+                  <span className="mt-1 block text-slate-500 dark:text-slate-400">
+                    Nota: {airing.note}
+                  </span>
+                ) : null}
+              </div>
+            ) : airing.skipped ? (
               <div className="rounded-[3px] border border-orange-400/50 bg-orange-50 px-2.5 py-2 text-[11px] text-orange-900 dark:bg-orange-950/30 dark:text-orange-200">
                 <b className="block">Emisión cancelada</b>
                 {airing.note ? `${airing.note}. ` : ''}No se emite y no consume ningún episodio de la

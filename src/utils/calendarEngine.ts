@@ -6,6 +6,7 @@ import type {
   CalendarProgram,
   CalendarRule,
   CalendarStore,
+  GridSlot,
   MediaAsset,
   ProgramContainer,
   VodCueMap,
@@ -479,7 +480,15 @@ export function episodeContentDurationSec(
 
 export interface CalendarAiring {
   id: string;
-  kind: 'rule' | 'special';
+  /**
+   * Origen de la emisión:
+   * - `rule`: horario semanal recurrente del calendario.
+   * - `special`: excepción de una sola fecha del calendario.
+   * - `grid`: bloque añadido directamente en la parrilla diaria de STUDIO
+   *   (no vive en calendar.json; se muestra para que el calendario refleje
+   *   siempre lo que realmente está programado).
+   */
+  kind: 'rule' | 'special' | 'grid';
   date: string;
   startMin: number;
   endMin: number;
@@ -738,14 +747,173 @@ export function expandCalendar(
   return { start: startISO, end: endISO, dates, airings, airingById, byDate, clashIds, clashDays, stats };
 }
 
+export interface CalendarGridsContext {
+  calendar: CalendarStore;
+  programs: ProgramContainer[];
+  gridsByDate: Record<string, GridSlot[]>;
+}
+
+function gridSlotCalendarRef(
+  slot: GridSlot,
+  ctx: CalendarGridsContext
+): { program: CalendarProgram; episode: CalendarEpisode | null } {
+  // Reutiliza el programa de calendario que ya envuelve a este contenedor
+  // (por ejemplo los importados de la parrilla existente): así categorías,
+  // colores y conteo de programas quedan unificados.
+  for (const cp of ctx.calendar.programs) {
+    const ep = cp.episodes.find(
+      (e) => e.source.kind === 'program' && e.source.programId === slot.programId
+    );
+    if (ep) return { program: cp, episode: ep };
+  }
+  const container = ctx.programs.find((p) => p.id === slot.programId);
+  const title = (slot.programTitle || container?.title || 'Programa').trim();
+  const category = slot.category || container?.category || '';
+  return {
+    program: {
+      id: `grid:${slot.programId || slot.id}`,
+      title,
+      category,
+      color: calCategoryColor(category),
+      description: container ? `${container.targetMinutes} min · parrilla diaria` : 'Parrilla diaria',
+      episodes: [],
+    },
+    episode: null,
+  };
+}
+
+/**
+ * Añade a la expansión del calendario los bloques que existen en la parrilla
+ * diaria (`lab/grids/<fecha>.json`) pero no provienen del calendario (no
+ * tienen `calendar`). Los bloques generados por el calendario ya están en la
+ * expansión y los importados se reconocen por fecha/hora/duración/contenedor.
+ * Recalcula choques y estadísticas sobre el resultado combinado.
+ */
+export function mergeGridAirings<T extends CalendarExpansion>(
+  expansion: T,
+  ctx?: CalendarGridsContext | null
+): T {
+  if (!ctx || !ctx.gridsByDate) return expansion;
+  const represented = new Set<string>();
+  for (const a of expansion.airings) {
+    if (a.kind === 'grid') continue;
+    const src = a.episode?.source;
+    if (src && src.kind === 'program') {
+      represented.add(`${a.date}|${a.startMin}|${a.endMin}|${src.programId}`);
+    }
+  }
+
+  const additions: CalendarAiring[] = [];
+  for (const date of expansion.dates) {
+    const slots = ctx.gridsByDate[date];
+    if (!Array.isArray(slots) || slots.length === 0) continue;
+    for (const slot of slots) {
+      if (!slot || slot.calendar) continue;
+      const startMin = Math.max(0, Math.min(1439, Math.round(Number(slot.startMin) || 0)));
+      const rawEnd = Number.isFinite(slot.endMin)
+        ? Number(slot.endMin)
+        : startMin + Number(slot.durationMin || 0);
+      const endMin = Math.max(startMin + 1, Math.min(1440, Math.round(rawEnd || 0)));
+      if (represented.has(`${date}|${startMin}|${endMin}|${slot.programId}`)) continue;
+      const ref = gridSlotCalendarRef(slot, ctx);
+      additions.push({
+        id: `g:${date}:${slot.id}`,
+        kind: 'grid',
+        date,
+        startMin,
+        endMin,
+        durationMin: endMin - startMin,
+        programId: ref.program.id,
+        ruleId: null,
+        exceptionId: null,
+        skipped: false,
+        note: String(slot.notes || '').slice(0, 500),
+        manualEpisodeId: null,
+        autoIndex: null,
+        autoEpisode: null,
+        episode: ref.episode,
+        isOverride: false,
+        hasClash: false,
+        program: ref.program,
+      });
+    }
+  }
+  if (additions.length === 0) return expansion;
+
+  const kindRank = (k: CalendarAiring['kind']) => (k === 'rule' ? 0 : k === 'special' ? 1 : 2);
+  const sorted = [...expansion.airings, ...additions].sort((a, b) => {
+    const c = a.date.localeCompare(b.date) || a.startMin - b.startMin;
+    if (c) return c;
+    const k = kindRank(a.kind) - kindRank(b.kind);
+    if (k) return k;
+    return a.id.localeCompare(b.id);
+  });
+  const byDate: Record<string, CalendarAiring[]> = {};
+  for (const d of expansion.dates) byDate[d] = [];
+  for (const a of sorted) {
+    if (!byDate[a.date]) byDate[a.date] = [];
+    byDate[a.date].push(a);
+  }
+
+  const clashIds = new Set<string>();
+  const clashDays = new Set<string>();
+  let clashPairs = 0;
+  for (const d of expansion.dates) {
+    const list = (byDate[d] || [])
+      .filter((a) => !a.skipped)
+      .sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
+    for (let i = 0; i < list.length; i++) {
+      const A = list[i];
+      for (let j = i + 1; j < list.length; j++) {
+        const B = list[j];
+        if (B.startMin >= A.endMin) break;
+        if (B.startMin < A.endMin && A.startMin < B.endMin) {
+          clashIds.add(A.id);
+          clashIds.add(B.id);
+          clashDays.add(d);
+          clashPairs++;
+        }
+      }
+    }
+  }
+  const airings = sorted.map((a) =>
+    clashIds.has(a.id) === a.hasClash ? a : { ...a, hasClash: clashIds.has(a.id) }
+  );
+  const airingById = new Map<string, CalendarAiring>();
+  for (const a of airings) airingById.set(a.id, a);
+  const active = airings.filter((a) => !a.skipped);
+  const stats: CalendarStats = {
+    airings: airings.length,
+    active: active.length,
+    skipped: airings.filter((a) => a.skipped).length,
+    specials: airings.filter((a) => a.kind === 'special').length,
+    programs: new Set(airings.map((a) => a.programId)).size,
+    missing: active.filter((a) => a.kind !== 'grid' && !a.episode).length,
+    overrides: active.filter((a) => a.kind !== 'grid' && a.isOverride).length,
+    clashes: clashPairs,
+    clashAirings: clashIds.size,
+    clashDays: clashDays.size,
+    firstMin: active.length ? Math.min(...active.map((a) => a.startMin)) : 7 * 60,
+    lastMin: active.length ? Math.max(...active.map((a) => a.endMin)) : 23 * 60,
+  };
+  return { ...expansion, airings, airingById, byDate, clashIds, clashDays, stats };
+}
+
 export interface CalendarMonthExpansion extends CalendarExpansion {
   ym: string;
   grid: Array<{ iso: string; inMonth: boolean; dow: number }>;
   weekCount: number;
 }
 
-export function computeCalendarMonth(calendar: CalendarStore, ym: string): CalendarMonthExpansion {
-  const r = expandCalendar(calendar, monthStartISO(ym), monthEndISO(ym));
+export function computeCalendarMonth(
+  calendar: CalendarStore,
+  ym: string,
+  gridCtx?: CalendarGridsContext | null
+): CalendarMonthExpansion {
+  const r = mergeGridAirings(
+    expandCalendar(calendar, monthStartISO(ym), monthEndISO(ym)),
+    gridCtx
+  );
   const grid = monthGrid(ym);
   return { ...r, ym, grid, weekCount: grid.length / 7 };
 }
@@ -754,9 +922,13 @@ export interface CalendarWeekExpansion extends CalendarExpansion {
   anchor: string;
 }
 
-export function computeCalendarWeek(calendar: CalendarStore, iso: string): CalendarWeekExpansion {
+export function computeCalendarWeek(
+  calendar: CalendarStore,
+  iso: string,
+  gridCtx?: CalendarGridsContext | null
+): CalendarWeekExpansion {
   const w = weekRange(iso);
-  const r = expandCalendar(calendar, w.start, w.end);
+  const r = mergeGridAirings(expandCalendar(calendar, w.start, w.end), gridCtx);
   return { ...r, dates: w.dates, anchor: iso };
 }
 
@@ -947,6 +1119,9 @@ export function validateCalendarSpecial(
 export function dayAiringsLabel(a: CalendarAiring): string {
   const p = a.program ? a.program.title : 'Programa eliminado';
   if (a.skipped) return `${p} · Cancelada`;
+  if (a.kind === 'grid') {
+    return `${p} · Parrilla diaria${a.episode ? ` · ${episodeLabel(a.episode)}` : ''}`;
+  }
   if (a.episode) return `${p} · ${episodeLabel(a.episode)}`;
   return `${p} · Sin episodio`;
 }
