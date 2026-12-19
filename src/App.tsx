@@ -534,6 +534,32 @@ export default function App() {
     }
   };
 
+  /**
+   * Importa al calendario las parrillas diarias que ya existían en la
+   * plataforma (días pasados recientes, hoy y futuras) como emisiones
+   * importadas, para que el mes muestre también lo ya programado/emitido.
+   */
+  const handleImportCalendar = async (options?: { daysBack?: number }): Promise<boolean> => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const result = await playoutApi.importCalendarFromPlatform(options);
+      setWorkspace(result.state);
+      const s = result.summary;
+      notify(
+        s.airings > 0
+          ? `Parrilla existente importada al calendario: ${s.dates.length} ${s.dates.length === 1 ? 'fecha' : 'fechas'}, ${s.airings} bloques.`
+          : 'No había parrillas nuevas para importar al calendario.'
+      );
+      return true;
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveContingency = async (payload: {
     loop?: LoopConfig;
     slateInfo?: SlateInfo;
@@ -1076,6 +1102,7 @@ export default function App() {
                 <CalendarSection
                   state={workspace}
                   onSaveCalendar={handleSaveCalendar}
+                  onImportCalendar={handleImportCalendar}
                   busy={busy}
                 />
               )}

@@ -4,6 +4,7 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  Download,
   Plus,
   Search,
   X,
@@ -58,6 +59,7 @@ import { CalendarExceptionModal } from '../calendar/CalendarExceptionModal';
 interface CalendarSectionProps {
   state: LabWorkspaceState;
   onSaveCalendar: (calendar: CalendarStore) => Promise<boolean>;
+  onImportCalendar: (options?: { daysBack?: number }) => Promise<boolean>;
   busy: boolean;
 }
 
@@ -75,6 +77,7 @@ type ModalState =
       presetProgramId?: string;
     }
   | { kind: 'sequence' }
+  | { kind: 'import' }
   | null;
 
 function weekTitleText(startISO: string, endISO: string): string {
@@ -115,7 +118,7 @@ function fmtHistoryDuration(totalSec: number): string {
   return `${m} min`;
 }
 
-export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSectionProps) {
+export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy }: CalendarSectionProps) {
   // Fallback defensivo: si el navegador tiene el bundle nuevo antes de que el
   // servidor exponga `calendar`, la sección se muestra vacía en vez de romper.
   const cal = state.calendar ?? emptyCalendar();
@@ -134,6 +137,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
   const [modal, setModal] = useState<ModalState>(null);
   const [sequenceDraft, setSequenceDraft] = useState<string>(cal.sequenceStart ?? todayIso);
   const [seqError, setSeqError] = useState<string | null>(null);
+  const [importDaysBack, setImportDaysBack] = useState<number>(30);
 
   const monthData = useMemo(() => computeCalendarMonth(cal, ym), [cal, ym]);
   const weekData = useMemo(() => computeCalendarWeek(cal, weekDate), [cal, weekDate]);
@@ -461,6 +465,16 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
             title="Fecha desde la que se cuenta la secuencia de episodios"
           >
             Secuencia: {cal.sequenceStart ?? 'auto'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setModal({ kind: 'import' })}
+            className={CAL_GHOST_BTN}
+            disabled={busy}
+            title="Traer al calendario las parrillas diarias que ya existían en la plataforma"
+          >
+            <Download className="h-3 w-3" />
+            Importar parrilla
           </button>
           <button
             type="button"
@@ -947,6 +961,88 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
                   onClick={() => void saveSequence()}
                 >
                   Guardar
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal?.kind === 'import' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3">
+          <div
+            className="absolute inset-0 bg-black/50"
+            onClick={busy ? undefined : () => setModal(null)}
+            aria-hidden="true"
+          />
+          <div
+            className="relative z-10 flex w-full max-w-md flex-col overflow-hidden rounded-[4px] border border-slate-300 bg-white text-slate-900 shadow-2xl dark:border-[#232D3E] dark:bg-[#10151E] dark:text-slate-100"
+            role="dialog"
+            aria-label="Importar parrilla al calendario"
+          >
+            <div className="flex items-start gap-3 border-b border-slate-300 px-4 py-3 dark:border-[#232D3E]">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#2F6FED] dark:text-[#6EA4FF]">
+                  Sincronizar con la plataforma
+                </p>
+                <h2 className="font-display text-base font-bold leading-tight">
+                  Importar parrilla existente al calendario
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                disabled={busy}
+                className="ml-auto rounded-[3px] p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1E2736]"
+                aria-label="Cerrar"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-4">
+              <label className={CAL_LABEL_CLS} htmlFor="cal-import-days">
+                Antigüedad máxima
+              </label>
+              <select
+                id="cal-import-days"
+                value={importDaysBack}
+                onChange={(e) => setImportDaysBack(Number(e.target.value))}
+                className={CAL_INPUT_CLS}
+              >
+                <option value={7}>Últimos 7 días</option>
+                <option value={30}>Últimos 30 días</option>
+                <option value={90}>Últimos 90 días</option>
+              </select>
+              <p className="mt-2 text-[10.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                Trae al calendario las parrillas diarias ya guardadas (de los últimos días, hoy y
+                futuras materializadas) como emisiones importadas, con los mismos bloques y horarios.
+                Cada contenedor de «Programa y SCTE-35» se convierte en un programa del calendario con
+                un episodio. Las fechas que el calendario ya gestiona o que tienen reglas activas se
+                omiten. Las parrillas reemplazadas quedan respaldadas en{' '}
+                <span className="font-mono">lab/grid-backups/</span>.
+              </p>
+              <div className="mt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  className={CAL_GHOST_BTN}
+                  disabled={busy}
+                  onClick={() => setModal(null)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className={CAL_PRIMARY_BTN}
+                  disabled={busy}
+                  onClick={() =>
+                    void (async () => {
+                      const ok = await onImportCalendar({ daysBack: importDaysBack });
+                      if (ok) setModal(null);
+                    })()
+                  }
+                >
+                  <Download className="h-3 w-3" />
+                  Importar
                 </button>
               </div>
             </div>

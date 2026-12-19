@@ -6,6 +6,7 @@ import type {
   AdPoolSyncStatus,
   AsRunHistoryResult,
   AssetReferences,
+  CalendarImportResult,
   CalendarStore,
   CueNode,
   EpgConfig,
@@ -675,6 +676,15 @@ export const playoutApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ calendar }),
     }).then((r) => handleJson<LabWorkspaceState>(r));
+  },
+
+  /** Importa al calendario las parrillas diarias ya guardadas en la plataforma. */
+  importCalendarFromPlatform(params?: { daysBack?: number }): Promise<CalendarImportResult> {
+    return fetch('/api/calendar/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ daysBack: params?.daysBack ?? 30 }),
+    }).then((r) => handleJson<CalendarImportResult>(r));
   },
 
   /** Historial de emisión (as-run) por rango de fechas del canal. */

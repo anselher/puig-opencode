@@ -483,6 +483,22 @@ export interface AsRunHistoryResult {
   entries: AsRunHistoryEntry[];
 }
 
+/** Resumen de la importación de la parrilla existente al calendario. */
+export interface CalendarImportSummary {
+  /** Fechas cuyos bloques se importaron como emisiones especiales. */
+  dates: string[];
+  /** Cantidad de bloques importados. */
+  airings: number;
+  /** Fechas con parrilla que se omitieron (ya gestionadas o con reglas). */
+  skippedDates: string[];
+  createdPrograms: number;
+}
+
+export interface CalendarImportResult {
+  state: LabWorkspaceState;
+  summary: CalendarImportSummary;
+}
+
 export interface GridSlot {
   id: string;
   startTime: string; // HH:MM

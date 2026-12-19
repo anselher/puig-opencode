@@ -40,6 +40,7 @@ import {
   CAL_PRIMARY_BTN,
   calNormText,
 } from './calendarUi';
+import { CategorySelect } from '../components/CategorySelect';
 
 interface Props {
   state: LabWorkspaceState;
@@ -98,8 +99,6 @@ export function CalendarProgramModal({
     existing ? deepCloneEpisodes(existing.episodes) : []
   );
   const [error, setError] = useState<string | null>(null);
-  const [addingCategory, setAddingCategory] = useState(false);
-  const [newCategory, setNewCategory] = useState('');
   const [addMode, setAddMode] = useState<null | 'segments' | 'clips'>(null);
   const [segAssetId, setSegAssetId] = useState('');
   const [clipSearch, setClipSearch] = useState('');
@@ -322,31 +321,23 @@ export function CalendarProgramModal({
       setError(err);
       return;
     }
-    const effectiveCategory = normalizeCategoryName(addingCategory ? newCategory : category);
+    const effectiveCategory = normalizeCategoryName(category);
     if (!effectiveCategory) {
-      setError(
-        addingCategory
-          ? 'Escribe el nombre de la nueva categoría.'
-          : 'Elige una categoría o agrega una nueva.'
-      );
+      setError('Elige una categoría o agrega una nueva.');
       return;
     }
     const knownCategory = categories.find(
       (c) => c.toLowerCase() === effectiveCategory.toLowerCase()
     );
     const finalCategory = knownCategory ?? effectiveCategory;
-    let finalColor = color;
-    if (addingCategory && !knownCategory && calCategoryColor(category) === color) {
-      finalColor = calCategoryColor(finalCategory);
-    }
     setError(null);
     const clean: CalendarProgram = {
       id: existing?.id ?? calUid('calprg'),
       title: title.trim().slice(0, 90),
       category: finalCategory.slice(0, 60),
       color:
-        CAL_PALETTE.includes(finalColor) || /^#[0-9a-fA-F]{6}$/.test(finalColor)
-          ? finalColor
+        CAL_PALETTE.includes(color) || /^#[0-9a-fA-F]{6}$/.test(color)
+          ? color
           : CAL_PALETTE[0],
       description: description.trim().slice(0, 280),
       episodes: episodes.map((e) => ({
@@ -441,45 +432,17 @@ export function CalendarProgramModal({
               <label className={CAL_LABEL_CLS} htmlFor="cal-p-cat">
                 Categoría
               </label>
-              <select
+              <CategorySelect
                 id="cal-p-cat"
-                value={addingCategory ? '__new__' : category}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  if (next === '__new__') {
-                    setAddingCategory(true);
-                    setNewCategory('');
-                    return;
-                  }
-                  setAddingCategory(false);
+                value={category}
+                options={categories}
+                onChange={(next) => {
                   if (calCategoryColor(category) === color) setColor(calCategoryColor(next));
                   setCategory(next);
                 }}
                 className={CAL_INPUT_CLS}
-              >
-                {category &&
-                  !categories.some((c) => c.toLowerCase() === category.toLowerCase()) && (
-                    <option value={category}>{category}</option>
-                  )}
-                {categories.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-                <option value="__new__">＋ Agregar nueva categoría…</option>
-              </select>
-              {addingCategory && (
-                <input
-                  type="text"
-                  value={newCategory}
-                  maxLength={60}
-                  autoFocus
-                  onChange={(e) => setNewCategory(e.target.value)}
-                  placeholder="Nombre de la nueva categoría"
-                  aria-label="Nombre de la nueva categoría"
-                  className={`${CAL_INPUT_CLS} mt-1.5`}
-                />
-              )}
+                inputClassName={CAL_INPUT_CLS}
+              />
             </div>
             <div>
               <span className={CAL_LABEL_CLS}>Color en la grilla</span>

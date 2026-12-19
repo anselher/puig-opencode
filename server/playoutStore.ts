@@ -18,6 +18,8 @@ import type {
   AsRunRecord,
   CalendarEpisode,
   CalendarException,
+  CalendarImportResult,
+  CalendarImportSummary,
   CalendarProgram,
   CalendarRule,
   CalendarStore,
@@ -76,7 +78,7 @@ import {
   isValidISO as isValidCalendarISO,
   normalizeCalendar,
 } from '../src/utils/calendarEngine.ts';
-import { mergeCategoryCatalog } from '../src/utils/categories.ts';
+import { mergeCategoryCatalog, categoryColorFor } from '../src/utils/categories.ts';
 import {
   detectSystemTimeZone,
   getChannelClockParts,
@@ -7163,6 +7165,229 @@ export function saveCalendar(input: CalendarStore): LabWorkspaceState {
   }
 
   return recompileAndSaveSchedule();
+}
+
+const CAL_IMPORT_PROGRAM_PREFIX = 'calprg-imp-';
+const CAL_IMPORT_EPISODE_PREFIX = 'calep-imp-';
+const CAL_IMPORT_SPECIAL_PREFIX = 'calexc-imp-';
+
+function cleanCalendarImportIdPart(value: string): string {
+  const clean = String(value || '')
+    .replace(/[^a-z0-9]+/gi, '-')
+    .toLowerCase()
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return clean || 'x';
+}
+
+/**
+ * Sincroniza al calendario la programación que ya existía en la plataforma:
+ * toma las parrillas diarias guardadas en lab/grids/ (días pasados recientes,
+ * hoy y fechas futuras materializadas) y las convierte en emisiones especiales
+ * del calendario, creando un programa de calendario con un episodio por cada
+ * ProgramContainer usado. Las fechas que el calendario ya gestiona o que tienen
+ * reglas activas se omiten; reimportar reemplaza solo lo importado antes.
+ */
+export function importPlatformProgrammingToCalendar(input?: {
+  daysBack?: number;
+}): CalendarImportResult {
+  const state = getWorkspaceState({ skipManifestPreview: true });
+  const todayIso = state.activeGridDate;
+  const daysBackRaw = Number(input?.daysBack);
+  const daysBack =
+    Number.isFinite(daysBackRaw) && daysBackRaw > 0
+      ? Math.min(120, Math.round(daysBackRaw))
+      : 30;
+  const windowStart = calAddDays(todayIso, -daysBack);
+  const windowEnd = calAddDays(todayIso, CALENDAR_HORIZON_DAYS - 1);
+  const calendar = normalizeCalendar(state.calendar);
+  const progMap = new Map(state.programs.map((p) => [p.id, p]));
+
+  ensureDir(LAB_GRIDS_DIR);
+  const candidateDates: string[] = [];
+  for (const fileName of fs.readdirSync(LAB_GRIDS_DIR)) {
+    if (!fileName.endsWith('.json')) continue;
+    const dateKey = fileName.slice(0, -5);
+    if (!DATE_ISO_REGEX.test(dateKey)) continue;
+    if (dateKey < windowStart || dateKey > windowEnd) continue;
+    candidateDates.push(dateKey);
+  }
+  candidateDates.sort();
+
+  const managed = new Set(calendar.managedDates || []);
+  const nextPrograms: CalendarProgram[] = [...calendar.programs];
+  // Se conservan las excepciones existentes (incluidas las importadas de hoy,
+  // que quedan gestionadas por el calendario). Las importadas de una fecha se
+  // reemplazan solo si la parrilla de esa fecha cambió.
+  const nextExceptions: CalendarException[] = [...calendar.exceptions];
+  const removeImportedForDate = (date: string): void => {
+    for (let i = nextExceptions.length - 1; i >= 0; i--) {
+      const x = nextExceptions[i];
+      if (x.id.startsWith(CAL_IMPORT_SPECIAL_PREFIX) && x.date === date) {
+        nextExceptions.splice(i, 1);
+      }
+    }
+  };
+  const imported: string[] = [];
+  const skippedDates: string[] = [];
+  let airings = 0;
+  let createdPrograms = 0;
+
+  const findOrCreateCalendarProgramForContainer = (
+    programContainerId: string
+  ): { programId: string; episodeId: string } | null => {
+    const sourceProgram = progMap.get(programContainerId);
+    if (!sourceProgram) return null;
+    for (const cp of nextPrograms) {
+      const ep = cp.episodes.find(
+        (e) => e.source.kind === 'program' && e.source.programId === programContainerId
+      );
+      if (ep) return { programId: cp.id, episodeId: ep.id };
+    }
+    const clean = cleanCalendarImportIdPart(programContainerId);
+    let programId = `${CAL_IMPORT_PROGRAM_PREFIX}${clean}`;
+    if (nextPrograms.some((p) => p.id === programId)) {
+      programId = `${programId}-${Date.now().toString(36)}`;
+    }
+    const episodeId = `${CAL_IMPORT_EPISODE_PREFIX}${clean}`;
+    const category = sourceProgram.category || 'Sin categoría';
+    nextPrograms.push({
+      id: programId,
+      title: sourceProgram.title,
+      category,
+      color: categoryColorFor(category),
+      description: `${sourceProgram.targetMinutes} min · importado de la parrilla diaria`,
+      episodes: [
+        {
+          id: episodeId,
+          number: 'E01',
+          title: '',
+          synopsis: '',
+          source: { kind: 'program', programId: programContainerId },
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    });
+    createdPrograms += 1;
+    return { programId, episodeId };
+  };
+
+  for (const date of candidateDates) {
+    if (managed.has(date)) {
+      skippedDates.push(date);
+      continue;
+    }
+    // Si el calendario ya tiene reglas que generan emisiones ese día, no se
+    // importa la parrilla manual para no duplicar bloques.
+    const dayExpansion = expandCalendar(
+      { ...calendar, programs: nextPrograms, exceptions: calendar.exceptions.filter((x) => !x.id.startsWith(CAL_IMPORT_SPECIAL_PREFIX)) },
+      date,
+      date
+    );
+    if (dayExpansion.airings.some((a) => a.kind === 'rule' && !a.skipped)) {
+      skippedDates.push(date);
+      removeImportedForDate(date);
+      continue;
+    }
+    const rawSlots = readGridSlotsFileForCalendar(date) || [];
+    if (rawSlots.length === 0) {
+      removeImportedForDate(date);
+      continue;
+    }
+    if (rawSlots.some((s) => s.calendar)) {
+      skippedDates.push(date);
+      continue;
+    }
+    const aligned = rawSlots.every((s) => {
+      const dur = s.endMin - s.startMin;
+      return (
+        Number.isFinite(dur) &&
+        dur >= 5 &&
+        dur <= 720 &&
+        dur % 5 === 0 &&
+        s.startMin % 5 === 0 &&
+        s.startMin + dur <= 1440 &&
+        progMap.has(s.programId)
+      );
+    });
+    if (!aligned) {
+      skippedDates.push(date);
+      removeImportedForDate(date);
+      continue;
+    }
+    const dateExceptions: Array<Extract<CalendarException, { type: 'special' }>> = [];
+    for (const s of rawSlots) {
+      const ref = findOrCreateCalendarProgramForContainer(s.programId);
+      if (!ref) continue;
+      dateExceptions.push({
+        id: `${CAL_IMPORT_SPECIAL_PREFIX}${date}-${s.startMin}-${cleanCalendarImportIdPart(s.programId)}`,
+        type: 'special',
+        date,
+        programId: ref.programId,
+        episodeId: ref.episodeId,
+        startMin: s.startMin,
+        durationMin: s.endMin - s.startMin,
+        note: (s.notes || '').slice(0, 140),
+      });
+    }
+    if (dateExceptions.length === 0) {
+      removeImportedForDate(date);
+      continue;
+    }
+    // No solapar con emisiones especiales creadas por el usuario ese día.
+    const userSpecials = nextExceptions.filter(
+      (x): x is Extract<CalendarException, { type: 'special' }> =>
+        x.type === 'special' &&
+        x.date === date &&
+        !x.id.startsWith(CAL_IMPORT_SPECIAL_PREFIX)
+    );
+    const overlaps = userSpecials.some((x) => {
+      const xEnd = x.startMin + x.durationMin;
+      return dateExceptions.some(
+        (d) => d.startMin < xEnd && x.startMin < d.startMin + d.durationMin
+      );
+    });
+    if (overlaps) {
+      skippedDates.push(date);
+      removeImportedForDate(date);
+      continue;
+    }
+    // Si lo ya importado coincide con la parrilla actual, no hay nada que hacer.
+    const previousImported = nextExceptions.filter(
+      (x): x is Extract<CalendarException, { type: 'special' }> =>
+        x.type === 'special' &&
+        x.date === date &&
+        x.id.startsWith(CAL_IMPORT_SPECIAL_PREFIX)
+    );
+    const signature = (x: Extract<CalendarException, { type: 'special' }>): string =>
+      JSON.stringify([x.startMin, x.durationMin, x.programId, x.episodeId, x.note]);
+    const prevSig = previousImported.map(signature).sort().join('\n');
+    const nextSig = dateExceptions.map(signature).sort().join('\n');
+    if (prevSig === nextSig) continue;
+    removeImportedForDate(date);
+    nextExceptions.push(...dateExceptions);
+    imported.push(date);
+    airings += dateExceptions.length;
+  }
+
+  const summary: CalendarImportSummary = {
+    dates: imported,
+    airings,
+    skippedDates,
+    createdPrograms,
+  };
+  if (
+    imported.length === 0 &&
+    createdPrograms === 0
+  ) {
+    return { state, summary };
+  }
+  const saved = saveCalendar({
+    ...calendar,
+    programs: nextPrograms,
+    exceptions: nextExceptions,
+  });
+  return { state: saved, summary };
 }
 
 export function saveGridSlots(

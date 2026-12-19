@@ -82,6 +82,7 @@ import {
 import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 import { isAdBreakNode, normalizeCueNode } from '../utils/cueNodes';
 import { mergeCategoryCatalog } from '../utils/categories';
+import { CategorySelect } from './CategorySelect';
 
 function isM3u8Src(url?: string | null): boolean {
   if (!url) return false;
@@ -2233,11 +2234,6 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2">
-      <datalist id="puig-cat-options">
-        {categoryOptions.map((c) => (
-          <option key={c} value={c} />
-        ))}
-      </datalist>
       {/* Contextual Step Action Bar */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[3px] bg-white dark:bg-[#131924] px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-[#232D3E] transition-colors">
         <div className="flex flex-wrap items-center gap-2">
@@ -2553,12 +2549,12 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       )}
                       <label className="block">
                         <span className="font-semibold text-slate-700 dark:text-slate-300">Categoría</span>
-                        <input
-                          type="text"
+                        <CategorySelect
                           value={ingestCategory}
-                          onChange={(e) => setIngestCategory(e.target.value)}
-                          list="puig-cat-options"
+                          options={categoryOptions}
+                          onChange={setIngestCategory}
                           className="mt-1 w-full rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1.5 text-slate-900 dark:text-slate-100"
+                          inputClassName="w-full rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1.5 text-slate-900 dark:text-slate-100"
                         />
                       </label>
                       <label className="block">
@@ -3818,12 +3814,12 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
                       <label className="block">
                         <span className="font-semibold text-slate-800 dark:text-slate-200">Categoría:</span>
-                        <input
-                          type="text"
+                        <CategorySelect
                           value={editCategory}
-                          onChange={(e) => setEditCategory(e.target.value)}
-                          list="puig-cat-options"
+                          options={categoryOptions}
+                          onChange={setEditCategory}
                           className="mt-1 w-full rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                          inputClassName="w-full rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
                         />
                       </label>
                     </div>
@@ -6501,14 +6497,14 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       <span className="text-[11px] font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300">
                         Categoría
                       </span>
-                      <input
-                        type="text"
+                      <CategorySelect
                         value={metaDraft.category}
-                        onChange={(e) =>
-                          setMetaDraft((prev) => (prev ? { ...prev, category: e.target.value } : prev))
+                        options={categoryOptions}
+                        onChange={(v) =>
+                          setMetaDraft((prev) => (prev ? { ...prev, category: v } : prev))
                         }
-                        list="puig-cat-options"
                         className="mt-1 w-full rounded border border-slate-400 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-[#3A4354] dark:bg-[#131820] dark:text-slate-100"
+                        inputClassName="w-full rounded border border-slate-400 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-[#3A4354] dark:bg-[#131820] dark:text-slate-100"
                       />
                     </label>
                   </div>

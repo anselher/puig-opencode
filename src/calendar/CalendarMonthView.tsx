@@ -44,7 +44,7 @@ function EpisodeLine({ airing, compact }: { airing: CalendarAiring; compact: boo
           {airing.episode.number && airing.episode.title ? ' · ' : ''}
           {airing.episode.title || ''}
         </span>
-        {airing.isOverride && (
+        {airing.kind === 'rule' && airing.isOverride && (
           <span
             className="shrink-0 rounded-sm border border-slate-400/70 dark:border-slate-500/70 px-1 text-[8.5px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300"
             title="Episodio fijado con una excepción"

@@ -239,7 +239,7 @@ export function CalendarWeekView({
                               ? `Cancelada${a.note ? ` · ${a.note}` : ''}`
                               : a.episode
                                 ? `${a.episode.number ? `${a.episode.number} · ` : ''}${a.episode.title || ''}${
-                                    a.isOverride ? ' (fijado)' : ''
+                                    a.kind === 'rule' && a.isOverride ? ' (fijado)' : ''
                                   }`
                                 : 'Sin episodio · relleno'}
                           </span>
