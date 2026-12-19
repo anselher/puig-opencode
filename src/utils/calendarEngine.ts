@@ -1,4 +1,5 @@
 import type {
+  AsRunHistoryEntry,
   CalendarEpisode,
   CalendarEpisodeSource,
   CalendarException,
@@ -9,6 +10,11 @@ import type {
   ProgramContainer,
   VodCueMap,
 } from '../types/playout.ts';
+import {
+  CATEGORY_PALETTE,
+  PLATFORM_DEFAULT_CATEGORIES,
+  categoryColorFor,
+} from './categories.ts';
 
 /* ==========================================================================
    Motor del calendario de programación.
@@ -58,32 +64,11 @@ export const CAL_MONTHS_SHORT = [
   'dic',
 ];
 
-export const CAL_PALETTE = [
-  '#2b6e95',
-  '#1b4e6b',
-  '#2f7d77',
-  '#3f7a3a',
-  '#6f6d1a',
-  '#c98a12',
-  '#d95c1b',
-  '#a63a2f',
-  '#7a4a6e',
-  '#6b4b8a',
-];
+export const CAL_PALETTE = CATEGORY_PALETTE;
 
-export const CAL_CATEGORIES: Array<{ name: string; color: string }> = [
-  { name: 'Magazine', color: '#2b6e95' },
-  { name: 'Cocina', color: '#c98a12' },
-  { name: 'Noticias', color: '#1b4e6b' },
-  { name: 'Telenovela', color: '#d95c1b' },
-  { name: 'Infantil', color: '#2f7d77' },
-  { name: 'Cine', color: '#6f6d1a' },
-  { name: 'Deportes', color: '#3f7a3a' },
-  { name: 'Opinión', color: '#7a4a6e' },
-  { name: 'Documental', color: '#8a5a2b' },
-  { name: 'Música', color: '#a63a2f' },
-  { name: 'Especiales', color: '#6b4b8a' },
-];
+/** Categorías base de la plataforma (mismo catálogo que usa la videoteca). */
+export const CAL_CATEGORIES: Array<{ name: string; color: string }> =
+  PLATFORM_DEFAULT_CATEGORIES;
 
 const COLOR_RE = /^#[0-9a-fA-F]{3,6}$/;
 
@@ -105,8 +90,7 @@ export function calHexToRgba(hex: string, alpha: number): string {
 }
 
 export function calCategoryColor(name: string): string {
-  const found = CAL_CATEGORIES.find((c) => c.name === name);
-  return found ? found.color : CAL_PALETTE[0];
+  return categoryColorFor(name);
 }
 
 export function calProgramColor(program: CalendarProgram | null | undefined): string {
@@ -965,6 +949,68 @@ export function dayAiringsLabel(a: CalendarAiring): string {
   if (a.skipped) return `${p} · Cancelada`;
   if (a.episode) return `${p} · ${episodeLabel(a.episode)}`;
   return `${p} · Sin episodio`;
+}
+
+/* ---- Sincronización con el historial de emisión (as-run) ------------------ */
+
+export interface AiringAiredSummary {
+  count: number;
+  totalSec: number;
+  firstClock: string;
+  lastClock: string;
+  entries: AsRunHistoryEntry[];
+}
+
+/**
+ * Cruza las emisiones del calendario con el historial real de emisión: una
+ * emisión queda marcada como emitida si hay registros as-run dentro de su
+ * ventana horaria (misma fecha y hora del canal).
+ */
+export function buildAiredSummaryMap(
+  airings: CalendarAiring[],
+  entries: AsRunHistoryEntry[]
+): Map<string, AiringAiredSummary> {
+  const map = new Map<string, AiringAiredSummary>();
+  if (entries.length === 0 || airings.length === 0) return map;
+  const byDate = new Map<string, AsRunHistoryEntry[]>();
+  for (const e of entries) {
+    const list = byDate.get(e.date);
+    if (list) list.push(e);
+    else byDate.set(e.date, [e]);
+  }
+  for (const a of airings) {
+    if (a.skipped) continue;
+    const startSec = a.startMin * 60;
+    const endSec = a.endMin * 60;
+    const list = (byDate.get(a.date) ?? []).filter(
+      (e) => e.secOfDay >= startSec && e.secOfDay < endSec
+    );
+    if (list.length === 0) continue;
+    const sorted = [...list].sort(
+      (x, y) => x.secOfDay - y.secOfDay || (x.timestamp < y.timestamp ? -1 : x.timestamp > y.timestamp ? 1 : 0)
+    );
+    map.set(a.id, {
+      count: sorted.length,
+      totalSec: Math.round(sorted.reduce((s, e) => s + e.durationSec, 0)),
+      firstClock: sorted[0].clock,
+      lastClock: sorted[sorted.length - 1].clock,
+      entries: sorted,
+    });
+  }
+  return map;
+}
+
+/** Busca la emisión del calendario que contiene a un registro as-run. */
+export function findAiringForEntry(
+  entry: AsRunHistoryEntry,
+  airings: CalendarAiring[]
+): CalendarAiring | null {
+  const sec = entry.secOfDay;
+  for (const a of airings) {
+    if (a.date !== entry.date || a.skipped) continue;
+    if (sec >= a.startMin * 60 && sec < a.endMin * 60) return a;
+  }
+  return null;
 }
 
 /** Etiqueta legible de una emisión (para listas de choques y tooltips). */

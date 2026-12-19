@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Pencil, Star, Trash2, X } from 'lucide-react';
+import { AlertTriangle, History, Pencil, Star, Trash2, X } from 'lucide-react';
 import type { CalendarException, CalendarStore } from '../types/playout';
-import type { CalendarAiring } from '../utils/calendarEngine';
+import type { AiringAiredSummary, CalendarAiring } from '../utils/calendarEngine';
 import {
   CAL_DAY_LONG,
   calProgramColor,
@@ -22,6 +22,7 @@ interface Props {
   calendar: CalendarStore;
   airing: CalendarAiring;
   dayAirings: CalendarAiring[];
+  aired?: AiringAiredSummary | null;
   busy: boolean;
   onClose: () => void;
   /** null = volver a asignación automática (solo reglas). */
@@ -42,6 +43,7 @@ export function CalendarAiringDrawer({
   calendar,
   airing,
   dayAirings,
+  aired,
   busy,
   onClose,
   onApplyEpisode,
@@ -376,6 +378,57 @@ export function CalendarAiringDrawer({
               </div>
             </section>
           )}
+
+          {/* Historial de emisión (as-run) */}
+          <section className="rounded-[3px] border border-slate-300 p-2.5 dark:border-[#232D3E]">
+            <h3 className="mb-2 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+              <History className="h-3 w-3" />
+              Historial de emisión
+              <small className="ml-auto font-mono text-[9.5px] font-medium normal-case tracking-normal text-slate-500 dark:text-slate-400">
+                as-run de la plataforma
+              </small>
+            </h3>
+            {aired && aired.count > 0 ? (
+              <>
+                <p className="inline-flex items-center gap-1.5 rounded-[2px] border border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                  Emitido · {aired.count} registro{aired.count === 1 ? '' : 's'} ·{' '}
+                  {aired.firstClock.slice(0, 5)}–{aired.lastClock.slice(0, 5)}
+                </p>
+                <div className="mt-2 max-h-44 divide-y divide-slate-100 overflow-y-auto rounded-[2px] border border-slate-200 dark:divide-[#1B2433] dark:border-[#232D3E]">
+                  {aired.entries.map((e) => (
+                    <div
+                      key={e.id}
+                      className="flex items-center gap-2 px-2 py-1 text-[10.5px]"
+                    >
+                      <span className="w-12 shrink-0 font-mono font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+                        {e.clock.slice(0, 5)}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-slate-800 dark:text-slate-100">
+                        {e.title}
+                      </span>
+                      <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-slate-500 dark:text-slate-400">
+                        {Math.round(e.durationSec)}s
+                      </span>
+                      <span
+                        className={`shrink-0 rounded-[2px] border px-1 text-[8px] font-bold uppercase ${
+                          e.status === 'AIRED'
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {e.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <p className="text-[11px] italic text-slate-500 dark:text-slate-400">
+                Sin registros de as-run para esta ventana horaria. Si la emisión es futura, aparecerá
+                aquí en cuanto termine de emitirse.
+              </p>
+            )}
+          </section>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-slate-300 px-4 py-2.5 dark:border-[#232D3E]">

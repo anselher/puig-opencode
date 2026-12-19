@@ -46,6 +46,7 @@ import { FADE_OPTIONS_MS, normalizeFadeMs } from '../utils/transitions';
 import { getChannelClockParts } from '../utils/channelClock';
 import { programGridUsages } from '../utils/gridUsage';
 import { useServerDraft } from '../utils/useServerDraft';
+import { mergeCategoryCatalog } from '../utils/categories';
 import {
   findClipStretchLimit,
   findProgramSegmentOverlaps,
@@ -2245,8 +2246,21 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
     if (canTrim) lastTrimmableGroupIndexByItem.set(group.itemId, idx);
   });
 
+  const programCategoryOptions = mergeCategoryCatalog(
+    state.categories ?? [],
+    [
+      ...state.programs.map((p) => p.category),
+      ...state.sources.map((s) => s.category),
+    ]
+  );
+
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2">
+      <datalist id="puig-cat-options">
+        {programCategoryOptions.map((c) => (
+          <option key={c} value={c} />
+        ))}
+      </datalist>
       {/* Contextual Step Action Bar */}
       <div
         className={`shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[3px] bg-white dark:bg-[#131924] px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-[#232D3E] transition-colors ${
@@ -4615,6 +4629,7 @@ export const ProgramsAndAdsSection: React.FC<ProgramsAndAdsSectionProps> = ({
                           type="text"
                           value={draftProgram.category}
                           onChange={(e) => setDraftProgram((p) => ({ ...p, category: e.target.value }))}
+                          list="puig-cat-options"
                           className="mt-1 w-full rounded border border-slate-400 dark:border-[#3A4354] bg-white dark:bg-[#131820] px-2 py-1 text-slate-900 dark:text-slate-100"
                         />
                       </label>

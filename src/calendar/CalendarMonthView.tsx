@@ -1,5 +1,5 @@
-import { AlertTriangle, Plus, Star } from 'lucide-react';
-import type { CalendarMonthExpansion, CalendarAiring } from '../utils/calendarEngine';
+import { AlertTriangle, Check, Plus, Star } from 'lucide-react';
+import type { CalendarMonthExpansion, CalendarAiring, AiringAiredSummary } from '../utils/calendarEngine';
 import {
   CAL_DAY_PLURAL,
   calProgramColor,
@@ -18,6 +18,7 @@ interface Props {
   search: string;
   category: string;
   density: 'detalle' | 'compacta';
+  airedByAiring?: Map<string, AiringAiredSummary>;
   onOpenAiring: (id: string) => void;
   onNewSpecial: (date: string) => void;
   onNewProgram: () => void;
@@ -65,10 +66,12 @@ function EpisodeLine({ airing, compact }: { airing: CalendarAiring; compact: boo
 function AiringRow({
   airing,
   density,
+  aired,
   onOpen,
 }: {
   airing: CalendarAiring;
   density: 'detalle' | 'compacta';
+  aired?: AiringAiredSummary;
   onOpen: (id: string) => void;
 }) {
   const color = calProgramColor(airing.program);
@@ -87,7 +90,7 @@ function AiringRow({
       }}
       title={`${fmtTime(airing.startMin)}–${fmtTime(airing.endMin)} · ${title}${
         airing.episode ? ` · ${episodeLabel(airing.episode)}` : airing.skipped ? ' · Cancelada' : ' · Sin episodio'
-      }`}
+      }${aired ? ` · Emitido (${aired.count} registro${aired.count === 1 ? '' : 's'} as-run)` : ''}`}
     >
       <span className="flex items-baseline gap-1.5">
         <span className="shrink-0 font-mono text-[10px] font-bold tabular-nums text-slate-700 dark:text-slate-200">
@@ -100,6 +103,15 @@ function AiringRow({
         >
           {title}
         </span>
+        {aired && (
+          <span
+            className="inline-flex shrink-0 items-center rounded-full bg-emerald-500/90 p-[1px] text-white"
+            aria-label="Emitido"
+            title={`Emitido según as-run (${aired.count} registro${aired.count === 1 ? '' : 's'}, ${aired.firstClock.slice(0, 5)}–${aired.lastClock.slice(0, 5)})`}
+          >
+            <Check className="h-2.5 w-2.5" />
+          </span>
+        )}
         {airing.kind === 'special' && (
           <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-500" aria-label="Emisión especial" />
         )}
@@ -121,6 +133,7 @@ export function CalendarMonthView({
   search,
   category,
   density,
+  airedByAiring,
   onOpenAiring,
   onNewSpecial,
   onNewProgram,
@@ -211,7 +224,13 @@ export function CalendarMonthView({
               <div className={`flex min-w-0 flex-col ${density === 'compacta' ? 'gap-[2px]' : 'gap-1'}`}>
                 {list.length > 0 ? (
                   list.map((a) => (
-                    <AiringRow key={a.id} airing={a} density={density} onOpen={onOpenAiring} />
+                    <AiringRow
+                      key={a.id}
+                      airing={a}
+                      density={density}
+                      aired={airedByAiring?.get(a.id)}
+                      onOpen={onOpenAiring}
+                    />
                   ))
                 ) : (
                   <p className="px-1 text-[10px] italic text-slate-400 dark:text-slate-600">

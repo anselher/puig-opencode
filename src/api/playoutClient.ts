@@ -4,6 +4,7 @@ import type {
   AdCreative,
   AdPod,
   AdPoolSyncStatus,
+  AsRunHistoryResult,
   AssetReferences,
   CalendarStore,
   CueNode,
@@ -674,6 +675,20 @@ export const playoutApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ calendar }),
     }).then((r) => handleJson<LabWorkspaceState>(r));
+  },
+
+  /** Historial de emisión (as-run) por rango de fechas del canal. */
+  getAsRunHistory(params?: {
+    from?: string;
+    to?: string;
+    limit?: number;
+  }): Promise<AsRunHistoryResult> {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return fetch(`/api/asrun/history${suffix}`).then((r) => handleJson<AsRunHistoryResult>(r));
   },
 
   saveContingency(payload: { loop?: LoopConfig; slateInfo?: SlateInfo }): Promise<LabWorkspaceState> {

@@ -1,5 +1,5 @@
-import { AlertTriangle, Star } from 'lucide-react';
-import type { CalendarAiring, CalendarWeekExpansion } from '../utils/calendarEngine';
+import { AlertTriangle, Check, Star } from 'lucide-react';
+import type { CalendarAiring, CalendarWeekExpansion, AiringAiredSummary } from '../utils/calendarEngine';
 import {
   CAL_DAY_PLURAL,
   CAL_MONTHS_SHORT,
@@ -19,6 +19,7 @@ interface Props {
   category: string;
   todayIso: string;
   nowMin: number;
+  airedByAiring?: Map<string, AiringAiredSummary>;
   onOpenAiring: (id: string) => void;
   onNewProgram: () => void;
   onClearFilters: () => void;
@@ -46,6 +47,7 @@ export function CalendarWeekView({
   category,
   todayIso,
   nowMin,
+  airedByAiring,
   onOpenAiring,
   onNewProgram,
   onClearFilters,
@@ -212,6 +214,14 @@ export function CalendarWeekView({
                           >
                             {title}
                           </span>
+                          {airedByAiring?.get(a.id) && (
+                            <span
+                              className="inline-flex shrink-0 items-center rounded-full bg-emerald-500/90 p-[1px] text-white"
+                              title={`Emitido según as-run (${airedByAiring.get(a.id)!.count} registro${airedByAiring.get(a.id)!.count === 1 ? '' : 's'})`}
+                            >
+                              <Check className="h-2.5 w-2.5" />
+                            </span>
+                          )}
                           {a.kind === 'special' && (
                             <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-500" />
                           )}

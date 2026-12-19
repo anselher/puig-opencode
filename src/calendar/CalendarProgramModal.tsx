@@ -20,13 +20,17 @@ import type {
   VirtualSegment,
 } from '../types/playout';
 import {
-  CAL_CATEGORIES,
   CAL_PALETTE,
   calCategoryColor,
   calPad2,
   calUid,
 } from '../utils/calendarEngine';
 import { episodeContentDurationSec } from '../utils/calendarEngine';
+import {
+  mergeCategoryCatalog,
+  normalizeCategoryName,
+  PLATFORM_DEFAULT_CATEGORIES,
+} from '../utils/categories';
 import {
   calAlpha,
   CAL_DANGER_BTN,
@@ -70,8 +74,8 @@ function nextEpisodeNumber(eps: CalendarEpisode[]): string {
 
 function defaultCategory(calendar: CalendarStore): string {
   const used = new Set(calendar.programs.map((p) => p.category));
-  const free = CAL_CATEGORIES.find((c) => !used.has(c.name));
-  return free ? free.name : CAL_CATEGORIES[0].name;
+  const free = PLATFORM_DEFAULT_CATEGORIES.find((c) => !used.has(c.name));
+  return free ? free.name : PLATFORM_DEFAULT_CATEGORIES[0].name;
 }
 
 export function CalendarProgramModal({
@@ -94,6 +98,8 @@ export function CalendarProgramModal({
     existing ? deepCloneEpisodes(existing.episodes) : []
   );
   const [error, setError] = useState<string | null>(null);
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategory, setNewCategory] = useState('');
   const [addMode, setAddMode] = useState<null | 'segments' | 'clips'>(null);
   const [segAssetId, setSegAssetId] = useState('');
   const [clipSearch, setClipSearch] = useState('');
@@ -122,13 +128,14 @@ export function CalendarProgramModal({
         .sort((a, b) => a.title.localeCompare(b.title, 'es')),
     [state.programs]
   );
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    for (const c of CAL_CATEGORIES) set.add(c.name);
-    for (const p of calendar.programs) if (p.category) set.add(p.category);
-    for (const p of state.programs) if (p.category) set.add(p.category);
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
-  }, [calendar.programs, state.programs]);
+  const categories = useMemo(
+    () =>
+      mergeCategoryCatalog(state.categories ?? [], [
+        ...calendar.programs.map((p) => p.category),
+        ...state.programs.map((p) => p.category),
+      ]),
+    [state.categories, calendar.programs, state.programs]
+  );
 
   const segmentsFor = (assetId: string): VirtualSegment[] =>
     state.cues[assetId]?.segments ?? [];
@@ -315,12 +322,32 @@ export function CalendarProgramModal({
       setError(err);
       return;
     }
+    const effectiveCategory = normalizeCategoryName(addingCategory ? newCategory : category);
+    if (!effectiveCategory) {
+      setError(
+        addingCategory
+          ? 'Escribe el nombre de la nueva categoría.'
+          : 'Elige una categoría o agrega una nueva.'
+      );
+      return;
+    }
+    const knownCategory = categories.find(
+      (c) => c.toLowerCase() === effectiveCategory.toLowerCase()
+    );
+    const finalCategory = knownCategory ?? effectiveCategory;
+    let finalColor = color;
+    if (addingCategory && !knownCategory && calCategoryColor(category) === color) {
+      finalColor = calCategoryColor(finalCategory);
+    }
     setError(null);
     const clean: CalendarProgram = {
       id: existing?.id ?? calUid('calprg'),
       title: title.trim().slice(0, 90),
-      category: category.trim().slice(0, 60) || 'Sin categoría',
-      color: CAL_PALETTE.includes(color) || /^#[0-9a-fA-F]{6}$/.test(color) ? color : CAL_PALETTE[0],
+      category: finalCategory.slice(0, 60),
+      color:
+        CAL_PALETTE.includes(finalColor) || /^#[0-9a-fA-F]{6}$/.test(finalColor)
+          ? finalColor
+          : CAL_PALETTE[0],
       description: description.trim().slice(0, 280),
       episodes: episodes.map((e) => ({
         id: e.id || calUid('calep'),
@@ -414,25 +441,45 @@ export function CalendarProgramModal({
               <label className={CAL_LABEL_CLS} htmlFor="cal-p-cat">
                 Categoría
               </label>
-              <input
+              <select
                 id="cal-p-cat"
-                type="text"
-                list="cal-cat-options"
-                value={category}
-                maxLength={60}
+                value={addingCategory ? '__new__' : category}
                 onChange={(e) => {
                   const next = e.target.value;
+                  if (next === '__new__') {
+                    setAddingCategory(true);
+                    setNewCategory('');
+                    return;
+                  }
+                  setAddingCategory(false);
                   if (calCategoryColor(category) === color) setColor(calCategoryColor(next));
                   setCategory(next);
                 }}
                 className={CAL_INPUT_CLS}
-                placeholder="Ej.: Magazine"
-              />
-              <datalist id="cal-cat-options">
+              >
+                {category &&
+                  !categories.some((c) => c.toLowerCase() === category.toLowerCase()) && (
+                    <option value={category}>{category}</option>
+                  )}
                 {categories.map((c) => (
-                  <option key={c} value={c} />
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
                 ))}
-              </datalist>
+                <option value="__new__">＋ Agregar nueva categoría…</option>
+              </select>
+              {addingCategory && (
+                <input
+                  type="text"
+                  value={newCategory}
+                  maxLength={60}
+                  autoFocus
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  placeholder="Nombre de la nueva categoría"
+                  aria-label="Nombre de la nueva categoría"
+                  className={`${CAL_INPUT_CLS} mt-1.5`}
+                />
+              )}
             </div>
             <div>
               <span className={CAL_LABEL_CLS}>Color en la grilla</span>

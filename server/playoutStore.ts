@@ -13,6 +13,8 @@ import type {
   AdPoolSyncItem,
   AdPoolSyncStatus,
   AdRecoveryMode,
+  AsRunHistoryEntry,
+  AsRunHistoryResult,
   AsRunRecord,
   CalendarEpisode,
   CalendarException,
@@ -74,6 +76,7 @@ import {
   isValidISO as isValidCalendarISO,
   normalizeCalendar,
 } from '../src/utils/calendarEngine.ts';
+import { mergeCategoryCatalog } from '../src/utils/categories.ts';
 import {
   detectSystemTimeZone,
   getChannelClockParts,
@@ -165,6 +168,26 @@ function podItemQueueType(
   const mapped = podRoleToQueueType(role);
   if (mapped === 'slate_filler' && asset && asset.kind !== 'slate') return 'promo';
   return mapped;
+}
+
+const CATEGORIES_FILE_NAME = 'categories.json';
+
+/**
+ * Lee el catálogo de categorías persistido en lab/categories.json. El catálogo
+ * completo (base del calendario + nuevas + las que usan activos, programas y
+ * calendario) se calcula en getWorkspaceState, así todos los editores leen la
+ * misma lista.
+ */
+function readPersistedCategoryCatalog(): string[] {
+  const filePath = resolveConfinedPath(LAB_DIR, CATEGORIES_FILE_NAME);
+  if (!fs.existsSync(filePath)) return [];
+  const parsed = readJson<{ categories?: unknown } | unknown[]>(filePath, []);
+  const raw = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray((parsed as { categories?: unknown })?.categories)
+      ? ((parsed as { categories: unknown[] }).categories)
+      : [];
+  return raw.filter((v): v is string => typeof v === 'string');
 }
 
 export const INTERNAL_PROJECT_BASE = 'PUIG';
@@ -2766,6 +2789,25 @@ export function getWorkspaceState(options?: {
     // exista un archivo único y visible en lab/.
     writeJson(calendarReadPath, calendar);
   }
+  // Catálogo único de categorías: base del calendario + persistidas + las que
+  // ya usan activos, programas y programas del calendario. Si aparecen nuevas
+  // (por ejemplo al guardar un programa con una categoría recién creada), se
+  // persisten en lab/categories.json para que las vean todos los editores.
+  const persistedCategories = readPersistedCategoryCatalog();
+  const workspaceCategories = mergeCategoryCatalog(persistedCategories, [
+    ...sources.map((s) => s.category),
+    ...programs.map((p) => p.category),
+    ...calendar.programs.map((p) => p.category),
+  ]);
+  if (
+    workspaceCategories.length !== persistedCategories.length ||
+    workspaceCategories.some((c, i) => c !== persistedCategories[i])
+  ) {
+    writeJson(resolveConfinedPath(LAB_DIR, CATEGORIES_FILE_NAME), {
+      categories: workspaceCategories,
+      updatedAt: new Date().toISOString(),
+    });
+  }
 
   const campaigns = readJson<AdCampaign[]>(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), []);
   const creatives = readJson<AdCreative[]>(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), []);
@@ -2961,6 +3003,7 @@ export function getWorkspaceState(options?: {
     scheduledDates,
     gridsByDate,
     calendar,
+    categories: workspaceCategories,
     gridIssues,
     schedule,
     loop,
@@ -4732,6 +4775,102 @@ function appendAsRunEntry(record: AsRunRecord): AsRunRecord[] {
     .slice(0, 80);
   writeJson(asRunPath, nextAsRun);
   return nextAsRun;
+}
+
+/**
+ * Historial de reproducción (as-run) normalizado a la fecha y hora del canal.
+ * Lee el histórico completo de `lab/as-run.jsonl` y lo complementa con
+ * `lab/as-run.json` (últimos 80) para no perder registros en instalaciones
+ * antiguas. Es la fuente con la que el Calendario sincroniza lo programado con
+ * lo realmente emitido.
+ */
+export function listAsRunHistory(params?: {
+  from?: string;
+  to?: string;
+  limit?: number;
+}): AsRunHistoryResult {
+  const meta = readJson<{ channelTimezone?: string }>(
+    resolveConfinedPath(LAB_DIR, 'metadata-config.json'),
+    {}
+  );
+  const tz =
+    meta.channelTimezone && isValidTimeZone(meta.channelTimezone)
+      ? meta.channelTimezone
+      : detectSystemTimeZone();
+  const from = params?.from ? assertSafeDateStr(params.from) : null;
+  const to = params?.to ? assertSafeDateStr(params.to) : null;
+  if (from && to && from > to) {
+    throw new Error('Rango de fechas inválido: «desde» es posterior a «hasta».');
+  }
+  const limitRaw = Number(params?.limit);
+  const limit =
+    Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(8000, Math.round(limitRaw)) : 4000;
+
+  const byId = new Map<string, AsRunRecord>();
+  const addRecord = (raw: unknown): void => {
+    if (!raw || typeof raw !== 'object') return;
+    const r = raw as Partial<AsRunRecord>;
+    if (typeof r.timestamp !== 'string' || !r.timestamp) return;
+    const key =
+      typeof r.id === 'string' && r.id
+        ? r.id
+        : `${r.timestamp}|${r.eventType ?? ''}|${r.title ?? ''}|${r.durationSec ?? ''}|${r.programId ?? ''}`;
+    if (!byId.has(key)) byId.set(key, r as AsRunRecord);
+  };
+
+  const jsonlPath = resolveConfinedPath(LAB_DIR, 'as-run.jsonl');
+  if (fs.existsSync(jsonlPath)) {
+    try {
+      const content = fs.readFileSync(jsonlPath, 'utf-8');
+      for (const line of content.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          addRecord(JSON.parse(line));
+        } catch {
+          // línea corrupta o parcial: se ignora sin romper el historial
+        }
+      }
+    } catch {
+      // sin permiso o archivo bloqueado: se usa solo as-run.json
+    }
+  }
+  const recent = readJson<AsRunRecord[]>(resolveConfinedPath(LAB_DIR, 'as-run.json'), []);
+  for (const r of recent) addRecord(r);
+
+  const entries: AsRunHistoryEntry[] = [];
+  for (const [id, r] of byId) {
+    const ts = Date.parse(r.timestamp);
+    if (!Number.isFinite(ts)) continue;
+    const clock = getChannelClockParts(tz, new Date(ts));
+    if (from && clock.dateIso < from) continue;
+    if (to && clock.dateIso > to) continue;
+    entries.push({
+      id,
+      date: clock.dateIso,
+      clock: clock.clockStr,
+      secOfDay: clock.secOfDay,
+      timestamp: r.timestamp,
+      eventType: r.eventType,
+      title: r.title || r.assetTitle || r.programTitle || 'Sin título',
+      programTitle: r.programTitle || '',
+      programId: r.programId ?? null,
+      assetId: r.assetId ?? null,
+      assetTitle: r.assetTitle ?? null,
+      durationSec: Math.max(0, Number(r.durationSec) || 0),
+      status: r.status ?? 'AIRED',
+      podId: r.podId ?? null,
+      scteEventId: r.scteEventId ?? null,
+    });
+  }
+  entries.sort((a, b) => {
+    if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? -1 : 1;
+    if (a.secOfDay !== b.secOfDay) return a.secOfDay - b.secOfDay;
+    return a.id.localeCompare(b.id);
+  });
+  const total = entries.length;
+  const truncated = total > limit;
+  const limited = truncated ? entries.slice(total - limit) : entries;
+  return { from, to, total, truncated, entries: limited };
 }
 
 const airedQueueItemKeys = new Set<string>();

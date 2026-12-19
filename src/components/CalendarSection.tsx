@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarDays,
@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AsRunHistoryEntry,
   CalendarException,
   CalendarProgram,
   CalendarRule,
@@ -16,9 +17,10 @@ import type {
   LabWorkspaceState,
 } from '../types/playout';
 import { getChannelClockParts } from '../utils/channelClock';
+import { playoutApi } from '../api/playoutClient';
 import {
   addDays,
-  CAL_CATEGORIES,
+  buildAiredSummaryMap,
   CAL_MONTHS,
   CAL_MONTHS_SHORT,
   calUid,
@@ -27,13 +29,16 @@ import {
   emptyCalendar,
   findRuleException,
   monthAdd,
+  monthEndISO,
   monthLabel,
   monthLabelTitle,
   monthOf,
   monthStartISO,
   weekRange,
+  type AiringAiredSummary,
   type CalendarAiring,
 } from '../utils/calendarEngine';
+import { mergeCategoryCatalog } from '../utils/categories';
 import {
   CAL_GHOST_BTN,
   CAL_INPUT_CLS,
@@ -44,6 +49,7 @@ import {
 import { CalendarMonthView } from '../calendar/CalendarMonthView';
 import { CalendarWeekView } from '../calendar/CalendarWeekView';
 import { CalendarProgramsView } from '../calendar/CalendarProgramsView';
+import { CalendarHistoryView } from '../calendar/CalendarHistoryView';
 import { CalendarAiringDrawer } from '../calendar/CalendarAiringDrawer';
 import { CalendarProgramModal } from '../calendar/CalendarProgramModal';
 import { CalendarRuleModal } from '../calendar/CalendarRuleModal';
@@ -55,7 +61,7 @@ interface CalendarSectionProps {
   busy: boolean;
 }
 
-type CalendarView = 'mes' | 'semana' | 'programas';
+type CalendarView = 'mes' | 'semana' | 'programas' | 'historial';
 
 type ModalState =
   | { kind: 'program'; programId?: string }
@@ -101,6 +107,14 @@ function fmtStamp(iso: string | undefined, tz?: string): string {
   }
 }
 
+function fmtHistoryDuration(totalSec: number): string {
+  const s = Math.max(0, Math.round(totalSec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h} h ${String(m).padStart(2, '0')} min`;
+  return `${m} min`;
+}
+
 export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSectionProps) {
   // Fallback defensivo: si el navegador tiene el bundle nuevo antes de que el
   // servidor exponga `calendar`, la sección se muestra vacía en vez de romper.
@@ -126,13 +140,74 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
   const activeData = view === 'semana' ? weekData : monthData;
   const stats = activeData.stats;
 
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    for (const c of CAL_CATEGORIES) set.add(c.name);
-    for (const p of cal.programs) if (p.category) set.add(p.category);
-    for (const p of state.programs) if (p.category) set.add(p.category);
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
-  }, [cal.programs, state.programs]);
+  const categories = useMemo(
+    () =>
+      mergeCategoryCatalog(state.categories ?? [], [
+        ...cal.programs.map((p) => p.category),
+        ...state.programs.map((p) => p.category),
+      ]),
+    [state.categories, cal.programs, state.programs]
+  );
+
+  // Historial de emisión (as-run) de la plataforma para el rango visible: se
+  // refresca al cambiar de fecha/vista y cuando entra un registro nuevo.
+  const [history, setHistory] = useState<AsRunHistoryEntry[]>([]);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyTruncated, setHistoryTruncated] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyNonce, setHistoryNonce] = useState(0);
+
+  const historyRange = useMemo(() => {
+    if (view === 'semana') {
+      const w = weekRange(weekDate);
+      return { from: w.start, to: w.end };
+    }
+    return { from: monthStartISO(ym), to: monthEndISO(ym) };
+  }, [view, ym, weekDate]);
+
+  const latestAsRunId = state.asRunLog[0]?.id ?? '';
+  const scheduleStamp = state.schedule?.compiledAt ?? '';
+  useEffect(() => {
+    let cancelled = false;
+    setHistoryLoading(true);
+    playoutApi
+      .getAsRunHistory({ from: historyRange.from, to: historyRange.to, limit: 6000 })
+      .then((res) => {
+        if (cancelled) return;
+        setHistory(res.entries);
+        setHistoryTotal(res.total);
+        setHistoryTruncated(res.truncated);
+        setHistoryError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setHistoryError((err as Error).message || 'No se pudo cargar el historial.');
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [historyRange.from, historyRange.to, latestAsRunId, scheduleStamp, historyNonce]);
+
+  const airedByAiring = useMemo(() => {
+    const merged = new Map<string, AiringAiredSummary>();
+    for (const [id, summary] of buildAiredSummaryMap(monthData.airings, history)) {
+      merged.set(id, summary);
+    }
+    for (const [id, summary] of buildAiredSummaryMap(weekData.airings, history)) {
+      if (!merged.has(id)) merged.set(id, summary);
+    }
+    return merged;
+  }, [history, monthData, weekData]);
+
+  const historyDays = useMemo(() => new Set(history.map((e) => e.date)).size, [history]);
+  const historyDurSec = useMemo(
+    () => Math.round(history.reduce((sum, e) => sum + e.durationSec, 0)),
+    [history]
+  );
 
   const airing: CalendarAiring | null = openAiringId
     ? monthData.airingById.get(openAiringId) ?? weekData.airingById.get(openAiringId) ?? null
@@ -353,7 +428,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
           </span>
           <span className="text-slate-400">|</span>
           <div className="inline-flex items-center gap-0.5 rounded-[3px] border border-slate-300 bg-slate-100 p-0.5 dark:border-[#2B374C] dark:bg-[#0C1118]">
-            {(['mes', 'semana', 'programas'] as CalendarView[]).map((v) => (
+            {(['mes', 'semana', 'programas', 'historial'] as CalendarView[]).map((v) => (
               <button
                 key={v}
                 type="button"
@@ -421,7 +496,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
 
       {/* Toolbar de navegación y filtros */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-[3px] border border-slate-300 bg-[#F4F7FB] px-3 py-1.5 text-xs dark:border-[#232D3E] dark:bg-[#0F141C]">
-        {view === 'mes' && (
+        {(view === 'mes' || view === 'historial') && (
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -434,10 +509,10 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
             </button>
             <div className="flex items-baseline gap-1.5 px-1">
               <h1 className="font-display text-base font-bold leading-none text-slate-900 dark:text-slate-50">
-                {monthLabelTitle(ym).split(' ')[0]}
+                {view === 'historial' ? 'Historial' : monthLabelTitle(ym).split(' ')[0]}
               </h1>
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {ym.slice(0, 4)}
+                {view === 'historial' ? monthLabelTitle(ym) : ym.slice(0, 4)}
               </span>
             </div>
             <button
@@ -507,6 +582,25 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
               <b className="text-slate-900 dark:text-slate-100">{monthData.stats.active}</b> emisiones
               en {monthLabel(ym)}
             </li>
+          ) : view === 'historial' ? (
+            <>
+              <li>
+                <b className="text-slate-900 dark:text-slate-100">
+                  {historyLoading && historyTotal === 0 ? '…' : historyTotal}
+                </b>{' '}
+                registros{historyTruncated ? ` (mostrando ${history.length})` : ''}
+              </li>
+              <li>
+                <b className="text-slate-900 dark:text-slate-100">{historyDays}</b>{' '}
+                {historyDays === 1 ? 'día' : 'días'} con emisión
+              </li>
+              <li>
+                <b className="text-slate-900 dark:text-slate-100">
+                  {fmtHistoryDuration(historyDurSec)}
+                </b>{' '}
+                en el aire
+              </li>
+            </>
           ) : (
             <>
               <li>
@@ -605,7 +699,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
       </div>
 
       {/* Aviso de sincronización / choques */}
-      {stats.clashes > 0 && (
+      {stats.clashes > 0 && view !== 'historial' && (
         <div className="flex shrink-0 items-center gap-2 rounded-[3px] border border-orange-400/60 bg-orange-50 px-3 py-1.5 text-[11px] text-orange-900 dark:bg-orange-950/30 dark:text-orange-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span>
@@ -626,6 +720,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
             search={search}
             category={category}
             density={density}
+            airedByAiring={airedByAiring}
             onOpenAiring={setOpenAiringId}
             onNewSpecial={(date) => openNewException({ date, type: 'special' })}
             onNewProgram={() => setModal({ kind: 'program' })}
@@ -642,6 +737,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
             category={category}
             todayIso={todayIso}
             nowMin={nowMin}
+            airedByAiring={airedByAiring}
             onOpenAiring={setOpenAiringId}
             onNewProgram={() => setModal({ kind: 'program' })}
             onClearFilters={clearFilters}
@@ -662,6 +758,25 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
             onNewProgram={() => setModal({ kind: 'program' })}
             onNewRule={(presetProgramId) => setModal({ kind: 'rule', presetProgramId })}
             onEditRule={(ruleId) => setModal({ kind: 'rule', ruleId })}
+            onClearFilters={clearFilters}
+          />
+        </div>
+      )}
+
+      {view === 'historial' && (
+        <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${CAL_PANEL_CLS}`}>
+          <CalendarHistoryView
+            entries={history}
+            total={historyTotal}
+            truncated={historyTruncated}
+            loading={historyLoading}
+            error={historyError}
+            ym={ym}
+            search={search}
+            category={category}
+            airings={monthData.airings}
+            onOpenAiring={setOpenAiringId}
+            onRefresh={() => setHistoryNonce((n) => n + 1)}
             onClearFilters={clearFilters}
           />
         </div>
@@ -700,6 +815,7 @@ export function CalendarSection({ state, onSaveCalendar, busy }: CalendarSection
           calendar={cal}
           airing={airing}
           dayAirings={dayAirings}
+          aired={airedByAiring.get(airing.id) ?? null}
           busy={busy}
           onClose={closeDrawer}
           onApplyEpisode={(episodeId) => applyEpisode(airing, episodeId)}

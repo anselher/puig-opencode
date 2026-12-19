@@ -30,6 +30,7 @@ import {
   ingestRemoteMediaAsset,
   getLibraryHealth,
   importServerVodLibrary,
+  listAsRunHistory,
   listServerLocalMediaFiles,
   listServerVodLibrary,
   logAiredLoopItem,
@@ -1316,6 +1317,18 @@ async function startServer(): Promise<void> {
   app.post('/api/calendar', (req, res) => {
     try {
       res.json(saveCalendar(req.body?.calendar ?? req.body));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Historial de reproducción (as-run) por rango de fechas del canal.
+  app.get('/api/asrun/history', (req, res) => {
+    try {
+      const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+      const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      res.json(listAsRunHistory({ from, to, limit }));
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

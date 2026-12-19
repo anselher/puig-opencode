@@ -454,6 +454,35 @@ export interface LastDeliveryState {
   asRunLog: AsRunRecord[];
 }
 
+/** Fila del historial de emisión (as-run) ya normalizada a la fecha/hora del canal. */
+export interface AsRunHistoryEntry {
+  id: string;
+  /** Fecha ISO (YYYY-MM-DD) en la zona horaria del canal. */
+  date: string;
+  /** Hora de inicio en el canal (HH:MM:SS). */
+  clock: string;
+  secOfDay: number;
+  timestamp: string;
+  eventType: AsRunRecord['eventType'];
+  title: string;
+  programTitle: string;
+  programId: string | null;
+  assetId: string | null;
+  assetTitle: string | null;
+  durationSec: number;
+  status: AsRunRecord['status'];
+  podId: string | null;
+  scteEventId: string | null;
+}
+
+export interface AsRunHistoryResult {
+  from: string | null;
+  to: string | null;
+  total: number;
+  truncated: boolean;
+  entries: AsRunHistoryEntry[];
+}
+
 export interface GridSlot {
   id: string;
   startTime: string; // HH:MM
@@ -924,6 +953,8 @@ export interface LabWorkspaceState {
   gridsByDate: Record<string, GridSlot[]>;
   /** Calendario de programación (programas con episodios, reglas y excepciones). */
   calendar: CalendarStore;
+  /** Catálogo único de categorías (calendario + videoteca + programas). */
+  categories: string[];
   gridIssues: GridValidationIssue[];
   schedule: CompiledSchedule;
   loop: LoopConfig;
