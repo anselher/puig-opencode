@@ -23,6 +23,7 @@ import type {
   CalendarProgram,
   CalendarRule,
   CalendarStore,
+  ChannelBugPosition,
   AssetReferenceGroupItem,
   AssetReferences,
   BackupEntry,
@@ -48,6 +49,7 @@ import type {
   MetadataConfig,
   OnAirAdSpot,
   OnAirBreak,
+  OnAirChannelBug,
   OnAirProgram,
   OnAirState,
   PlayoutQueueItem,
@@ -146,6 +148,7 @@ export const GRID_BACKUPS_DIR = path.resolve(LAB_DIR, 'grid-backups');
 export const AD_META_BACKUPS_DIR = path.resolve(LAB_AD_DIR, 'meta-backups');
 export const CHECKPOINTS_DIR = path.resolve(LAB_DIR, 'checkpoints');
 export const LAB_GRIDS_DIR = path.resolve(LAB_DIR, 'grids');
+export const LAB_BRANDING_DIR = path.resolve(LAB_DIR, 'branding');
 export const VOD_LAB_DIR = path.resolve(WORKSPACE_ROOT, 'vod-lab');
 export const MEDIA_UPLOADS_DIR = path.resolve(WORKSPACE_ROOT, 'media-uploads');
 // Videoteca HLS externa que ya vive en este servidor (solo se enlaza, no se copia).
@@ -1803,6 +1806,9 @@ function seedInitialLab(): void {
     adOverlayShowList: false,
     loopOverlayShowBadge: true,
     continuityMode: 'feed',
+    channelBugEnabled: false,
+    channelBugPosition: 'top-right',
+    channelBugSizePct: 10,
     adBreakFadeDefaultMs: 0,
     enforceFiveMinBoundaries: true,
     overflowPolicy: 'trim',
@@ -2107,6 +2113,123 @@ export function normalizeAdBreakFadeDefaultMs(value: unknown): number {
   return Math.min(1000, Math.max(200, n));
 }
 
+const CHANNEL_BUG_LOGO_EXTS = ['.png', '.webp', '.jpg', '.jpeg'] as const;
+const CHANNEL_BUG_POSITIONS: ChannelBugPosition[] = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'middle-left',
+  'middle-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+];
+
+export function normalizeChannelBugPosition(value: unknown): ChannelBugPosition {
+  return CHANNEL_BUG_POSITIONS.includes(value as ChannelBugPosition)
+    ? (value as ChannelBugPosition)
+    : 'top-right';
+}
+
+export function normalizeChannelBugSizePct(value: unknown): number {
+  if (value === undefined || value === null || value === '') return 10;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 10;
+  return Math.max(4, Math.min(20, Math.round(n)));
+}
+
+/**
+ * Busca el logo de la mosca en `lab/branding/channel-bug.(png|webp|jpg|jpeg)`.
+ * Devuelve la ruta y la extensión del primero que exista con tamaño > 0.
+ */
+export function resolveChannelBugLogo(): { fullPath: string; ext: string } | null {
+  for (const ext of CHANNEL_BUG_LOGO_EXTS) {
+    try {
+      const fullPath = resolveConfinedPath(LAB_BRANDING_DIR, `channel-bug${ext}`);
+      if (!fs.existsSync(fullPath)) continue;
+      const st = fs.statSync(fullPath);
+      if (st.isFile() && st.size > 0) return { fullPath, ext };
+    } catch {
+      // probar la siguiente extensión
+    }
+  }
+  return null;
+}
+
+function buildOnAirChannelBug(metadataConfig: MetadataConfig): OnAirChannelBug {
+  const logo = resolveChannelBugLogo();
+  let version = '';
+  if (logo) {
+    try {
+      version = String(Math.round(fs.statSync(logo.fullPath).mtimeMs));
+    } catch {
+      version = '';
+    }
+  }
+  return {
+    enabled: metadataConfig.channelBugEnabled === true,
+    imageUrl: logo ? `/api/branding/bug${version ? `?v=${version}` : ''}` : null,
+    position: normalizeChannelBugPosition(metadataConfig.channelBugPosition),
+    sizePct: normalizeChannelBugSizePct(metadataConfig.channelBugSizePct),
+  };
+}
+
+/**
+ * Guarda (o reemplaza) el logo de la mosca del canal y actualiza la marca de
+ * versión en metadata-config.json. Devuelve `updatedAt` para la vista previa.
+ */
+export function saveChannelBugLogo(
+  data: Buffer,
+  ext: string
+): { ok: true; updatedAt: string } {
+  const cleanExt = ext.toLowerCase() === '.jpeg' ? '.jpg' : ext.toLowerCase();
+  if (!['.png', '.webp', '.jpg'].includes(cleanExt)) {
+    throw new Error('Formato de logo no soportado. Usa PNG, JPG o WebP.');
+  }
+  if (!data || data.length === 0) throw new Error('El archivo de logo está vacío.');
+  if (data.length > 2 * 1024 * 1024) throw new Error('El logo supera el máximo de 2 MB.');
+  ensureDir(LAB_BRANDING_DIR);
+  for (const oldExt of CHANNEL_BUG_LOGO_EXTS) {
+    try {
+      const oldPath = resolveConfinedPath(LAB_BRANDING_DIR, `channel-bug${oldExt}`);
+      if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+    } catch {
+      // ignore
+    }
+  }
+  const target = resolveConfinedPath(LAB_BRANDING_DIR, `channel-bug${cleanExt}`);
+  fs.writeFileSync(target, data);
+  const updatedAt = new Date().toISOString();
+  const state = getCachedWorkspaceState();
+  writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), {
+    ...state.metadataConfig,
+    channelBugUpdatedAt: updatedAt,
+  });
+  // Relee el estado para que el siguiente workspace/onair vea la versión nueva.
+  getWorkspaceState({ skipManifestPreview: true });
+  return { ok: true, updatedAt };
+}
+
+/** Elimina el logo de la mosca y limpia la marca de versión. */
+export function deleteChannelBugLogo(): { ok: true; updatedAt: string } {
+  for (const ext of CHANNEL_BUG_LOGO_EXTS) {
+    try {
+      const fullPath = resolveConfinedPath(LAB_BRANDING_DIR, `channel-bug${ext}`);
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    } catch {
+      // ignore
+    }
+  }
+  const updatedAt = new Date().toISOString();
+  const state = getCachedWorkspaceState();
+  writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), {
+    ...state.metadataConfig,
+    channelBugUpdatedAt: undefined,
+  });
+  getWorkspaceState({ skipManifestPreview: true });
+  return { ok: true, updatedAt };
+}
+
 export function onAirStateAt(
   state: LabWorkspaceState,
   nowMs: number = Date.now(),
@@ -2158,6 +2281,7 @@ export function onAirStateAt(
       adOverlayShowList: state.metadataConfig.adOverlayShowList === true,
       loopOverlayShowBadge: state.metadataConfig.loopOverlayShowBadge !== false,
       continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
+      channelBug: buildOnAirChannelBug(state.metadataConfig),
       continuity: null,
       transitions: [],
       updatedAt: new Date(nowMs).toISOString(),
@@ -2359,6 +2483,7 @@ export function onAirStateAt(
     adOverlayShowList: state.metadataConfig.adOverlayShowList === true,
     loopOverlayShowBadge: state.metadataConfig.loopOverlayShowBadge !== false,
     continuityMode: normalizeContinuityMode(state.metadataConfig.continuityMode),
+    channelBug: buildOnAirChannelBug(state.metadataConfig),
     continuity,
     // Ventana amplia: el player puede ir varios segundos detrás del reloj del
     // servidor, y necesita tanto el dip que acaba de pasar como los próximos.
@@ -2763,6 +2888,10 @@ export function getWorkspaceState(options?: {
     adOverlayShowList: rawMetadataConfig.adOverlayShowList === true,
     loopOverlayShowBadge: rawMetadataConfig.loopOverlayShowBadge !== false,
     continuityMode: normalizeContinuityMode(rawMetadataConfig.continuityMode),
+    channelBugEnabled: rawMetadataConfig.channelBugEnabled === true,
+    channelBugPosition: normalizeChannelBugPosition(rawMetadataConfig.channelBugPosition),
+    channelBugSizePct: normalizeChannelBugSizePct(rawMetadataConfig.channelBugSizePct),
+    channelBugUpdatedAt: rawMetadataConfig.channelBugUpdatedAt,
     adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(rawMetadataConfig.adBreakFadeDefaultMs),
     hlsSegmentDurationSec: rawMetadataConfig.hlsSegmentDurationSec || 4,
     hlsWindowSegments: rawMetadataConfig.hlsWindowSegments || 10,
@@ -7674,6 +7803,17 @@ export function saveEngineSettings(payload: {
       continuityMode: normalizeContinuityMode(
         payload.metadataConfig.continuityMode ?? state.metadataConfig.continuityMode
       ),
+      channelBugEnabled:
+        (payload.metadataConfig.channelBugEnabled ??
+          state.metadataConfig.channelBugEnabled) === true,
+      channelBugPosition: normalizeChannelBugPosition(
+        payload.metadataConfig.channelBugPosition ?? state.metadataConfig.channelBugPosition
+      ),
+      channelBugSizePct: normalizeChannelBugSizePct(
+        payload.metadataConfig.channelBugSizePct ?? state.metadataConfig.channelBugSizePct
+      ),
+      channelBugUpdatedAt:
+        payload.metadataConfig.channelBugUpdatedAt ?? state.metadataConfig.channelBugUpdatedAt,
       adBreakFadeDefaultMs: normalizeAdBreakFadeDefaultMs(
         payload.metadataConfig.adBreakFadeDefaultMs ?? state.metadataConfig.adBreakFadeDefaultMs
       ),

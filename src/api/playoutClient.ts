@@ -177,6 +177,20 @@ export const playoutApi = {
     );
   },
 
+  uploadChannelBugLogo(file: File): Promise<{ ok: true; updatedAt: string }> {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    return fetch('/api/branding/bug', { method: 'POST', body: fd }).then((r) =>
+      handleJson<{ ok: true; updatedAt: string }>(r)
+    );
+  },
+
+  deleteChannelBugLogo(): Promise<{ ok: true; updatedAt: string }> {
+    return fetch('/api/branding/bug', { method: 'DELETE' }).then((r) =>
+      handleJson<{ ok: true; updatedAt: string }>(r)
+    );
+  },
+
   uploadPlantaHls(files: File[]): Promise<{ slug: string; segmentCount: number }> {
     const fd = new FormData();
     for (const f of files) fd.append('files', f, f.name);

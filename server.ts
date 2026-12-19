@@ -42,13 +42,16 @@ import {
   purgeMediaAsset,
   readRawLabFile,
   recompileAndSaveSchedule,
+  deleteChannelBugLogo,
   deleteProgramContainer,
   relinkMediaAsset,
   renameAndUpdateAssetWithoutBreakingLinks,
   renameProject,
+  resolveChannelBugLogo,
   resolveConfinedPath,
   restoreBackupOrCheckpoint,
   restoreMediaAsset,
+  saveChannelBugLogo,
   saveAdAvail,
   saveAdCampaignsAndTriggers,
   saveAdConnectorConfig,
@@ -190,8 +193,12 @@ const PUBLIC_API_PATHS = new Set([
   '/api/ads/media',
   '/api/ads/vast',
 ]);
-function isPublicApiPath(pathname: string): boolean {
-  return PUBLIC_API_PATHS.has(pathname) || pathname.startsWith('/api/hls/');
+// Rutas públicas solo en lectura (el logo de la mosca lo sube/borra el admin con cookie).
+const PUBLIC_GET_API_PATHS = new Set(['/api/branding/bug']);
+function isPublicApiPath(pathname: string, method: string): boolean {
+  if (PUBLIC_API_PATHS.has(pathname)) return true;
+  if ((method === 'GET' || method === 'HEAD') && PUBLIC_GET_API_PATHS.has(pathname)) return true;
+  return pathname.startsWith('/api/hls/');
 }
 
 // Hosts desde los que el player puede pedir media publicitaria. Por defecto la
@@ -309,7 +316,7 @@ async function startServer(): Promise<void> {
     }
     next();
   };
-  app.use(['/api/onair', '/api/epg', '/api/ads/media', '/api/ads/vast'], corsForPublicJson);
+  app.use(['/api/onair', '/api/epg', '/api/branding/bug', '/api/ads/media', '/api/ads/vast'], corsForPublicJson);
 
   // Todo /api salvo el player y las rutas públicas exige cookie de admin.
   app.use('/api', (req, res, next) => {
@@ -318,7 +325,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const pathname = (req.originalUrl || req.url).split('?')[0];
-    if (isPublicApiPath(pathname) || isAdminAuthenticated(req)) {
+    if (isPublicApiPath(pathname, req.method) || isAdminAuthenticated(req)) {
       next();
       return;
     }
@@ -1356,6 +1363,88 @@ async function startServer(): Promise<void> {
   app.post('/api/engine/settings', (req, res) => {
     try {
       res.json(saveEngineSettings(req.body ?? {}));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // === Mosca / bug del canal (overlay del player) ===
+  // El logo vive en lab/branding/channel-bug.(png|jpg|webp) y se sirve por una
+  // ruta pública con CORS, porque el player la carga sin cookie de admin.
+  function detectChannelBugExt(buf: Buffer): '.png' | '.jpg' | '.webp' | null {
+    if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return '.png';
+    }
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
+    if (
+      buf.length >= 12 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP'
+    ) {
+      return '.webp';
+    }
+    return null;
+  }
+  const channelBugUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 2 * 1024 * 1024, files: 1 },
+  });
+
+  app.get('/api/branding/bug', (req, res) => {
+    const logo = resolveChannelBugLogo();
+    if (!logo) {
+      res.status(404).json({ error: 'Sin logo de canal cargado.' });
+      return;
+    }
+    try {
+      const st = fs.statSync(logo.fullPath);
+      const mime =
+        logo.ext === '.png' ? 'image/png' : logo.ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Length', String(st.size));
+      // La URL del player lleva ?v=<mtime>: cuando cambia el logo cambia la URL.
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      fs.createReadStream(logo.fullPath).pipe(res);
+    } catch {
+      res.status(404).json({ error: 'Sin logo de canal cargado.' });
+    }
+  });
+
+  app.post('/api/branding/bug', (req, res) => {
+    channelBugUpload.single('file')(req, res, (err) => {
+      if (err) {
+        const msg =
+          (err as { code?: string }).code === 'LIMIT_FILE_SIZE'
+            ? 'El logo supera el máximo de 2 MB.'
+            : (err as Error).message || 'No se pudo subir el logo.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+      const file = req.file;
+      if (!file || !file.buffer?.length) {
+        res.status(400).json({ error: 'Falta el archivo de logo.' });
+        return;
+      }
+      const ext = detectChannelBugExt(file.buffer);
+      if (!ext) {
+        res.status(400).json({ error: 'El archivo no es una imagen PNG, JPG o WebP válida.' });
+        return;
+      }
+      try {
+        res.json(saveChannelBugLogo(file.buffer, ext));
+      } catch (saveErr) {
+        res.status(400).json({ error: (saveErr as Error).message });
+      }
+    });
+  });
+
+  app.delete('/api/branding/bug', (_req, res) => {
+    try {
+      res.json(deleteChannelBugLogo());
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

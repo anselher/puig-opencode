@@ -2,7 +2,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { flushSync } from 'react-dom';
 import Hls from 'hls.js';
 import { Maximize2, Play, Radio, RefreshCw, Square, Volume2, VolumeX } from 'lucide-react';
-import type { EpgJson, EpgJsonEntry, OnAirAdSpot, OnAirState, OnAirTransition } from '../types/playout';
+import type {
+  ChannelBugPosition,
+  EpgJson,
+  EpgJsonEntry,
+  OnAirAdSpot,
+  OnAirState,
+  OnAirTransition,
+} from '../types/playout';
 import { fetchEpg, fetchOnAir, playerConfig } from './api';
 import { AdOverlay } from './AdOverlay';
 import { TvStatic } from '../components/TvStatic';
@@ -37,6 +44,24 @@ function isoToMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
+}
+
+const CHANNEL_BUG_POSITION_CLASS: Record<ChannelBugPosition, string> = {
+  'top-left': 'left-3 top-3',
+  'top-center': 'left-1/2 top-3 -translate-x-1/2',
+  'top-right': 'right-3 top-3',
+  'middle-left': 'left-3 top-1/2 -translate-y-1/2',
+  'middle-right': 'right-3 top-1/2 -translate-y-1/2',
+  'bottom-left': 'left-3 bottom-3',
+  'bottom-center': 'left-1/2 bottom-3 -translate-x-1/2',
+  'bottom-right': 'right-3 bottom-3',
+};
+
+function resolveApiAssetUrl(url: string | null | undefined): string | null {
+  const raw = String(url ?? '').trim();
+  if (!raw) return null;
+  if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('data:')) return raw;
+  return `${playerConfig.API}${raw.startsWith('/') ? '' : '/'}${raw}`;
 }
 
 export function PlayerApp() {
@@ -680,6 +705,21 @@ export function PlayerApp() {
 
   const isOnline = onAir !== null;
 
+  // Mosca del canal: overlay del player, solo durante la programación lineal
+  // (fuera de tandas, contingencia, tarjeta de continuidad y señal detenida).
+  const channelBug = onAir?.channelBug ?? null;
+  const channelBugSrc = resolveApiAssetUrl(channelBug?.imageUrl);
+  const showChannelBug = Boolean(
+    channelBug?.enabled &&
+      channelBugSrc &&
+      onAir?.mode === 'linear' &&
+      !breakActive &&
+      !adPlaying &&
+      !stopped &&
+      !showContinuityCard &&
+      !onAir?.continuity?.active
+  );
+
   return (
     <div
       className="min-h-dvh bg-[#070B11] text-slate-100"
@@ -755,6 +795,20 @@ export function PlayerApp() {
                 showList={onAir?.adOverlayShowList === true}
                 programVolume={volume}
                 programMuted={muted}
+              />
+            )}
+
+            {showChannelBug && channelBug && channelBugSrc && (
+              <img
+                src={channelBugSrc}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                data-channel-bug={channelBug.position}
+                className={`pointer-events-none absolute z-[22] h-auto max-w-[45%] select-none object-contain drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)] ${
+                  CHANNEL_BUG_POSITION_CLASS[channelBug.position] ?? CHANNEL_BUG_POSITION_CLASS['top-right']
+                }`}
+                style={{ width: `${channelBug.sizePct}%` }}
               />
             )}
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -10,8 +10,11 @@ import {
   History,
   RotateCcw,
   Sliders,
+  Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
+  ChannelBugPosition,
   ContentRating,
   EpgConfig,
   ExternalAdConnectorConfig,
@@ -93,6 +96,64 @@ const AD_PLAYER_DEFAULTS: Pick<
   adBreakFadeDefaultMs: 0,
 };
 
+/** Mapa 3×3 de la mosca: las 4 esquinas y los 4 bordes intermedios. */
+const CHANNEL_BUG_GRID: Array<ChannelBugPosition | null> = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'middle-left',
+  null,
+  'middle-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+];
+const CHANNEL_BUG_POSITION_LABEL: Record<ChannelBugPosition, string> = {
+  'top-left': 'Superior izquierda',
+  'top-center': 'Superior centro',
+  'top-right': 'Superior derecha',
+  'middle-left': 'Centro izquierda',
+  'middle-right': 'Centro derecha',
+  'bottom-left': 'Inferior izquierda',
+  'bottom-center': 'Inferior centro',
+  'bottom-right': 'Inferior derecha',
+};
+const CHANNEL_BUG_POSITION_SHORT: Record<ChannelBugPosition, string> = {
+  'top-left': 'Sup. izq.',
+  'top-center': 'Sup. centro',
+  'top-right': 'Sup. der.',
+  'middle-left': 'Centro izq.',
+  'middle-right': 'Centro der.',
+  'bottom-left': 'Inf. izq.',
+  'bottom-center': 'Inf. centro',
+  'bottom-right': 'Inf. der.',
+};
+const CHANNEL_BUG_POSITION_ARROW: Record<ChannelBugPosition, string> = {
+  'top-left': '↖',
+  'top-center': '↑',
+  'top-right': '↗',
+  'middle-left': '←',
+  'middle-right': '→',
+  'bottom-left': '↙',
+  'bottom-center': '↓',
+  'bottom-right': '↘',
+};
+const CHANNEL_BUG_PREVIEW_CLASS: Record<ChannelBugPosition, string> = {
+  'top-left': 'left-[3%] top-[6%]',
+  'top-center': 'left-1/2 top-[6%] -translate-x-1/2',
+  'top-right': 'right-[3%] top-[6%]',
+  'middle-left': 'left-[3%] top-1/2 -translate-y-1/2',
+  'middle-right': 'right-[3%] top-1/2 -translate-y-1/2',
+  'bottom-left': 'bottom-[8%] left-[3%]',
+  'bottom-center': 'bottom-[8%] left-1/2 -translate-x-1/2',
+  'bottom-right': 'bottom-[8%] right-[3%]',
+};
+const CHANNEL_BUG_SIZE_PRESETS: Array<{ pct: number; label: string }> = [
+  { pct: 6, label: 'Pequeña · 6%' },
+  { pct: 10, label: 'Mediana · 10%' },
+  { pct: 14, label: 'Grande · 14%' },
+];
+
 export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = ({
   state,
   subTab,
@@ -110,11 +171,65 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
   // operador cambia un interruptor y aún no guardó, se conserva su cambio.
   const [draftMeta, setDraftMeta] = useServerDraft<MetadataConfig>(state.metadataConfig);
   const [draftEpg, setDraftEpg] = useServerDraft<EpgConfig>(state.epgConfig);
-  const [configGroup, setConfigGroup] = useState<'adengine' | 'project' | 'clock' | 'grid' | 'meta' | 'scte' | 'slate' | 'backups'>('adengine');
+  const [configGroup, setConfigGroup] = useState<'adengine' | 'project' | 'branding' | 'clock' | 'grid' | 'meta' | 'scte' | 'slate' | 'backups'>('adengine');
   const [draftConnector, setDraftConnector] = useServerDraft<ExternalAdConnectorConfig>(state.adConnector);
   const [clockTick, setClockTick] = useState<Date>(() => new Date());
   const [liveServerClock, setLiveServerClock] = useState<ServerClockInfo | null>(state.serverInfo ?? null);
   const [clockLoading, setClockLoading] = useState(false);
+
+  // Mosca del canal: logo en lab/branding + vista previa local del encuadre.
+  const [bugVersion, setBugVersion] = useState<string | undefined>(state.metadataConfig.channelBugUpdatedAt);
+  const [bugUploading, setBugUploading] = useState(false);
+  const [bugError, setBugError] = useState<string | null>(null);
+  const [bugInfo, setBugInfo] = useState<string | null>(null);
+  const [bugLogoBroken, setBugLogoBroken] = useState(false);
+  const bugFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setBugVersion(state.metadataConfig.channelBugUpdatedAt);
+    setBugLogoBroken(false);
+  }, [state.metadataConfig.channelBugUpdatedAt]);
+
+  const handleBugFile = async (file: File | null) => {
+    if (!file) return;
+    setBugError(null);
+    setBugInfo(null);
+    if (file.size > 2 * 1024 * 1024) {
+      setBugError('El logo supera el máximo de 2 MB.');
+      return;
+    }
+    setBugUploading(true);
+    try {
+      const res = await playoutApi.uploadChannelBugLogo(file);
+      setBugVersion(res.updatedAt);
+      setBugLogoBroken(false);
+      setDraftMeta((m) => ({ ...m, channelBugEnabled: true }));
+      setBugInfo('Logo cargado. Pulsa «Guardar ajustes del player» para publicarlo en el player.');
+    } catch (err) {
+      setBugError((err as Error).message);
+    } finally {
+      setBugUploading(false);
+      if (bugFileInputRef.current) bugFileInputRef.current.value = '';
+    }
+  };
+
+  const handleBugDelete = async () => {
+    setBugError(null);
+    setBugInfo(null);
+    setBugUploading(true);
+    try {
+      await playoutApi.deleteChannelBugLogo();
+      setBugVersion(undefined);
+      setBugLogoBroken(false);
+      setBugInfo('Logo eliminado. La mosca no se mostrará en el player.');
+    } catch (err) {
+      setBugError((err as Error).message);
+    } finally {
+      setBugUploading(false);
+    }
+  };
+
+  const hasBugLogo = Boolean(bugVersion) && !bugLogoBroken;
 
   useEffect(() => {
     const t = window.setInterval(() => setClockTick(new Date()), 1000);
@@ -281,6 +396,7 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                 [
                   ['adengine', 'Motor de Publicidad'],
                   ['project', 'Identidad del Proyecto y Canal'],
+                  ['branding', 'Mosca / Bug del Canal (player)'],
                   ['clock', 'Zona Horaria Maestra y Reloj del Servidor'],
                   ['grid', 'Parrilla y Fronteras :00 / :05'],
                   ['meta', 'Metadatos, Ratings y EPG'],
@@ -921,6 +1037,226 @@ export const SystemAndBackupsSection: React.FC<SystemAndBackupsSectionProps> = (
                       className="w-full rounded border border-slate-400 dark:border-[#3A4354] bg-slate-50 dark:bg-[#1B212C] px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
                     />
                   </div>
+                </div>
+              </div>
+
+              {/* Mosca / Bug del Canal (overlay en el player) */}
+              <div
+                id="cfg-section-branding"
+                className="rounded border border-slate-300 dark:border-[#333C4D] bg-white dark:bg-[#131820] p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-[#2B3342] pb-2">
+                  <div>
+                    <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900 dark:text-white">
+                      <Upload className="h-4 w-4 text-[#2F6FED]" />
+                      Mosca / Bug del Canal (player)
+                    </h3>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      Logo sobre el player durante la programación lineal. Se oculta en tandas
+                      publicitarias, contingencia, tarjetas de continuidad y pantallas sin señal. Es un
+                      overlay del player: no se incrusta en el HLS ni toca el aire.
+                    </p>
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={draftMeta.channelBugEnabled === true}
+                      onChange={(e) =>
+                        setDraftMeta((m) => ({ ...m, channelBugEnabled: e.target.checked }))
+                      }
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                    Mostrar mosca en el player
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_200px]">
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-slate-700 dark:text-slate-300">Logo</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          ref={bugFileInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={(e) => void handleBugFile(e.target.files?.[0] ?? null)}
+                        />
+                        <button
+                          type="button"
+                          disabled={busy || bugUploading}
+                          onClick={() => bugFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 rounded border border-slate-400 dark:border-[#3A4354] bg-slate-50 dark:bg-[#1B212C] px-3 py-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#242D3C] disabled:opacity-50"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          {bugUploading ? 'Procesando…' : hasBugLogo ? 'Cambiar logo' : 'Subir logo'}
+                        </button>
+                        {hasBugLogo && (
+                          <button
+                            type="button"
+                            disabled={busy || bugUploading}
+                            onClick={() => void handleBugDelete()}
+                            className="inline-flex items-center gap-1.5 rounded border border-red-400/60 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 px-3 py-1.5 text-[11px] font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Quitar logo
+                          </button>
+                        )}
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                          PNG con fondo transparente recomendado (JPG/WebP también; máx. 2 MB).
+                        </span>
+                      </div>
+                      {bugError && (
+                        <p className="text-[11px] font-medium text-red-600 dark:text-red-400">{bugError}</p>
+                      )}
+                      {bugInfo && (
+                        <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          {bugInfo}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-slate-700 dark:text-slate-300">
+                        Posición en el player{' '}
+                        <span className="font-normal text-slate-500 dark:text-slate-400">
+                          (4 esquinas + 4 intermedios)
+                        </span>
+                      </div>
+                      <div className="grid w-[198px] grid-cols-3 gap-1">
+                        {CHANNEL_BUG_GRID.map((pos, idx) => {
+                          if (!pos) {
+                            return (
+                              <div
+                                key={`center-${idx}`}
+                                className="flex h-12 items-center justify-center rounded border border-dashed border-slate-300 text-[8px] font-bold uppercase tracking-widest text-slate-400 dark:border-[#2B3342] dark:text-slate-600"
+                              >
+                                Player
+                              </div>
+                            );
+                          }
+                          const active = (draftMeta.channelBugPosition ?? 'top-right') === pos;
+                          return (
+                            <button
+                              key={pos}
+                              type="button"
+                              title={CHANNEL_BUG_POSITION_LABEL[pos]}
+                              aria-label={CHANNEL_BUG_POSITION_LABEL[pos]}
+                              aria-pressed={active}
+                              onClick={() => setDraftMeta((m) => ({ ...m, channelBugPosition: pos }))}
+                              className={`flex h-12 flex-col items-center justify-center rounded border leading-none transition-colors ${
+                                active
+                                  ? 'border-[#2F6FED] bg-[#2F6FED] text-white'
+                                  : 'border-slate-300 dark:border-[#3A4354] bg-white dark:bg-[#1B212C] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#242D3C]'
+                              }`}
+                            >
+                              <span aria-hidden="true" className="text-sm">
+                                {CHANNEL_BUG_POSITION_ARROW[pos]}
+                              </span>
+                              <span className="mt-1 text-[7.5px] font-semibold uppercase leading-none opacity-85">
+                                {CHANNEL_BUG_POSITION_SHORT[pos]}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Seleccionada:{' '}
+                        <strong className="text-slate-700 dark:text-slate-200">
+                          {CHANNEL_BUG_POSITION_LABEL[draftMeta.channelBugPosition ?? 'top-right']}
+                        </strong>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-slate-700 dark:text-slate-300">Tamaño</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {CHANNEL_BUG_SIZE_PRESETS.map((p) => {
+                          const current = draftMeta.channelBugSizePct ?? 10;
+                          const active = current === p.pct;
+                          return (
+                            <button
+                              key={p.pct}
+                              type="button"
+                              onClick={() =>
+                                setDraftMeta((m) => ({ ...m, channelBugSizePct: p.pct }))
+                              }
+                              className={`rounded border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? 'border-amber-500 bg-amber-50 text-amber-950 dark:bg-amber-950/40 dark:text-amber-200'
+                                  : 'border-slate-300 dark:border-[#3A4354] bg-white dark:bg-[#1B212C] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#242D3C]'
+                              }`}
+                            >
+                              {p.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                        <input
+                          type="range"
+                          min={4}
+                          max={20}
+                          step={1}
+                          value={draftMeta.channelBugSizePct ?? 10}
+                          onChange={(e) =>
+                            setDraftMeta((m) => ({
+                              ...m,
+                              channelBugSizePct: Number(e.target.value),
+                            }))
+                          }
+                          className="h-1 w-36 accent-amber-500"
+                          aria-label="Ancho de la mosca en porcentaje del player"
+                        />
+                        <span className="font-mono">{draftMeta.channelBugSizePct ?? 10}% del ancho</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-slate-700 dark:text-slate-300">Vista previa</div>
+                    <div className="relative aspect-video w-full overflow-hidden rounded border border-slate-300 bg-[radial-gradient(circle_at_30%_25%,#334155,#0b111a_72%)] dark:border-[#333C4D]">
+                      <span className="pointer-events-none absolute left-2 top-1.5 rounded bg-black/45 px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wider text-white/65">
+                        Programación
+                      </span>
+                      <div className="pointer-events-none absolute inset-x-3 bottom-2 h-1.5 rounded-full bg-white/15" />
+                      {hasBugLogo ? (
+                        <img
+                          key={`${bugVersion}`}
+                          src={`/api/branding/bug?v=${encodeURIComponent(bugVersion ?? '')}`}
+                          alt="Vista previa de la mosca"
+                          onError={() => setBugLogoBroken(true)}
+                          className={`pointer-events-none absolute object-contain drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)] transition-opacity ${
+                            draftMeta.channelBugEnabled ? 'opacity-100' : 'opacity-35'
+                          } ${CHANNEL_BUG_PREVIEW_CLASS[draftMeta.channelBugPosition ?? 'top-right']}`}
+                          style={{ width: `${draftMeta.channelBugSizePct ?? 10}%` }}
+                        />
+                      ) : (
+                        <div className="absolute inset-0 flex items-center justify-center px-2 text-center text-[10px] text-slate-400">
+                          Sin logo cargado
+                        </div>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                      La miniatura muestra posición y tamaño. En el player real aparece solo cuando
+                      hay programación al aire.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 dark:border-[#2B3342] pt-2">
+                  <button
+                    type="button"
+                    disabled={busy || !draftMeta.channelName.trim()}
+                    onClick={() => onSaveSettings({ metadataConfig: draftMeta })}
+                    className="rounded bg-[#2F6FED] px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    Guardar ajustes del player
+                  </button>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    El logo se sube al momento; este botón guarda si está activa, la posición y el
+                    tamaño.
+                  </span>
                 </div>
               </div>
 

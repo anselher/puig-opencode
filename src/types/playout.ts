@@ -788,7 +788,29 @@ export interface OnAirState {
   loopOverlayShowBadge?: boolean;
   /** Qué se muestra en un nodo de continuidad: feed, tarjeta de marca o cuenta atrás. */
   continuityMode?: ContinuityMode;
+  /** Mosca del canal (overlay del player). No se dibuja en tandas ni contingencia. */
+  channelBug?: OnAirChannelBug | null;
   updatedAt: string;
+}
+
+/** Posiciones posibles de la mosca: 4 esquinas + 4 bordes intermedios. */
+export type ChannelBugPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'middle-left'
+  | 'middle-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+
+/** Mosca del canal tal como la consume el player. */
+export interface OnAirChannelBug {
+  enabled: boolean;
+  /** URL relativa al API del player, con versión; null si no hay logo cargado. */
+  imageUrl: string | null;
+  position: ChannelBugPosition;
+  sizePct: number;
 }
 
 export type AdClockMode = 'feed' | 'spot';
@@ -866,6 +888,14 @@ export interface MetadataConfig {
   loopOverlayShowBadge?: boolean;
   /** Qué mostrar en un nodo de continuidad sin tanda. */
   continuityMode?: ContinuityMode;
+  /** Mosca / bug del canal dibujada sobre el player durante la programación. */
+  channelBugEnabled?: boolean;
+  /** Esquina o borde intermedio donde se ancla la mosca (8 posiciones). */
+  channelBugPosition?: ChannelBugPosition;
+  /** Ancho de la mosca como % del ancho del player (4–20). */
+  channelBugSizePct?: number;
+  /** Marca de la última carga/borrado del logo (versión para la vista previa). */
+  channelBugUpdatedAt?: string;
   /** Fundido a negro sugerido para tandas nuevas, en ms. `0` = sin fundido. */
   adBreakFadeDefaultMs?: number;
   enforceFiveMinBoundaries: boolean;
