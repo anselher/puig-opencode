@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
+  CalendarDays,
   Check,
   Clapperboard,
   FileCode2,
@@ -25,6 +26,7 @@ import {
 import { playoutApi } from './api/playoutClient';
 import type {
   AdAvailTemplate,
+  CalendarStore,
   ContentRating,
   CueNode,
   EpgConfig,
@@ -46,6 +48,7 @@ import { detectSystemTimeZone, getChannelClockParts, isValidTimeZone } from './u
 import { CatalogSection } from './components/CatalogSection';
 import { ProgramsAndAdsSection } from './components/ProgramsAndAdsSection';
 import { GridAndAirSection } from './components/GridAndAirSection';
+import { CalendarSection } from './components/CalendarSection';
 import { SystemAndBackupsSection } from './components/SystemAndBackupsSection';
 import SlateEditorSection from './components/SlateEditorSection';
 import { StudioSection } from './studio/StudioSection';
@@ -59,6 +62,7 @@ type ScreenId =
   | 'programs'
   | 'campaigns'
   | 'grid'
+  | 'calendar'
   | 'monitor'
   | 'contingency'
   | 'engine'
@@ -83,6 +87,7 @@ const SCREEN_TITLES: Record<ScreenId, string> = {
   programs: 'ARMADOR DE PROGRAMAS Y SCTE-35',
   campaigns: 'CONECTOR AD-SERVER Y TRIGGERS SCTE-35',
   grid: 'PARRILLA HORARIA DIARIA (TV GRID)',
+  calendar: 'CALENDARIO DE PROGRAMACIÓN (MES / SEMANA / PROGRAMAS)',
   monitor: 'COLA DE PLAYOUT Y MONITOR HLS .M3U8',
   contingency: 'CONTINGENCIA, LOOP Y SLATE',
   engine: 'AJUSTES DEL ENGINE Y RELOJ MAESTRO',
@@ -509,6 +514,26 @@ export default function App() {
       'Compilación completa: schedule.json, live-now.json y .m3u8 actualizados.'
     );
 
+  /**
+   * Guarda el calendario completo. Devuelve true si el servidor lo aceptó, para
+   * que los formularios del calendario sepan si pueden cerrarse.
+   */
+  const handleSaveCalendar = async (calendar: CalendarStore): Promise<boolean> => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const updated = await playoutApi.saveCalendar(calendar);
+      setWorkspace(updated);
+      notify('Calendario guardado: parrilla diaria materializada y cola recompilada.');
+      return true;
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveContingency = async (payload: {
     loop?: LoopConfig;
     slateInfo?: SlateInfo;
@@ -598,6 +623,7 @@ export default function App() {
     {
       groupLabel: '3. Parrilla y Aire',
       items: [
+        { id: 'calendar', label: 'Calendario', icon: CalendarDays },
         { id: 'grid', label: 'Parrilla Horaria', icon: CalendarClock },
         { id: 'monitor', label: 'Monitor .m3u8 y Cola', icon: Tv },
         { id: 'contingency', label: 'Contingencia / Loop', icon: ShieldAlert },
@@ -621,6 +647,7 @@ export default function App() {
   const isCatalog = activeScreen === 'ingest' || activeScreen === 'library' || activeScreen === 'marker';
   const isPrograms = activeScreen === 'pods' || activeScreen === 'programs' || activeScreen === 'campaigns';
   const isAir = activeScreen === 'grid' || activeScreen === 'monitor' || activeScreen === 'contingency';
+  const isCalendar = activeScreen === 'calendar';
   const isSystem = activeScreen === 'engine' || activeScreen === 'backups' || activeScreen === 'inspector';
 
   return (
@@ -1041,6 +1068,14 @@ export default function App() {
                   onTestAdDecision={handleTestAdDecision}
                   onDownloadAdBundle={handleDownloadAdBundle}
                   onServeAdTest={handleServeAdTest}
+                  busy={busy}
+                />
+              )}
+
+              {isCalendar && (
+                <CalendarSection
+                  state={workspace}
+                  onSaveCalendar={handleSaveCalendar}
                   busy={busy}
                 />
               )}

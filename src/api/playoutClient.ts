@@ -5,6 +5,7 @@ import type {
   AdPod,
   AdPoolSyncStatus,
   AssetReferences,
+  CalendarStore,
   CueNode,
   EpgConfig,
   ExternalAdConnectorConfig,
@@ -665,6 +666,14 @@ export const playoutApi = {
 
   compileSchedule(): Promise<LabWorkspaceState> {
     return fetch('/api/compile', { method: 'POST' }).then((r) => handleJson<LabWorkspaceState>(r));
+  },
+
+  saveCalendar(calendar: CalendarStore): Promise<LabWorkspaceState> {
+    return fetch('/api/calendar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ calendar }),
+    }).then((r) => handleJson<LabWorkspaceState>(r));
   },
 
   saveContingency(payload: { loop?: LoopConfig; slateInfo?: SlateInfo }): Promise<LabWorkspaceState> {

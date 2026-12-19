@@ -50,6 +50,7 @@ import {
   saveAdCampaignsAndTriggers,
   saveAdConnectorConfig,
   saveAdPod,
+  saveCalendar,
   saveEngineSettings,
   saveGridSlots,
   saveLoopAndSlate,
@@ -1307,6 +1308,16 @@ async function startServer(): Promise<void> {
       res.json(recompileAndSaveSchedule());
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Calendario de programación: guarda programas con episodios, horarios
+  // semanales y excepciones; materializa la parrilla diaria y recompila.
+  app.post('/api/calendar', (req, res) => {
+    try {
+      res.json(saveCalendar(req.body?.calendar ?? req.body));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
     }
   });
 

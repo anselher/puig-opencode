@@ -69,6 +69,17 @@
   );
 }
 
+/* Emisión cancelada en el calendario: rayado diagonal suave */
+.cal-skipped {
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgba(148, 163, 184, 0.32) 0,
+    rgba(148, 163, 184, 0.32) 4px,
+    transparent 4px,
+    transparent 9px
+  );
+}
+
 html,
 body,
 #root {

@@ -466,6 +466,21 @@ export interface GridSlot {
   category: string;
   rating: ContentRating;
   notes?: string;
+  /** Vínculo con la emisión del calendario que originó este bloque. */
+  calendar?: GridSlotCalendarMeta;
+}
+
+/** Referencia de una emisión del calendario dentro de la parrilla diaria. */
+export interface GridSlotCalendarMeta {
+  /** Id del programa de calendario (no del ProgramContainer). */
+  programId: string;
+  episodeId: string | null;
+  episodeLabel: string;
+  ruleId: string | null;
+  exceptionId: string | null;
+  kind: 'rule' | 'special';
+  /** true cuando la emisión se cubrió con relleno porque no había episodio. */
+  filledWithoutEpisode?: boolean;
 }
 
 export interface GridValidationIssue {
@@ -907,6 +922,8 @@ export interface LabWorkspaceState {
   activeGridDate: string;
   scheduledDates: string[];
   gridsByDate: Record<string, GridSlot[]>;
+  /** Calendario de programación (programas con episodios, reglas y excepciones). */
+  calendar: CalendarStore;
   gridIssues: GridValidationIssue[];
   schedule: CompiledSchedule;
   loop: LoopConfig;
@@ -1010,4 +1027,97 @@ export interface AdPoolSyncStatus {
   reason?: string;
   at: string;
   pools: AdPoolSyncEntry[];
+}
+
+// === CALENDARIO DE PROGRAMACIÓN (parrilla mensual/semanal) ===
+
+/**
+ * De dónde sale el contenido de un episodio del calendario:
+ * - `program`: un ProgramContainer ya armado en «Programa y SCTE-35».
+ * - `asset`: un clip completo de la videoteca (con recorte opcional).
+ * - `segment`: un segmento virtual (partición/capítulo) de un clip.
+ * Al emitirse, assets y segmentos se materializan como ProgramContainer
+ * propios del episodio; los `program` se reutilizan tal cual.
+ */
+export type CalendarEpisodeSource =
+  | { kind: 'program'; programId: string }
+  | { kind: 'asset'; assetId: string; inSec?: number; outSec?: number }
+  | { kind: 'segment'; assetId: string; segmentId: string };
+
+export interface CalendarEpisode {
+  id: string;
+  /** Temporada opcional (p. ej. "T1"). Agrupa y numera en el editor. */
+  season?: string;
+  /** Código visible del episodio (p. ej. "E01", "Cap. 3"). */
+  number: string;
+  title: string;
+  synopsis?: string;
+  source: CalendarEpisodeSource;
+}
+
+export interface CalendarProgram {
+  id: string;
+  title: string;
+  category: string;
+  color: string;
+  description: string;
+  episodes: CalendarEpisode[];
+  updatedAt?: string;
+}
+
+/** Regla semanal recurrente (equivalente a «horario»). */
+export interface CalendarRule {
+  id: string;
+  programId: string;
+  /** Días de la semana 0=Dom … 6=Sáb. */
+  days: number[];
+  startMin: number;
+  durationMin: number;
+  /** Vigencia opcional en ISO (YYYY-MM-DD). */
+  from: string | null;
+  to: string | null;
+  note: string;
+}
+
+interface CalendarExceptionBase {
+  id: string;
+  date: string;
+  note: string;
+}
+export interface CalendarExceptionSkip extends CalendarExceptionBase {
+  type: 'skip';
+  ruleId: string;
+}
+export interface CalendarExceptionEpisode extends CalendarExceptionBase {
+  type: 'episode';
+  ruleId: string;
+  episodeId: string;
+}
+export interface CalendarExceptionSpecial extends CalendarExceptionBase {
+  type: 'special';
+  programId: string;
+  episodeId: string | null;
+  startMin: number;
+  durationMin: number;
+}
+export type CalendarException =
+  | CalendarExceptionSkip
+  | CalendarExceptionEpisode
+  | CalendarExceptionSpecial;
+
+export interface CalendarStore {
+  version: 1;
+  /**
+   * Fecha ISO desde la que se cuentan los turnos de la secuencia de episodios.
+   * Cambiarla reasigna qué episodio toca en cada emisión futura.
+   */
+  sequenceStart: string | null;
+  programs: CalendarProgram[];
+  rules: CalendarRule[];
+  exceptions: CalendarException[];
+  /** Fechas cuya parrilla diaria fue escrita por el calendario (limpieza segura). */
+  managedDates?: string[];
+  /** Última fecha (ISO) hasta la que hay parrilla materializada. */
+  materializedThrough?: string | null;
+  updatedAt: string;
 }

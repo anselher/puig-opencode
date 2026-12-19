@@ -14,6 +14,11 @@ import type {
   AdPoolSyncStatus,
   AdRecoveryMode,
   AsRunRecord,
+  CalendarEpisode,
+  CalendarException,
+  CalendarProgram,
+  CalendarRule,
+  CalendarStore,
   AssetReferenceGroupItem,
   AssetReferences,
   BackupEntry,
@@ -58,6 +63,17 @@ import type {
   VodMetaOverridesMap,
 } from '../src/types/playout.ts';
 import { isAdBreakItemType, podRoleToQueueType, type AdPodRole } from '../src/types/playout.ts';
+import {
+  addDays as calAddDays,
+  airingKeySlot as calAiringKeySlot,
+  diffDays as calDiffDays,
+  emptyCalendar,
+  episodeLabel as calEpisodeLabel,
+  expandCalendar,
+  fmtTimePad as calFmtTimePad,
+  isValidISO as isValidCalendarISO,
+  normalizeCalendar,
+} from '../src/utils/calendarEngine.ts';
 import {
   detectSystemTimeZone,
   getChannelClockParts,
@@ -2741,6 +2757,15 @@ export function getWorkspaceState(options?: {
     updatedAt: new Date().toISOString(),
   });
   const vodMetaOverrides = readJson<VodMetaOverridesMap>(resolveConfinedPath(LAB_DIR, 'vod-meta-overrides.json'), {});
+  const calendarReadPath = resolveConfinedPath(LAB_DIR, 'calendar.json');
+  let calendar = normalizeCalendar(
+    readJson<CalendarStore>(calendarReadPath, { ...emptyCalendar(), updatedAt: new Date().toISOString() })
+  );
+  if (!fs.existsSync(calendarReadPath)) {
+    // El calendario vacío se asienta en disco al primer arranque para que
+    // exista un archivo único y visible en lab/.
+    writeJson(calendarReadPath, calendar);
+  }
 
   const campaigns = readJson<AdCampaign[]>(resolveConfinedPath(LAB_AD_DIR, 'campaigns.json'), []);
   const creatives = readJson<AdCreative[]>(resolveConfinedPath(LAB_AD_DIR, 'creatives.json'), []);
@@ -2935,6 +2960,7 @@ export function getWorkspaceState(options?: {
     activeGridDate,
     scheduledDates,
     gridsByDate,
+    calendar,
     gridIssues,
     schedule,
     loop,
@@ -2981,6 +3007,30 @@ export function getWorkspaceState(options?: {
           ),
     profileAudit,
   };
+  // Extensión automática de la parrilla materializada por el calendario: si
+  // quedan menos de 3 días materializados, se regenera la ventana [hoy, +13]
+  // y se recarga el estado para que la parrilla diaria y la cola vean los
+  // archivos nuevos. El guard evita recursión.
+  if (
+    !calendarMaterializing &&
+    calendarAutoMaterializeDue(calendar, activeGridDate)
+  ) {
+    calendarMaterializing = true;
+    try {
+      materializeCalendarGrids({
+        calendar,
+        sources,
+        cues,
+        programs,
+        pods,
+        metadataConfig,
+        todayIso: activeGridDate,
+      });
+    } finally {
+      calendarMaterializing = false;
+    }
+    return getWorkspaceState(options);
+  }
   cachedWorkspaceState = nextState;
   return nextState;
 }
@@ -6355,6 +6405,627 @@ export function simulateAdRotationServe(podId: string): LabWorkspaceState {
   return getWorkspaceState();
 }
 
+/* ==========================================================================
+   CALENDARIO DE PROGRAMACIÓN
+   El calendario es la capa de reglas (programas con episodios + horarios
+   semanales + excepciones). Al guardar, el servidor expande las reglas en una
+   ventana de días y escribe la parrilla diaria (`lab/grids/<fecha>.json`) con
+   bloques que apuntan a un ProgramContainer concreto por episodio. Así la
+   parrilla diaria, el compilador y el player no necesitan saber de episodios:
+   reciben la misma estructura de siempre.
+   ========================================================================== */
+
+const CAL_PROGRAM_PREFIX = 'prog-cal-';
+/** Días de parrilla que se materializan por adelantado (hoy incluido). */
+const CALENDAR_HORIZON_DAYS = 14;
+let calendarMaterializing = false;
+
+function isCalendarGeneratedProgramId(id: string): boolean {
+  return String(id || '').startsWith(CAL_PROGRAM_PREFIX);
+}
+
+function calendarAutoMaterializeDue(calendar: CalendarStore, todayIso: string): boolean {
+  const hasProgrammable =
+    calendar.rules.length > 0 || calendar.exceptions.some((e) => e.type === 'special');
+  if (!hasProgrammable) return false;
+  const through = calendar.materializedThrough;
+  if (!through || !isValidCalendarISO(through)) return true;
+  // Regenerar cuando queden menos de 3 días de parrilla materializada.
+  return calDiffDays(todayIso, through) < 3;
+}
+
+function calendarGeneratedProgramId(
+  calProgramId: string,
+  episodeId: string,
+  targetMinutes: number
+): string {
+  const clean = (v: string) =>
+    String(v)
+      .replace(/[^a-z0-9]+/gi, '-')
+      .toLowerCase()
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+  return `${CAL_PROGRAM_PREFIX}${clean(calProgramId)}-${clean(episodeId)}-${targetMinutes}m`;
+}
+
+function buildCalendarEpisodeItem(
+  episode: CalendarEpisode,
+  sources: MediaAsset[],
+  cues: VodCueMap
+): ProgramSlotItem | null {
+  const src = episode.source;
+  if (src.kind === 'asset') {
+    const asset = sources.find((a) => a.id === src.assetId);
+    if (!asset) return null;
+    const inSec = Math.max(0, Number(src.inSec) || 0);
+    const assetDur = Number(asset.durationSec) || 0;
+    const outRaw = src.outSec != null && src.outSec > inSec ? src.outSec : assetDur;
+    const outSec = Math.max(inSec, outRaw);
+    const durationSec = Math.round((outSec - inSec) * 1000) / 1000;
+    if (durationSec < 0.04) return null;
+    return {
+      id: `cal-item-${episode.id}`,
+      itemType: 'asset',
+      assetId: asset.id,
+      title: (episode.title || asset.title || 'Clip').slice(0, 120),
+      durationSec,
+      inSec: Math.round(inSec * 1000) / 1000,
+      outSec: Math.round(outSec * 1000) / 1000,
+    };
+  }
+  if (src.kind === 'segment') {
+    const entry = cues[src.assetId];
+    const seg = entry?.segments?.find((s) => s.id === src.segmentId);
+    if (!seg) return null;
+    const inSec = Math.round(Math.max(0, seg.inSec) * 1000) / 1000;
+    const outSec = Math.round(Math.max(inSec, seg.outSec) * 1000) / 1000;
+    const durationSec = Math.round((outSec - inSec) * 1000) / 1000;
+    if (durationSec < 0.04) return null;
+    const asset = sources.find((a) => a.id === src.assetId);
+    return {
+      id: `cal-item-${episode.id}`,
+      itemType: 'virtual_segment',
+      assetId: src.assetId,
+      segmentId: seg.id,
+      title: (episode.title || seg.label || asset?.title || 'Segmento').slice(0, 120),
+      durationSec,
+      inSec,
+      outSec,
+    };
+  }
+  return null;
+}
+
+function calendarEpisodeRating(
+  episode: CalendarEpisode,
+  sources: MediaAsset[],
+  metadataConfig: MetadataConfig
+): ContentRating {
+  const src = episode.source;
+  const assetId = src.kind === 'program' ? undefined : src.assetId;
+  const asset = assetId ? sources.find((a) => a.id === assetId) : undefined;
+  return asset?.rating ?? metadataConfig.defaultRating;
+}
+
+/**
+ * Construye el ProgramContainer de un episodio basado en clip/segmento. El
+ * objetivo en minutos cubre el contenido + nodos/tandas del clip y, si el
+ * horario es más largo, el relleno de continuidad hasta llenar el bloque.
+ */
+function buildCalendarEpisodeProgram(params: {
+  calProgram: CalendarProgram;
+  episode: CalendarEpisode;
+  durationMin: number;
+  sources: MediaAsset[];
+  cues: VodCueMap;
+  pods: AdPod[];
+  metadataConfig: MetadataConfig;
+  ctx: ProgramRecalcContext;
+}): { program: ProgramContainer; targetMinutes: number } | null {
+  const { calProgram, episode, durationMin, sources, cues, pods, metadataConfig, ctx } =
+    params;
+  if (episode.source.kind === 'program') return null;
+  const item = buildCalendarEpisodeItem(episode, sources, cues);
+  if (!item) return null;
+  const rating = calendarEpisodeRating(episode, sources, metadataConfig);
+  const makeDraft = (minutes: number, id: string, title: string): ProgramContainer => ({
+    id,
+    title,
+    category: calProgram.category || 'Sin categoría',
+    rating,
+    targetMinutes: minutes,
+    targetSec: minutes * 60,
+    items: [item],
+    contentDurationSec: 0,
+    fillerDurationSec: 0,
+    overflowSec: 0,
+    resolutionMode: 'exact',
+    updatedAt: new Date().toISOString(),
+  });
+  // Total real (contenido + nodos/tandas del clip) para dimensionar el bloque.
+  const probe = reconcileProgramWithCues(
+    makeDraft(5, 'tmp', calProgram.title),
+    cues,
+    pods,
+    metadataConfig.autoFillerAssetId
+  );
+  const expanded = expandProgram(probe, { assets: sources, pods, cues, metadataConfig });
+  const minTarget = Math.min(720, Math.max(5, Math.ceil(expanded.totalSec / 300) * 5));
+  const requested =
+    Number.isFinite(durationMin) && durationMin > 0
+      ? Math.max(5, Math.round(durationMin / 5) * 5)
+      : 5;
+  const targetMinutes = Math.min(720, Math.max(minTarget, requested));
+  const id = calendarGeneratedProgramId(calProgram.id, episode.id, targetMinutes);
+  const label = calEpisodeLabel(episode);
+  const title = (label ? `${calProgram.title} · ${label}` : calProgram.title).slice(0, 120);
+  const draft = makeDraft(targetMinutes, id, title);
+  const reconciled = reconcileProgramWithCues(
+    draft,
+    cues,
+    pods,
+    metadataConfig.autoFillerAssetId
+  );
+  const program = recalculateProgram(
+    reconciled,
+    metadataConfig.overflowPolicy,
+    ctx
+  );
+  return { program, targetMinutes };
+}
+
+/** Programa de relleno de continuidad para emisiones sin episodio disponible. */
+function buildCalendarFillerProgram(
+  minutes: number,
+  category: string,
+  metadataConfig: MetadataConfig,
+  ctx: ProgramRecalcContext
+): ProgramContainer {
+  const targetMinutes = Math.min(720, Math.max(5, Math.round(minutes / 5) * 5 || 5));
+  const id = `${CAL_PROGRAM_PREFIX}fill-${targetMinutes}m`;
+  const draft: ProgramContainer = {
+    id,
+    title: `Relleno de continuidad (${targetMinutes} min)`,
+    category: category || 'Institucional',
+    rating: metadataConfig.defaultRating,
+    targetMinutes,
+    targetSec: targetMinutes * 60,
+    items: [],
+    contentDurationSec: 0,
+    fillerDurationSec: 0,
+    overflowSec: 0,
+    resolutionMode: 'exact',
+    updatedAt: new Date().toISOString(),
+  };
+  return recalculateProgram(draft, metadataConfig.overflowPolicy, ctx);
+}
+
+function readGridSlotsFileForCalendar(dateIso: string): GridSlot[] | null {
+  const fullPath = resolveConfinedPath(LAB_GRIDS_DIR, `${dateIso}.json`);
+  if (!fs.existsSync(fullPath)) return null;
+  const parsed = readJson<GridSlot[] | { grid?: GridSlot[] }>(fullPath, []);
+  return Array.isArray(parsed) ? parsed : Array.isArray(parsed?.grid) ? parsed.grid : [];
+}
+
+function writeGridSlotsFileForCalendar(dateIso: string, slots: GridSlot[]): void {
+  writeJson(resolveConfinedPath(LAB_GRIDS_DIR, `${dateIso}.json`), {
+    date: dateIso,
+    updatedAt: new Date().toISOString(),
+    grid: slots,
+  });
+}
+
+/**
+ * Materializa el calendario en la parrilla diaria de [hoy, hoy+13].
+ * - Genera/actualiza los ProgramContainer de episodios (prefijo prog-cal-).
+ * - Escribe lab/grids/<fecha>.json solo cuando el contenido cambia, con
+ *   respaldo previo de la parrilla reemplazada en lab/grid-backups/.
+ * - Limpia fechas que el calendario gestionaba y ya no tienen emisiones.
+ * - Poda los ProgramContainer generados que ya no usa ninguna parrilla.
+ */
+function materializeCalendarGrids(params: {
+  calendar: CalendarStore;
+  sources: MediaAsset[];
+  cues: VodCueMap;
+  programs: ProgramContainer[];
+  pods: AdPod[];
+  metadataConfig: MetadataConfig;
+  todayIso: string;
+}): { calendar: CalendarStore; programs: ProgramContainer[]; todayChanged: boolean; todaySlotCount: number } {
+  const { calendar: calInput, sources, cues, programs, pods, metadataConfig, todayIso } = params;
+  const horizonEnd = calAddDays(todayIso, CALENDAR_HORIZON_DAYS - 1);
+  const ctx: ProgramRecalcContext = { assets: sources, pods, cues, metadataConfig };
+  const programMap = new Map(programs.map((p) => [p.id, p]));
+  const fillerCache = new Map<string, ProgramContainer>();
+  const episodeCache = new Map<string, { program: ProgramContainer; targetMinutes: number } | null>();
+  const prevManaged = new Set(calInput.managedDates || []);
+
+  const expansion = expandCalendar(calInput, todayIso, horizonEnd);
+
+  const resolveEpisodeContainer = (
+    calProg: CalendarProgram,
+    ep: CalendarEpisode,
+    durationMin: number
+  ): { program: ProgramContainer; targetMinutes: number } | null => {
+    if (ep.source.kind === 'program') {
+      const existing = programMap.get(ep.source.programId);
+      if (!existing) return null;
+      const requested = Math.min(720, Math.max(5, Math.round(durationMin / 5) * 5));
+      if (requested <= existing.targetMinutes) {
+        return { program: existing, targetMinutes: existing.targetMinutes };
+      }
+      // El horario es más largo que el contenedor original: se deriva una
+      // versión extendida con el mismo contenido (incluidas sus tandas) y
+      // relleno hasta llenar el bloque pedido.
+      const key = `${calProg.id}|${ep.id}|${durationMin}`;
+      if (episodeCache.has(key)) return episodeCache.get(key) ?? null;
+      const id = calendarGeneratedProgramId(calProg.id, ep.id, requested);
+      const manualItems = existing.items
+        .filter((i) => !i.autoGenerated)
+        .map((i) => ({ ...i }));
+      const draftExt: ProgramContainer = {
+        ...existing,
+        id,
+        targetMinutes: requested,
+        targetSec: requested * 60,
+        items: manualItems,
+        updatedAt: new Date().toISOString(),
+      };
+      const reconciledExt = reconcileProgramWithCues(
+        draftExt,
+        cues,
+        pods,
+        metadataConfig.autoFillerAssetId
+      );
+      const programExt = recalculateProgram(
+        reconciledExt,
+        metadataConfig.overflowPolicy,
+        ctx
+      );
+      programMap.set(programExt.id, programExt);
+      const result = { program: programExt, targetMinutes: requested };
+      episodeCache.set(key, result);
+      return result;
+    }
+    const key = `${calProg.id}|${ep.id}|${durationMin}`;
+    if (episodeCache.has(key)) return episodeCache.get(key) ?? null;
+    const built = buildCalendarEpisodeProgram({
+      calProgram: calProg,
+      episode: ep,
+      durationMin,
+      sources,
+      cues,
+      pods,
+      metadataConfig,
+      ctx,
+    });
+    if (built) programMap.set(built.program.id, built.program);
+    episodeCache.set(key, built);
+    return built;
+  };
+
+  const getFiller = (minutes: number, category: string): ProgramContainer => {
+    const key = `${minutes}|${category}`;
+    const cached = fillerCache.get(key);
+    if (cached) return cached;
+    const built = buildCalendarFillerProgram(minutes, category, metadataConfig, ctx);
+    fillerCache.set(key, built);
+    programMap.set(built.id, built);
+    return built;
+  };
+
+  const slotsByDate: Record<string, GridSlot[]> = {};
+  const managedDates: string[] = [];
+
+  for (const date of expansion.dates) {
+    const list: GridSlot[] = [];
+    for (const airing of expansion.byDate[date] || []) {
+      if (airing.skipped) continue;
+      const calProg = airing.program;
+      if (!calProg) continue;
+      const requestedDur = airing.durationMin;
+      if (requestedDur <= 0) continue;
+      const ep = airing.episode;
+      let programRef: ProgramContainer | null = null;
+      let filledWithoutEpisode = false;
+      let episodeText = '';
+      if (ep) {
+        const resolved = resolveEpisodeContainer(calProg, ep, requestedDur);
+        if (resolved) {
+          programRef = resolved.program;
+          episodeText = calEpisodeLabel(ep) || 'Episodio';
+        }
+      }
+      if (!programRef) {
+        const fillMin = Math.min(720, Math.max(5, Math.round(requestedDur / 5) * 5));
+        programRef = getFiller(fillMin, calProg.category);
+        filledWithoutEpisode = true;
+        episodeText = ep ? calEpisodeLabel(ep) || 'Episodio' : 'Sin episodio';
+      }
+      const startMin = airing.startMin;
+      const durationMin = Math.max(
+        1,
+        Math.min(requestedDur, programRef.targetMinutes, 1440 - startMin)
+      );
+      if (durationMin <= 0) continue;
+      const endMin = startMin + durationMin;
+      const noteParts: string[] = [];
+      if (filledWithoutEpisode) noteParts.push(`${episodeText} · relleno`);
+      else noteParts.push(episodeText);
+      if (airing.kind === 'special' && airing.note) noteParts.push(airing.note);
+      list.push({
+        id: `cal-${date}-${airing.ruleId || airing.exceptionId || 'x'}-${startMin}`,
+        startTime: calFmtTimePad(startMin),
+        endTime: calFmtTimePad(endMin),
+        startMin,
+        endMin,
+        durationMin,
+        programId: programRef.id,
+        programTitle: programRef.title,
+        category: programRef.category,
+        rating: programRef.rating,
+        notes: noteParts.join(' · ') || undefined,
+        calendar: {
+          programId: calProg.id,
+          episodeId: ep ? ep.id : null,
+          episodeLabel: episodeText,
+          ruleId: airing.ruleId,
+          exceptionId: airing.exceptionId,
+          kind: airing.kind,
+          ...(filledWithoutEpisode ? { filledWithoutEpisode: true } : {}),
+        },
+      });
+    }
+    list.sort((a, b) => a.startMin - b.startMin);
+    if (list.length > 0) {
+      slotsByDate[date] = list;
+      managedDates.push(date);
+    }
+  }
+
+  // Fechas que el calendario gestionaba y ya no tienen emisiones en la ventana.
+  for (const date of prevManaged) {
+    if (date < todayIso) continue;
+    if (!(date in slotsByDate)) slotsByDate[date] = [];
+  }
+
+  let todayChanged = false;
+  let todaySlotCount = 0;
+  const backupStamp = Date.now();
+  const backupEntries: Array<{ date: string; slots: GridSlot[] }> = [];
+  const touchDates = Object.keys(slotsByDate).sort();
+  for (const date of touchDates) {
+    const slots = slotsByDate[date];
+    if (date === todayIso) todaySlotCount = slots.length;
+    const prev = readGridSlotsFileForCalendar(date);
+    const prevJson = JSON.stringify(prev ?? []);
+    const nextJson = JSON.stringify(slots);
+    if (prev === null && slots.length === 0) continue;
+    if (prev !== null && prevJson === nextJson) {
+      if (date === todayIso) {
+        // Sin cambio de contenido: hoy ya está bien en disco.
+        todayChanged = false;
+      }
+      continue;
+    }
+    if (prev !== null && prev.length > 0) {
+      backupEntries.push({ date, slots: prev });
+    }
+    writeGridSlotsFileForCalendar(date, slots);
+    if (date === todayIso) todayChanged = true;
+  }
+
+  // Un solo respaldo por guardado con las parrillas reemplazadas. Se guarda
+  // también una ficha individual por fecha (restaurable desde Respaldos) solo
+  // para la fecha de hoy, que es la que puede estar al aire.
+  if (backupEntries.length > 0) {
+    const todayEntry = backupEntries.find((b) => b.date === todayIso);
+    if (todayEntry) {
+      writeJson(
+        resolveConfinedPath(
+          GRID_BACKUPS_DIR,
+          `grid-calendar-${todayIso}-${backupStamp}.json`
+        ),
+        {
+          label: `Calendario · parrilla de hoy ${todayIso}`,
+          date: todayIso,
+          createdAt: new Date().toISOString(),
+          grid: todayEntry.slots,
+        }
+      );
+    }
+    writeJson(
+      resolveConfinedPath(GRID_BACKUPS_DIR, `calendar-${backupStamp}.json`),
+      {
+        label: `Calendario · ${backupEntries.length} fecha(s) reemplazadas`,
+        createdAt: new Date().toISOString(),
+        dates: backupEntries,
+      }
+    );
+  }
+
+  // Programas generados: conservar solo los referenciados por alguna parrilla.
+  const referenced = new Set<string>();
+  try {
+    ensureDir(LAB_GRIDS_DIR);
+    for (const fileName of fs.readdirSync(LAB_GRIDS_DIR)) {
+      if (!fileName.endsWith('.json')) continue;
+      const dateKey = fileName.slice(0, -5);
+      if (!DATE_ISO_REGEX.test(dateKey)) continue;
+      const slots = readGridSlotsFileForCalendar(dateKey) || [];
+      for (const slot of slots) referenced.add(slot.programId);
+    }
+  } catch {
+    // si no se puede escanear, conservar todo (no romper referencias)
+    for (const p of programMap.values()) referenced.add(p.id);
+  }
+  const keptGenerated: ProgramContainer[] = [];
+  for (const p of programMap.values()) {
+    if (!isCalendarGeneratedProgramId(p.id)) continue;
+    if (referenced.has(p.id)) keptGenerated.push(p);
+  }
+  keptGenerated.sort((a, b) => a.id.localeCompare(b.id));
+  const nextPrograms = [
+    ...programs.filter((p) => !isCalendarGeneratedProgramId(p.id)),
+    ...keptGenerated,
+  ];
+  if (JSON.stringify(programs) !== JSON.stringify(nextPrograms)) {
+    writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), nextPrograms);
+  }
+
+  const nextCalendar: CalendarStore = {
+    ...calInput,
+    managedDates: managedDates.sort(),
+    materializedThrough: horizonEnd,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJson(resolveConfinedPath(LAB_DIR, 'calendar.json'), nextCalendar);
+
+  return { calendar: nextCalendar, programs: nextPrograms, todayChanged, todaySlotCount };
+}
+
+function validateCalendarStore(
+  calendar: CalendarStore,
+  programs: ProgramContainer[],
+  cues: VodCueMap,
+  sources: MediaAsset[]
+): void {
+  const calProgramMap = new Map(calendar.programs.map((p) => [p.id, p]));
+  for (const p of calendar.programs) {
+    for (const ep of p.episodes) {
+      const label = calEpisodeLabel(ep) || 'episodio';
+      const src = ep.source;
+      if (src.kind === 'program') {
+        if (
+          !programs.some((x) => x.id === src.programId) ||
+          isCalendarGeneratedProgramId(src.programId)
+        ) {
+          throw new Error(
+            `«${p.title}» · ${label}: el contenedor de programa ya no existe. Elige otro o actualiza el episodio.`
+          );
+        }
+      } else if (src.kind === 'asset') {
+        const asset = sources.find((a) => a.id === src.assetId);
+        if (!asset) {
+          throw new Error(`«${p.title}» · ${label}: el clip de la videoteca ya no existe.`);
+        }
+        const inSec = Math.max(0, src.inSec ?? 0);
+        if (src.outSec != null && src.outSec <= inSec + 0.04) {
+          throw new Error(
+            `«${p.title}» · ${label}: el recorte del clip es inválido (fin ≤ inicio).`
+          );
+        }
+      } else {
+        const entry = cues[src.assetId];
+        if (!entry || !entry.segments?.some((s) => s.id === src.segmentId)) {
+          throw new Error(
+            `«${p.title}» · ${label}: el segmento ya no existe en el clip (revisa la segmentación).`
+          );
+        }
+      }
+    }
+  }
+  const ruleMap = new Map(calendar.rules.map((r) => [r.id, r]));
+  for (const r of calendar.rules) {
+    const p = calProgramMap.get(r.programId);
+    if (!p) throw new Error('Un horario apunta a un programa del calendario que ya no existe.');
+    if (!r.days.length) throw new Error(`El horario de «${p.title}» no tiene días marcados.`);
+    if (r.startMin % 5 !== 0 || r.durationMin % 5 !== 0) {
+      throw new Error(
+        `El horario de «${p.title}» debe caer en múltiplos de 5 min (inicio y duración).`
+      );
+    }
+    if (r.startMin + r.durationMin > 1440) {
+      throw new Error(`El horario de «${p.title}» termina después de las 24:00.`);
+    }
+    if (r.from && r.to && r.from > r.to) {
+      throw new Error(`El horario de «${p.title}» tiene la vigencia invertida.`);
+    }
+  }
+  for (const ex of calendar.exceptions) {
+    if (!isValidCalendarISO(ex.date)) {
+      throw new Error('Una excepción del calendario tiene una fecha inválida.');
+    }
+    if (ex.type === 'special') {
+      const p = calProgramMap.get(ex.programId);
+      if (!p) throw new Error('Una emisión especial apunta a un programa que ya no existe.');
+      if (ex.episodeId && !p.episodes.some((e) => e.id === ex.episodeId)) {
+        throw new Error(`La emisión especial de «${p.title}» apunta a un episodio que ya no existe.`);
+      }
+      if (ex.startMin % 5 !== 0 || ex.durationMin % 5 !== 0) {
+        throw new Error(
+          `La emisión especial de «${p.title}» debe caer en múltiplos de 5 min (inicio y duración).`
+        );
+      }
+      if (ex.startMin + ex.durationMin > 1440) {
+        throw new Error(`La emisión especial de «${p.title}» termina después de las 24:00.`);
+      }
+    } else {
+      const rule = ruleMap.get(ex.ruleId);
+      if (!rule) throw new Error('Una excepción apunta a un horario que ya no existe.');
+      if (ex.type === 'episode') {
+        const p = calProgramMap.get(rule.programId);
+        if (!p || !p.episodes.some((e) => e.id === ex.episodeId)) {
+          throw new Error('Un episodio fijado apunta a un episodio que ya no existe.');
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Guarda el calendario completo (programas/episodios, horarios y excepciones),
+ * materializa la parrilla diaria y recompila la cola. Es el único punto de
+ * entrada para modificar la programación desde la sección Calendario.
+ */
+export function saveCalendar(input: CalendarStore): LabWorkspaceState {
+  const state = getWorkspaceState({ skipManifestPreview: true });
+  const calendar = normalizeCalendar(input);
+  const todayIso = state.activeGridDate;
+  if (!calendar.sequenceStart) calendar.sequenceStart = todayIso;
+
+  // Una sola excepción por horario+fecha (la última enviada gana).
+  const seenRuleSlots = new Set<string>();
+  const dedupedExceptions: CalendarException[] = [];
+  for (let i = calendar.exceptions.length - 1; i >= 0; i--) {
+    const ex = calendar.exceptions[i];
+    if (ex.type !== 'special') {
+      const key = calAiringKeySlot(ex.ruleId, ex.date);
+      if (seenRuleSlots.has(key)) continue;
+      seenRuleSlots.add(key);
+    }
+    dedupedExceptions.push(ex);
+  }
+  calendar.exceptions = dedupedExceptions.reverse();
+
+  validateCalendarStore(calendar, state.programs, state.cues, state.sources);
+
+  const materialized = materializeCalendarGrids({
+    calendar,
+    sources: state.sources,
+    cues: state.cues,
+    programs: state.programs,
+    pods: state.ad.pods,
+    metadataConfig: state.metadataConfig,
+    todayIso,
+  });
+
+  // Programar hoy explícitamente levanta el loop de contingencia (misma regla
+  // que guardar una parrilla diaria con contenido).
+  if (materialized.todaySlotCount > 0 && state.loop.active) {
+    const loopPath = resolveConfinedPath(LAB_DIR, 'loop.json');
+    const currentLoop = readJson<LoopConfig>(loopPath, {
+      active: false,
+      activatedAt: null,
+      reason: '',
+      items: [],
+    });
+    writeJson(loopPath, { ...currentLoop, active: false, activatedAt: null, reason: '' });
+  }
+
+  return recompileAndSaveSchedule();
+}
+
 export function saveGridSlots(
   slots: GridSlot[],
   createBackupLabel?: string,
@@ -6739,6 +7410,7 @@ export function createCheckpoint(label: string): LabWorkspaceState {
       cues: state.cues,
       programs: state.programs,
       grid: state.grid,
+      calendar: state.calendar,
       loop: state.loop,
       slateInfo: state.slateInfo,
       metadataConfig: state.metadataConfig,
@@ -6802,6 +7474,7 @@ export function restoreBackupOrCheckpoint(backupId: string): LabWorkspaceState {
     if (s.cues) writeJson(resolveConfinedPath(LAB_DIR, 'cues.json'), s.cues);
     if (s.programs) writeJson(resolveConfinedPath(LAB_DIR, 'programs.json'), s.programs);
     if (s.grid) writeJson(resolveConfinedPath(LAB_DIR, 'grid.json'), s.grid);
+    if (s.calendar) writeJson(resolveConfinedPath(LAB_DIR, 'calendar.json'), s.calendar);
     if (s.loop) writeJson(resolveConfinedPath(LAB_DIR, 'loop.json'), s.loop);
     if (s.slateInfo) writeJson(resolveConfinedPath(LAB_DIR, 'slate-info.json'), s.slateInfo);
     if (s.metadataConfig) writeJson(resolveConfinedPath(LAB_DIR, 'metadata-config.json'), s.metadataConfig);
