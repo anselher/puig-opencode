@@ -4065,9 +4065,9 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
             </label>
           </div>
 
-          <div className="flex-1 min-h-0 grid grid-cols-1 gap-2 lg:grid-cols-12 lg:overflow-hidden">
+          <div className="flex-1 min-h-0 grid grid-cols-1 gap-2 xl:grid-cols-[minmax(0,1fr)_320px] 2xl:grid-cols-[minmax(0,1fr)_360px] xl:overflow-hidden">
             {/* Indexed Clips Table */}
-            <div className="lg:col-span-7 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
+            <div className="min-w-0 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider text-slate-900 dark:text-slate-100 uppercase border-b border-slate-300 dark:border-[#232D3E]">
                 <span>Clips Indexados ({filteredAssets.length})</span>
                 <button
@@ -4081,17 +4081,26 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                 </button>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto bg-white dark:bg-[#0B0F16]">
-                <table className="w-full text-left text-xs">
+              <div className="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#0B0F16]">
+                <table className="w-full min-w-[640px] table-fixed text-left text-xs">
+                  <colgroup>
+                    <col style={{ width: 34 }} />
+                    <col />
+                    <col style={{ width: 96 }} />
+                    <col style={{ width: 92 }} />
+                    <col style={{ width: 50 }} />
+                    <col style={{ width: 46 }} />
+                    <col style={{ width: 96 }} />
+                  </colgroup>
                   <thead className="sticky top-0 z-10 bg-slate-600 dark:bg-[#1B2433] text-white">
                     <tr>
-                      <th className="px-2.5 py-2 font-medium">#</th>
-                      <th className="px-2.5 py-2 font-medium">Título e ID</th>
-                      <th className="px-2.5 py-2 font-medium">Categoría y Tags</th>
-                      <th className="px-2.5 py-2 font-medium text-right">Duración</th>
-                      <th className="px-2.5 py-2 font-medium text-center">Rating</th>
-                      <th className="px-2.5 py-2 font-medium text-center">Nodos</th>
-                      <th className="px-2.5 py-2 font-medium text-right">Acciones</th>
+                      <th className="px-2 py-2 font-medium">#</th>
+                      <th className="px-2 py-2 font-medium">Título e ID</th>
+                      <th className="px-2 py-2 font-medium leading-tight">Categoría y Tags</th>
+                      <th className="px-2 py-2 font-medium text-right">Duración</th>
+                      <th className="px-1.5 py-2 font-medium text-center">Rating</th>
+                      <th className="px-1.5 py-2 font-medium text-center">Nodos</th>
+                      <th className="px-2 py-2 font-medium text-right">Acciones</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-300 dark:divide-[#2B3342] bg-white dark:bg-[#131820]">
@@ -4109,22 +4118,22 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               : 'hover:bg-slate-50 dark:hover:bg-[#1D2430]'
                           }`}
                         >
-                          <td className="px-2.5 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          <td className="px-2 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
                             {i + 1}
                           </td>
-                          <td className="px-2.5 py-2.5">
-                            <div className="flex items-center gap-2.5">
+                          <td className="px-2 py-2.5">
+                            <div className="flex items-start gap-2.5">
                               <BroadcastThumbnail
                                 asset={asset}
                                 compact
-                                className="h-12 w-20 rounded border border-slate-400 dark:border-slate-600 shrink-0"
+                                className="h-11 w-[68px] shrink-0 rounded border border-slate-400 dark:border-slate-600 2xl:h-12 2xl:w-20"
                               />
-                              <div>
-                                <div className="font-semibold text-slate-900 dark:text-slate-100 leading-tight">
+                              <div className="min-w-0 flex-1">
+                                <div className="break-words font-semibold leading-tight text-slate-900 dark:text-slate-100">
                                   {asset.title}
                                 </div>
                                 <div className="mt-0.5 flex flex-wrap items-center gap-1 font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                                  <span>{asset.slug}</span>
+                                  <span className="break-all">{asset.slug}</span>
                                   {(() => {
                                     const hb = assetHlsBadge(asset);
                                     return hb ? (
@@ -4137,19 +4146,19 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               </div>
                             </div>
                           </td>
-                          <td className="px-2.5 py-2.5 text-slate-700 dark:text-slate-300">
-                            <div className="font-medium">{asset.category}</div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <td className="px-2 py-2.5 text-slate-700 dark:text-slate-300">
+                            <div className="break-words font-medium leading-snug">{asset.category}</div>
+                            <div className="break-words text-[11px] leading-snug text-slate-500 dark:text-slate-400">
                               {asset.tags.map((t) => `#${t}`).join(' ')}
                             </div>
                           </td>
-                          <td className="px-2.5 py-2.5 text-right font-mono text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
+                          <td className="px-2 py-2.5 text-right font-mono text-slate-800 dark:text-slate-200 tabular-nums">
                             {stats.isEdited ? (
                               <>
-                                <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                <div className="whitespace-nowrap font-semibold text-emerald-700 dark:text-emerald-300">
                                   Aire: {formatDuration(stats.totalProgramSpanSec)}
                                 </div>
-                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                <div className="break-words text-[10px] leading-snug text-slate-500 dark:text-slate-400">
                                   Orig: {formatDuration(asset.durationSec)}
                                   {stats.hiddenSec > 0 ? ` · -${stats.hiddenSec}s` : ''}
                                   {stats.breaksSec > 0 ? ` · +${stats.breaksSec}s nodos` : ''}
@@ -4157,15 +4166,15 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               </>
                             ) : (
                               <>
-                                <div>{formatDuration(asset.durationSec)}</div>
+                                <div className="whitespace-nowrap">{formatDuration(asset.durationSec)}</div>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400">({asset.durationSec}s)</div>
                               </>
                             )}
                           </td>
-                          <td className="px-2.5 py-2.5 text-center font-mono font-semibold text-slate-700 dark:text-slate-300">
+                          <td className="whitespace-nowrap px-1.5 py-2.5 text-center font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                             {asset.rating}
                           </td>
-                          <td className="px-2.5 py-2.5 text-center font-mono tabular-nums">
+                          <td className="whitespace-nowrap px-1.5 py-2.5 text-center font-mono tabular-nums">
                             <span
                               className={`inline-block rounded px-1.5 py-0.5 font-semibold ${
                                 nodesCount > 0
@@ -4176,8 +4185,8 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                               {nodesCount}
                             </span>
                           </td>
-                          <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
-                            <div className="inline-flex flex-col gap-1">
+                          <td className="px-2 py-2.5 text-right align-middle">
+                            <div className="flex w-full flex-col items-stretch gap-1">
                               {asset.mediaMissing && (
                                 <button
                                   type="button"
@@ -4185,7 +4194,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                     e.stopPropagation();
                                     openRelinkForAsset(asset.id, 'single_file', false);
                                   }}
-                                  className="cursor-pointer rounded border border-red-400 bg-red-600 px-2 py-0.5 text-[11px] font-bold text-white shadow-xs transition-all hover:bg-red-500 active:translate-y-px"
+                                  className="w-full cursor-pointer whitespace-nowrap rounded border border-red-400 bg-red-600 px-1.5 py-0.5 text-[10.5px] font-bold leading-tight text-white shadow-xs transition-all hover:bg-red-500 active:translate-y-px"
                                 >
                                   Re-vincular
                                 </button>
@@ -4196,7 +4205,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                   e.stopPropagation();
                                   openMetaEditor(asset);
                                 }}
-                                className="cursor-pointer rounded border border-slate-400 dark:border-slate-500 bg-slate-100 dark:bg-[#2A313D] px-2 py-0.5 text-[11px] font-medium text-slate-800 dark:text-slate-100 shadow-xs transition-all hover:bg-slate-200 dark:hover:bg-[#3A4354] active:translate-y-px"
+                                className="w-full cursor-pointer whitespace-nowrap rounded border border-slate-400 dark:border-slate-500 bg-slate-100 dark:bg-[#2A313D] px-1.5 py-0.5 text-[10.5px] font-medium leading-tight text-slate-800 dark:text-slate-100 shadow-xs transition-all hover:bg-slate-200 dark:hover:bg-[#3A4354] active:translate-y-px"
                               >
                                 Editar ficha
                               </button>
@@ -4207,7 +4216,7 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                                   setMarkerAssetId(asset.id);
                                   onChangeSubTab('marker');
                                 }}
-                                className="cursor-pointer rounded border border-slate-400 dark:border-slate-500 bg-slate-100 dark:bg-[#2A313D] px-2 py-0.5 text-[11px] font-medium text-slate-800 dark:text-slate-100 shadow-xs transition-all hover:bg-slate-200 dark:hover:bg-[#3A4354] active:translate-y-px"
+                                className="w-full cursor-pointer whitespace-nowrap rounded border border-slate-400 dark:border-slate-500 bg-slate-100 dark:bg-[#2A313D] px-1.5 py-0.5 text-[10.5px] font-medium leading-tight text-slate-800 dark:text-slate-100 shadow-xs transition-all hover:bg-slate-200 dark:hover:bg-[#3A4354] active:translate-y-px"
                               >
                                 Nodos
                               </button>
@@ -4223,10 +4232,10 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
 
             {/* Right Clip Inspector */}
             {selectedAsset && (
-              <div className="lg:col-span-5 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
-                <div className="shrink-0 flex items-center justify-between bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider text-slate-900 dark:text-slate-100 uppercase border-b border-slate-300 dark:border-[#232D3E]">
-                  <span>Inspector de Clip ({selectedAsset.id})</span>
-                  <span className="font-normal normal-case text-slate-700 dark:text-slate-300">
+              <div className="min-w-0 flex flex-col min-h-0 overflow-hidden rounded-[3px] border border-slate-300 dark:border-[#232D3E] bg-[#F4F7FB] dark:bg-[#0F141C] text-slate-900 dark:text-slate-100">
+                <div className="shrink-0 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 bg-[#DFE5EE] dark:bg-[#161D28] px-3 py-1.5 text-[11px] font-bold tracking-wider text-slate-900 dark:text-slate-100 uppercase border-b border-slate-300 dark:border-[#232D3E]">
+                  <span className="min-w-0 truncate">Inspector de Clip ({selectedAsset.id})</span>
+                  <span className="shrink-0 font-normal normal-case text-slate-700 dark:text-slate-300">
                     En {state.programs.filter((p) => p.items.some((i) => i.assetId === selectedAsset.id)).length} Programas
                   </span>
                 </div>
@@ -4261,19 +4270,19 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                       </div>
                     </div>
 
-                    <div className="space-y-1.5 text-slate-800 dark:text-slate-200">
+                    <div className="min-w-0 space-y-1.5 break-words text-slate-800 dark:text-slate-200">
                       <div>
                         <span className="font-semibold">Título Broadcast:</span> {selectedAsset.title}
                       </div>
                       <div>
                         <span className="font-semibold">VOD Asset ID:</span>{' '}
-                        <span className="rounded bg-[#626C7C] px-2 py-0.5 font-mono text-white">
+                        <span className="break-all rounded bg-[#626C7C] px-2 py-0.5 font-mono text-white">
                           {selectedAsset.slug}
                         </span>
                       </div>
                       <div>
                         <span className="font-semibold">Ruta Metadata:</span>{' '}
-                        <span className="font-mono text-slate-700 dark:text-slate-300">
+                        <span className="break-all font-mono text-slate-700 dark:text-slate-300">
                           vod-lab/{selectedAsset.slug}/meta.json
                         </span>
                       </div>
@@ -4293,18 +4302,18 @@ export const CatalogSection: React.FC<CatalogSectionProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-3 border-t border-slate-300 dark:border-[#333C4D] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-300 dark:border-[#333C4D] pt-3">
                     <button
                       type="button"
                       onClick={() => {
                         setMarkerAssetId(selectedAsset.id);
                         onChangeSubTab('marker');
                       }}
-                      className="flex-1 rounded bg-[#3B76D8] px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-600"
+                      className="min-w-[170px] flex-1 rounded bg-[#3B76D8] px-3 py-2.5 text-sm font-semibold leading-tight text-white hover:bg-blue-600"
                     >
                       Abrir en Marcador de Nodos
                     </button>
-                    <div className="text-right font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                    <div className="shrink-0 text-right font-mono text-[11px] text-slate-600 dark:text-slate-400">
                       <div>{selectedAsset.resolution} · {selectedAsset.fps}fps</div>
                       <div>{selectedAsset.videoCodec}</div>
                     </div>
