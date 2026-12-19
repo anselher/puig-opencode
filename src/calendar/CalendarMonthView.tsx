@@ -187,9 +187,10 @@ export function CalendarMonthView({
         ))}
       </div>
       <div
-        className="grid min-h-0 flex-1 grid-cols-7 gap-px overflow-hidden bg-slate-300 dark:bg-[#232D3E]"
+        className="grid min-h-0 flex-1 grid-cols-7 gap-px bg-slate-300 dark:bg-[#232D3E]"
         style={{
-          gridTemplateRows: `repeat(${Math.max(1, expansion.weekCount)}, minmax(0, 1fr))`,
+          gridTemplateRows: `repeat(${Math.max(1, expansion.weekCount)}, minmax(150px, 1fr))`,
+          minHeight: `${Math.max(1, expansion.weekCount) * 150}px`,
         }}
       >
         {expansion.grid.map((cell) => {

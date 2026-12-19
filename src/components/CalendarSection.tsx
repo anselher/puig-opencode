@@ -750,7 +750,7 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
 
       {/* Vista principal */}
       {view === 'mes' && (
-        <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${CAL_PANEL_CLS}`}>
+        <div className={`flex min-h-0 flex-1 flex-col overflow-y-auto ${CAL_PANEL_CLS}`}>
           <CalendarMonthView
             expansion={monthData}
             ym={ym}
