@@ -106,9 +106,13 @@ function ProgramCard({
             rules.map((r) => (
               <SchedPill key={r.id} rule={r} onClick={() => onEditRule(r.id)} />
             ))
-          ) : (
+          ) : mine.length > 0 ? (
             <span className="rounded-[3px] border border-dashed border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-500 dark:border-[#2B374C] dark:text-slate-400">
               Solo emisiones especiales
+            </span>
+          ) : (
+            <span className="rounded-[3px] border border-dashed border-amber-400/70 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:border-amber-500/40 dark:text-amber-300">
+              Sin horario semanal · no se emite
             </span>
           )}
         </div>

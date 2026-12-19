@@ -132,12 +132,12 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
   const [weekDate, setWeekDate] = useState<string>(todayIso);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
-  const [density, setDensity] = useState<'detalle' | 'compacta'>('detalle');
   const [openAiringId, setOpenAiringId] = useState<string | null>(null);
   const [modal, setModal] = useState<ModalState>(null);
   const [sequenceDraft, setSequenceDraft] = useState<string>(cal.sequenceStart ?? todayIso);
   const [seqError, setSeqError] = useState<string | null>(null);
   const [importDaysBack, setImportDaysBack] = useState<number>(30);
+  const [pendingRuleProgramId, setPendingRuleProgramId] = useState<string | null>(null);
 
   const monthData = useMemo(() => computeCalendarMonth(cal, ym), [cal, ym]);
   const weekData = useMemo(() => computeCalendarWeek(cal, weekDate), [cal, weekDate]);
@@ -225,13 +225,38 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
   const commit = (next: CalendarStore): Promise<boolean> =>
     onSaveCalendar({ ...next, updatedAt: new Date().toISOString() });
 
-  const handleSaveProgram = (program: CalendarProgram): Promise<boolean> => {
+  const handleSaveProgram = async (program: CalendarProgram): Promise<boolean> => {
     const exists = cal.programs.some((p) => p.id === program.id);
     const nextPrograms = exists
       ? cal.programs.map((p) => (p.id === program.id ? program : p))
       : [...cal.programs, program];
-    return commit({ ...cal, programs: nextPrograms });
+    const ok = await commit({ ...cal, programs: nextPrograms });
+    if (ok && !exists) {
+      // Un programa recién creado todavía no tiene emisiones: al cerrar su
+      // ficha se abre el horario para que quede programado en el acto.
+      setPendingRuleProgramId(program.id);
+    }
+    return ok;
   };
+
+  useEffect(() => {
+    if (!pendingRuleProgramId) return;
+    if (!cal.programs.some((p) => p.id === pendingRuleProgramId)) return;
+    const id = pendingRuleProgramId;
+    setPendingRuleProgramId(null);
+    setModal({ kind: 'rule', presetProgramId: id });
+  }, [pendingRuleProgramId, cal.programs]);
+
+  // Programas guardados que todavía no tienen horario ni emisiones: no se
+  // pintan en la grilla; se avisa con acceso directo a crearles horario.
+  const unprogrammedPrograms = useMemo(() => {
+    const used = new Set<string>();
+    for (const r of cal.rules) used.add(r.programId);
+    for (const x of cal.exceptions) {
+      if (x.type === 'special') used.add(x.programId);
+    }
+    return cal.programs.filter((p) => !used.has(p.id));
+  }, [cal.programs, cal.rules, cal.exceptions]);
 
   const handleDeleteProgram = (programId: string): Promise<boolean> => {
     const ruleIds = new Set(
@@ -668,36 +693,6 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
               </option>
             ))}
           </select>
-          {view === 'mes' && (
-            <div className="inline-flex items-center gap-0.5 rounded-[3px] border border-slate-300 bg-white p-0.5 dark:border-[#2B374C] dark:bg-[#161D29]">
-              <button
-                type="button"
-                onClick={() => setDensity('detalle')}
-                aria-pressed={density === 'detalle'}
-                title="Muestra el episodio de cada emisión"
-                className={`rounded-[2px] px-1.5 py-0.5 text-[10px] font-semibold ${
-                  density === 'detalle'
-                    ? 'bg-[#2F6FED] text-white'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                Con episodio
-              </button>
-              <button
-                type="button"
-                onClick={() => setDensity('compacta')}
-                aria-pressed={density === 'compacta'}
-                title="Muestra solo hora y programa"
-                className={`rounded-[2px] px-1.5 py-0.5 text-[10px] font-semibold ${
-                  density === 'compacta'
-                    ? 'bg-[#2F6FED] text-white'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                Compacta
-              </button>
-            </div>
-          )}
           {view === 'programas' && (
             <button
               type="button"
@@ -724,6 +719,35 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
         </div>
       )}
 
+      {/* Programas guardados todavía sin horario ni emisiones */}
+      {unprogrammedPrograms.length > 0 && view !== 'programas' && (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-[3px] border border-amber-400/60 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            <b>{unprogrammedPrograms.length}</b>{' '}
+            {unprogrammedPrograms.length === 1
+              ? 'programa guardado aún no tiene horario ni emisiones (no aparece en la grilla)'
+              : 'programas guardados aún no tienen horario ni emisiones (no aparecen en la grilla)'}
+            :
+          </span>
+          {unprogrammedPrograms.slice(0, 5).map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              disabled={busy}
+              onClick={() => setModal({ kind: 'rule', presetProgramId: p.id })}
+              className="rounded-[2px] border border-amber-500/60 bg-white/80 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-900 hover:bg-white dark:bg-[#161D29]/80 dark:text-amber-100 dark:hover:bg-[#1E2736]"
+              title="Crear un horario semanal para este programa"
+            >
+              {p.title} · + Horario
+            </button>
+          ))}
+          {unprogrammedPrograms.length > 5 && (
+            <span>+{unprogrammedPrograms.length - 5} más</span>
+          )}
+        </div>
+      )}
+
       {/* Vista principal */}
       {view === 'mes' && (
         <div className={`min-h-0 flex-1 overflow-auto ${CAL_PANEL_CLS}`}>
@@ -733,7 +757,6 @@ export function CalendarSection({ state, onSaveCalendar, onImportCalendar, busy 
             todayIso={todayIso}
             search={search}
             category={category}
-            density={density}
             airedByAiring={airedByAiring}
             onOpenAiring={setOpenAiringId}
             onNewSpecial={(date) => openNewException({ date, type: 'special' })}

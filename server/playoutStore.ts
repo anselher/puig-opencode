@@ -6855,6 +6855,19 @@ function materializeCalendarGrids(params: {
     return built;
   };
 
+  // Materialización anticipada: todo episodio basado en clip/segmento tiene su
+  // ProgramContainer listo desde que se guarda el calendario, aunque todavía no
+  // tenga horario. Así el programa aparece también en «Programa y SCTE-35» y
+  // en cualquier selector de contenedores, sin esperar a que se programe.
+  const keepGeneratedIds = new Set<string>();
+  for (const calProg of calInput.programs) {
+    for (const ep of calProg.episodes) {
+      if (ep.source.kind === 'program') continue;
+      const built = resolveEpisodeContainer(calProg, ep, 5);
+      if (built) keepGeneratedIds.add(built.program.id);
+    }
+  }
+
   const slotsByDate: Record<string, GridSlot[]> = {};
   const managedDates: string[] = [];
 
@@ -7003,7 +7016,7 @@ function materializeCalendarGrids(params: {
   const keptGenerated: ProgramContainer[] = [];
   for (const p of programMap.values()) {
     if (!isCalendarGeneratedProgramId(p.id)) continue;
-    if (referenced.has(p.id)) keptGenerated.push(p);
+    if (referenced.has(p.id) || keepGeneratedIds.has(p.id)) keptGenerated.push(p);
   }
   keptGenerated.sort((a, b) => a.id.localeCompare(b.id));
   const nextPrograms = [

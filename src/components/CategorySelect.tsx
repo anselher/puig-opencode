@@ -39,6 +39,8 @@ export function CategorySelect({
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const previousValueRef = useRef(value);
+  previousValueRef.current = adding ? previousValueRef.current : value;
 
   useEffect(() => {
     if (adding) {
@@ -50,15 +52,17 @@ export function CategorySelect({
     return undefined;
   }, [adding]);
 
+  const cleanValue = normalizeCategoryName(value);
   const list = [...options];
-  if (value && !list.some((c) => c.toLowerCase() === value.toLowerCase())) {
-    list.push(value);
+  if (cleanValue && !list.some((c) => c.toLowerCase() === cleanValue.toLowerCase())) {
+    list.push(cleanValue);
   }
 
   const commit = (): void => {
     const clean = normalizeCategoryName(draft);
     if (!clean) {
       setAdding(false);
+      onChange(previousValueRef.current);
       return;
     }
     const known = list.find((c) => c.toLowerCase() === clean.toLowerCase());
@@ -69,6 +73,7 @@ export function CategorySelect({
   const cancel = (): void => {
     setAdding(false);
     setDraft('');
+    onChange(previousValueRef.current);
   };
 
   return (
@@ -82,6 +87,7 @@ export function CategorySelect({
         onChange={(e) => {
           const next = e.target.value;
           if (next === NEW_VALUE) {
+            previousValueRef.current = value;
             setAdding(true);
             return;
           }
@@ -108,7 +114,16 @@ export function CategorySelect({
             placeholder={placeholder ?? 'Nombre de la nueva categoría'}
             aria-label="Nombre de la nueva categoría"
             className={inputClassName ?? className}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              // Se refleja en el formulario mientras se escribe: si el usuario
+              // guarda sin pulsar «Agregar», la categoría nueva igual se guarda.
+              onChange(next);
+            }}
+            onBlur={(e) => {
+              if (normalizeCategoryName(e.target.value)) commit();
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
@@ -122,6 +137,7 @@ export function CategorySelect({
           <button
             type="button"
             disabled={disabled || !normalizeCategoryName(draft)}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={commit}
             className="shrink-0 rounded-[3px] bg-[#2F6FED] px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
           >
@@ -130,6 +146,7 @@ export function CategorySelect({
           <button
             type="button"
             disabled={disabled}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={cancel}
             className="shrink-0 rounded-[3px] border border-slate-300 px-2 py-1 text-[10.5px] font-semibold text-slate-600 hover:bg-slate-100 dark:border-[#2B374C] dark:text-slate-300 dark:hover:bg-[#1E2736]"
           >
